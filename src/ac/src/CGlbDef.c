@@ -59,6 +59,8 @@ struct OptTab {
     int             OutputFormat;  /* 0=GCC, 1=SASC, 2=PDC */
     int             WarningsAsErrors;
     int             ShowColumn;
+    int             Parms;
+    int             Cpu020;
 } Options;
 
 int             lineno = 0;
@@ -113,4 +115,7 @@ TABLE           cmd_local = {NULL, NULL};
 int             save_mask = 0;  /* register save mask    */
 int             omit_frame = 0; /* SAS/C-style frameless leaf (params via A7) */
 int             PdcFlags = 0;   /* Flags to load libraries   */
+int             inline_retlab = -1;
+struct ac_inline ac_inlines[AC_MAX_INLINE];
+int             ac_ninline = 0;
 

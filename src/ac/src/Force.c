@@ -85,15 +85,20 @@ TYP *integer_promote(TYP *tp, struct enode **node)
     }
 }
 
-/* Array decay function - converts arrays to pointers when used in expressions */
+/* Array used as an rvalue is a pointer to the first element. */
 TYP *array_decay(TYP *tp, struct enode **node)
 {
-    /*
-     * Array-to-pointer decay during expression parsing is disabled until
-     * maketype()/xalloc interaction is verified on all host targets.
-     */
+    TYP            *np;
+
+    if (tp == NULL)
+        return NULL;
+    if (tp->type != bt_pointer || tp->val_flag == 0)
+        return tp;
+    np = copy_type(tp);
+    np->val_flag = 0;
+    np->size = 4;
     (void)node;
-    return tp;
+    return np;
 }
 
 /* Usual arithmetic conversions - implements ANSI C conversion rules */
@@ -341,6 +346,12 @@ asforcefit(node1, tp1, node2, tp2)
         case bt_unsigned:
         case bt_long:
         case bt_enum:
+        case bt_ifunc:
+        case bt_func:
+            /*
+             * (void)times — void is a 4-byte long here; a function
+             * designator decays to a pointer and the cast discards it.
+             */
             return( tp1 );
         case bt_longlong:
         case bt_ulonglong:
@@ -384,6 +395,14 @@ asforcefit(node1, tp1, node2, tp2)
                 *node2 = makenode(en_llcul, *node2, NULL);
             return tp1;
         }
+        if (tp2->type == bt_double) {
+            conv_unsigned(node2, en_cdl);
+            return tp1;
+        }
+        if (tp2->type == bt_float) {
+            conv_unsigned(node2, en_cfl);
+            return tp1;
+        }
         if (isscalar(tp2) || tp2->type == bt_pointer)
             return tp1;
         break;
@@ -417,7 +436,21 @@ asforcefit(node1, tp1, node2, tp2)
             conv_signed( node2, en_cfd );
             return (tp1);
         case bt_long:
+        case bt_enum:
             conv_signed( node2, en_cld );
+            return (tp1);
+        case bt_unsigned:
+            /* (double)ULONG — .Fl2d is signed; values >= 2^31 wrap. */
+            conv_unsigned( node2, en_cld );
+            return (tp1);
+        case bt_char:
+        case bt_bool:
+        case bt_short:
+            conv_signed( node2, en_cld );
+            return (tp1);
+        case bt_uchar:
+        case bt_ushort:
+            conv_unsigned( node2, en_cld );
             return (tp1);
         }
         break;

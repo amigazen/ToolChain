@@ -40,11 +40,139 @@ extern TYP     *exprnc();
 extern void     opt0();
 extern void    *remlit();
 
+/*
+ * 32-bit integer constant-expression value.  opt0 will not fold a
+ * product outside +/-32767 (32*1024, STACK_NEEDED*2) so address
+ * arithmetic stays (d16,An); data initializers and intexpr still
+ * need the long result.
+ */
+int
+icon_const_value(node, out)
+    struct enode   *node;
+    long           *out;
+{
+    long            a;
+    long            b;
+
+    if (node == NULL || out == NULL)
+        return 0;
+    a = 0;
+    b = 0;
+    switch (node->nodetype) {
+    case en_icon:
+        *out = node->v.i;
+        return 1;
+    case en_uminus:
+        if (!icon_const_value(node->v.p[0], &a))
+            return 0;
+        *out = -a;
+        return 1;
+    case en_compl:
+        if (!icon_const_value(node->v.p[0], &a))
+            return 0;
+        *out = ~a;
+        return 1;
+    case en_not:
+        if (!icon_const_value(node->v.p[0], &a))
+            return 0;
+        *out = !a;
+        return 1;
+    case en_cbl:
+    case en_cwl:
+    case en_cld:
+    case en_cdl:
+    case en_cfl:
+    case en_clf:
+        return icon_const_value(node->v.p[0], out);
+    case en_add:
+    case en_uadd:
+        if (!icon_const_value(node->v.p[0], &a)
+            || !icon_const_value(node->v.p[1], &b))
+            return 0;
+        *out = a + b;
+        return 1;
+    case en_sub:
+    case en_usub:
+        if (!icon_const_value(node->v.p[0], &a)
+            || !icon_const_value(node->v.p[1], &b))
+            return 0;
+        *out = a - b;
+        return 1;
+    case en_mul:
+    case en_umul:
+        if (!icon_const_value(node->v.p[0], &a)
+            || !icon_const_value(node->v.p[1], &b))
+            return 0;
+        *out = a * b;
+        return 1;
+    case en_div:
+        if (!icon_const_value(node->v.p[0], &a)
+            || !icon_const_value(node->v.p[1], &b) || b == 0)
+            return 0;
+        *out = a / b;
+        return 1;
+    case en_udiv:
+        if (!icon_const_value(node->v.p[0], &a)
+            || !icon_const_value(node->v.p[1], &b) || b == 0)
+            return 0;
+        *out = (long) ((unsigned long) a / (unsigned long) b);
+        return 1;
+    case en_mod:
+        if (!icon_const_value(node->v.p[0], &a)
+            || !icon_const_value(node->v.p[1], &b) || b == 0)
+            return 0;
+        *out = a % b;
+        return 1;
+    case en_umod:
+        if (!icon_const_value(node->v.p[0], &a)
+            || !icon_const_value(node->v.p[1], &b) || b == 0)
+            return 0;
+        *out = (long) ((unsigned long) a % (unsigned long) b);
+        return 1;
+    case en_lsh:
+        if (!icon_const_value(node->v.p[0], &a)
+            || !icon_const_value(node->v.p[1], &b))
+            return 0;
+        *out = a << (int) b;
+        return 1;
+    case en_rsh:
+        if (!icon_const_value(node->v.p[0], &a)
+            || !icon_const_value(node->v.p[1], &b))
+            return 0;
+        if (node->signedflag == 0)
+            *out = (long) ((unsigned long) a >> (int) b);
+        else
+            *out = a >> (int) b;
+        return 1;
+    case en_and:
+        if (!icon_const_value(node->v.p[0], &a)
+            || !icon_const_value(node->v.p[1], &b))
+            return 0;
+        *out = a & b;
+        return 1;
+    case en_or:
+        if (!icon_const_value(node->v.p[0], &a)
+            || !icon_const_value(node->v.p[1], &b))
+            return 0;
+        *out = a | b;
+        return 1;
+    case en_xor:
+        if (!icon_const_value(node->v.p[0], &a)
+            || !icon_const_value(node->v.p[1], &b))
+            return 0;
+        *out = a ^ b;
+        return 1;
+    default:
+        return 0;
+    }
+}
+
 long
 intexpr()
 {
     TYP            *tp;
     struct enode   *node;
+    long            val;
 
     tp = exprnc(&node);
 
@@ -58,6 +186,9 @@ intexpr()
         opt0(&node);
         if (node != NULL && node->nodetype == en_icon)
             return (node->v.i);
+        /* 32*1024 and similar: opt0 keeps the mul (result > 32767). */
+        if (icon_const_value(node, &val))
+            return val;
     }
     error(ERR_SYNTAX,NULL);
     return 0;

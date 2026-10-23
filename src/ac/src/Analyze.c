@@ -300,19 +300,34 @@ scanexpr(struct enode *node, int duse)
     case en_cond:
     case en_void:
     case en_assign:
+        /*
+         * r = 90 must kill CSE of auto r.  Without this, D6 still
+         * held the sky value after the first mountain pixel and
+         * (4,12) stored 90+d instead of recomputed sky (byte 1164).
+         */
+        if (node->nodetype == en_assign && node->v.p[0] != NULL)
+            switch (node->v.p[0]->nodetype) {
+            case en_b_ref:
+            case en_ub_ref:
+            case en_w_ref:
+            case en_uw_ref:
+            case en_l_ref:
+            case en_ul_ref:
+                if (node->v.p[0]->v.p[0] != NULL
+                    && node->v.p[0]->v.p[0]->nodetype == en_autocon)
+                    voidauto(node->v.p[0]->v.p[0]);
+                break;
+            default:
+                break;
+            }
         scanexpr(node->v.p[0], 0);
         scanexpr(node->v.p[1], 0);
         break;
     case en_fcall:
-        if (node->v.p[0]->nodetype == en_nacon) {
-            if (strncmp(node->v.p[0]->v.sp, "__BUILTIN_", 10) == 0) {
-                scanexpr(node->v.p[1], 0);
-                return;
-            }
-            if (strncmp(node->v.p[0]->v.sp, "__LIBCALL_", 10) == 0) {
-                scanexpr(node->v.p[1], 0);
-                return;
-            }
+        if (node->v.p[0]->nodetype == en_nacon
+            && call_basename(node->v.p[0]->v.sp) != node->v.p[0]->v.sp) {
+            scanexpr(node->v.p[1], 0);
+            return;
         }
         scanexpr(node->v.p[0], 1);
         scanexpr(node->v.p[1], 0);
@@ -478,24 +493,38 @@ allocate(void)
     mask = 0;
     while (bsort(&olist));  /* sort the expression list */
     for (csp = olist; csp != NULL; csp = csp->next) {
+        int             isparam;
+
         csp->reg = -1;
-        if (desire(csp) >= 3) {
+        /*
+         * Parameters live at positive 8(A5)/12(A5).  Caching them in D3-D7
+         * for the whole function let a later sizeof/div dest reuse that
+         * register, so argc became NBENCHES and the caller walked off argv.
+         * Reload from the frame instead.
+         */
+        isparam = 0;
+        if (lvalue(csp->exp)
+            && csp->exp->v.p[0] != NULL
+            && csp->exp->v.p[0]->nodetype == en_autocon
+            && csp->exp->v.p[0]->v.i > 0)
+            isparam = 1;
+        /*
+         * Do not CSE en_nacon into A2/A3.  That became `lea _printf,A2`
+         * / `jsr (A2)` (and &_bench_dbg).  cclib printf smashes A2; the
+         * next jsr (A2) hangs after the header line.
+         */
+        if (desire(csp) >= 3 && !isparam
+            && csp->exp->nodetype != en_nacon) {
             /*
              * Pointers (duses > 0) -> A2/A3.
              * Lvalue contents -> D-regs.
-             * Symbol addresses -> A-regs only (never D-regs: an address in
-             * Dn led to move.l Dn,A0 with Dn never preloaded, which smashed
-             * prepdepth and yielded "preprocessor nesting too deep").
+             * Symbol addresses stay unallocated (reload the label).
              * Integer constants are never put in A-regs.
              */
             if (csp->duses > 0 && addreg < 12)
                 csp->reg = addreg++;
             else if (lvalue(csp->exp) && datareg < 8)
                 csp->reg = datareg++;
-            else if (!lvalue(csp->exp)
-                     && csp->exp->nodetype != en_icon
-                     && addreg < 12)
-                csp->reg = addreg++;
             /* else leave csp->reg == -1 */
         }
         if (csp->reg != -1)

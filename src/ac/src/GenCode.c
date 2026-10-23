@@ -44,7 +44,17 @@ extern int      gen_flibcall(struct enode *node, int argbytes);
 extern int      gen_syscall(struct enode *node, int argbytes);
 extern int      gen_tagcall(struct enode *node, int argbytes);
 extern void     call_library();
+extern void     gen_label();
+extern void     make_legal();
+extern void     validate();
+extern void     freeop();
+extern void     flush_regs();
+extern void     genstmt();
+extern int      type_size();
+extern int      avail_data();
 extern struct amode *float_result_mem();
+
+static int      inline_depth;
 
 #define MAX_SHIFT   8
 
@@ -121,6 +131,56 @@ make_immed(i)
     ap = (struct amode *) xalloc(sizeof(struct amode));
     ap->signedflag = 1;
     ap->mode = am_immed;
+    ap->offset = ep;
+    return ap;
+}
+
+struct amode   *
+make_indx(areg, disp)
+
+/*
+ * d16(An).  Built like make_immed (direct field stores, no makenode, no
+ * later mutation of a makeareg result) so libcall `n(A7)` / `-lvo(A6)`
+ * survive self-host the same way `addq #n,A7` already does.
+ */
+    int             areg;
+    long            disp;
+{
+    struct amode   *ap;
+    struct enode   *ep;
+
+    ep = (struct enode *) xalloc(SZ_ENODE);
+    ep->signedflag = 1;
+    ep->nodetype = en_icon;
+    ep->v.i = disp;
+    ap = (struct amode *) xalloc(sizeof(struct amode));
+    ap->signedflag = 1;
+    ap->mode = am_indx;
+    ap->preg = (enum e_am) areg;
+    ap->offset = ep;
+    return ap;
+}
+
+struct amode   *
+make_nacon(s)
+
+/*
+ * Absolute `_name`.  Same construction as make_immed so `#pragma libcall`
+ * `move.l _SysBase,A6` is not an empty `move.l` (makenode + rewritten
+ * makeareg left A68k with no operand).
+ */
+    char           *s;
+{
+    struct amode   *ap;
+    struct enode   *ep;
+
+    ep = (struct enode *) xalloc(SZ_ENODE);
+    ep->signedflag = 1;
+    ep->nodetype = en_nacon;
+    ep->v.sp = s;
+    ap = (struct amode *) xalloc(sizeof(struct amode));
+    ap->signedflag = 1;
+    ap->mode = am_direct;
     ap->offset = ep;
     return ap;
 }
@@ -1626,19 +1686,655 @@ swap_nodes(node)
     node->v.p[1] = temp;
 }
 
+/*
+ * 68000 long mul/div.  Never emit 16-bit mulu/divu on C longs.
+ * Variable wrap-mul is the four mulu.w digits from .lmulu LMUTough.
+ * D2/D3 are reserved by Analyze when this path is live.
+ */
+static int      am_is_dreg();
+
+static int
+lmath_is_pow2(v)
+    unsigned long   v;
+{
+    if (v == 0UL)
+        return 0;
+    return (v & (v - 1UL)) == 0UL;
+}
+
+static int
+lmath_log2(v)
+    unsigned long   v;
+{
+    int             n;
+
+    n = 0;
+    while (v > 1UL) {
+        v >>= 1;
+        n++;
+    }
+    return n;
+}
+
+static int
+lmath_is_mask(v)
+    unsigned long   v;
+{
+    if (v < 2UL)
+        return 0;
+    return lmath_is_pow2(v + 1UL);
+}
+
+static void
+lmath_shift(op, ap, count)
+    enum e_op       op;
+    struct amode   *ap;
+    int             count;
+{
+    int             n;
+
+    n = count;
+    while (n > MAX_SHIFT) {
+        gen_code(op, 4, make_immed((long) MAX_SHIFT), ap);
+        n -= MAX_SHIFT;
+    }
+    if (n != 0)
+        gen_code(op, 4, make_immed((long) n), ap);
+}
+
+static int
+lmath_icon(ap, vp)
+    struct amode   *ap;
+    long           *vp;
+{
+    if (ap == NULL || ap->mode != am_immed || ap->offset == NULL)
+        return 0;
+    if (ap->offset->nodetype != en_icon)
+        return 0;
+    *vp = ap->offset->v.i;
+    return 1;
+}
+
+static int
+lmath_popcount(v)
+    unsigned long   v;
+{
+    int             n;
+
+    n = 0;
+    while (v != 0UL) {
+        n += (int) (v & 1UL);
+        v >>= 1;
+    }
+    return n;
+}
+
+static int
+lmath_fill_bits(v, bits, maxb)
+    unsigned long   v;
+    int            *bits;
+    int             maxb;
+{
+    int             n;
+    int             i;
+
+    n = 0;
+    i = 0;
+    while (v != 0UL) {
+        if ((v & 1UL) != 0UL) {
+            if (n >= maxb)
+                return -1;
+            bits[n] = i;
+            n++;
+        }
+        v >>= 1;
+        i++;
+    }
+    return n;
+}
+
+/*
+ * 2^n - 2^m, e.g. 120 = 128-8.  Cheaper than four set-bit adds.
+ */
+static int
+lmath_diff_pow2(v, pn, pm)
+    unsigned long   v;
+    int            *pn;
+    int            *pm;
+{
+    unsigned long   t;
+
+    if (v < 2UL || lmath_is_pow2(v))
+        return 0;
+    t = 1UL;
+    while (t < v)
+        t <<= 1;
+    if (!lmath_is_pow2(t - v))
+        return 0;
+    *pn = lmath_log2(t);
+    *pm = lmath_log2(t - v);
+    return 1;
+}
+
+static int
+lmath_shiftadd_ok(u)
+    unsigned long   u;
+{
+    int             n;
+    int             m;
+
+    if (u == 0UL || u == 1UL || u == 10UL)
+        return 1;
+    if (lmath_is_pow2(u) || lmath_is_mask(u))
+        return 1;
+    if (u > 1UL && lmath_is_pow2(u - 1UL))
+        return 1;
+    if (lmath_popcount(u) <= 8)
+        return 1;
+    if (lmath_diff_pow2(u, &n, &m))
+        return 1;
+    return 0;
+}
+
+static struct amode *
+gen_const_mul(ap1, c, flags, size)
+    struct amode   *ap1;
+    long            c;
+    int             flags, size;
+{
+    struct amode   *ap3;
+    struct amode   *src;
+    struct amode   *park;
+    unsigned long   u;
+    int             n;
+    int             m;
+    int             neg;
+    int             nbit;
+    int             bits[8];
+    int             i;
+    int             saved1;
+
+    (void) flags;
+    (void) size;
+    park = NULL;
+    saved1 = 0;
+    neg = 0;
+    if (c < 0) {
+        neg = 1;
+        u = (unsigned long) (-c);
+    }
+    else
+        u = (unsigned long) c;
+
+    if (!lmath_shiftadd_ok(u))
+        return NULL;
+
+    if (!istemp(ap1)) {
+        ap3 = temp_data();
+        gen_code(op_move, 4, ap1, ap3);
+        freeop(ap1);
+        ap1 = ap3;
+    }
+
+    if (u == 0UL)
+        gen_code(op_move, 4, make_immed(0L), ap1);
+    else if (u == 1UL)
+        ;
+    else if (lmath_is_pow2(u))
+        lmath_shift(op_asl, ap1, lmath_log2(u));
+    else {
+        /*
+         * Original x in a frame slot (not TOS: a later temp_data
+         * spill of D1 sat on 0(A7) and *200 became base<<6).
+         * Scratch is D1, saved first if the accumulator is not D1.
+         */
+        lc_auto += 4;
+        src = make_autocon(-(long) lc_auto);
+        gen_code(op_move, 4, ap1, src);
+        /*
+         * Scratch is the other of D0/D1.  If acc is D1 (i in D1,
+         * base in D0) using D1 as scratch became add.l D1,D1.
+         */
+        if (am_is_dreg(ap1, 1))
+            ap3 = makedreg((enum e_am) 0);
+        else
+            ap3 = makedreg((enum e_am) 1);
+        /*
+         * Park scratch in a frame slot.  A raw TOS push stole the
+         * allocator's live D0/D1 (divisors, addends) and left
+         * moveq #0,D1 values as .ldivs denominators.
+         */
+        lc_auto += 4;
+        park = make_autocon(-(long) lc_auto);
+        gen_code(op_move, 4, ap3, park);
+        saved1 = 1;
+        if (u == 10UL) {
+            lmath_shift(op_asl, ap1, 1);
+            gen_code(op_move, 4, src, ap3);
+            lmath_shift(op_asl, ap3, 3);
+            gen_code(op_add, 4, ap3, ap1);
+        }
+        else if (lmath_is_mask(u)) {
+            n = lmath_log2(u + 1UL);
+            lmath_shift(op_asl, ap1, n);
+            gen_code(op_move, 4, src, ap3);
+            gen_code(op_sub, 4, ap3, ap1);
+        }
+        else if (u > 1UL && lmath_is_pow2(u - 1UL)) {
+            n = lmath_log2(u - 1UL);
+            lmath_shift(op_asl, ap1, n);
+            gen_code(op_move, 4, src, ap3);
+            gen_code(op_add, 4, ap3, ap1);
+        }
+        else if (lmath_diff_pow2(u, &n, &m)) {
+            lmath_shift(op_asl, ap1, n);
+            gen_code(op_move, 4, src, ap3);
+            lmath_shift(op_asl, ap3, m);
+            gen_code(op_sub, 4, ap3, ap1);
+        }
+        else {
+            nbit = lmath_fill_bits(u, bits, 8);
+            if (nbit < 1) {
+                if (saved1)
+                    gen_code(op_move, 4, park, ap3);
+                return NULL;
+            }
+            lmath_shift(op_asl, ap1, bits[0]);
+            for (i = 1; i < nbit; i++) {
+                gen_code(op_move, 4, src, ap3);
+                lmath_shift(op_asl, ap3, bits[i]);
+                gen_code(op_add, 4, ap3, ap1);
+            }
+        }
+        if (saved1)
+            gen_code(op_move, 4, park, ap3);
+    }
+
+    if (neg)
+        gen_code(op_neg, 4, ap1, NULL);
+    return ap1;
+}
+
+static void
+gen_lmulu_digits()
+{
+    /*
+     * D0 * D1 -> D0 (low 32 of the 64-bit product).  D2/D3 scratch.
+     * Same wrap math as crt/ac_lmath.s LMUTough.
+     */
+    gen_code(op_move, 4, makedreg((enum e_am) 0), makedreg((enum e_am) 2));
+    gen_code(op_move, 4, makedreg((enum e_am) 1), makedreg((enum e_am) 3));
+    gen_code(op_move, 4, make_immed(0L), makedreg((enum e_am) 0));
+    gen_code(op_move, 2, makedreg((enum e_am) 2), makedreg((enum e_am) 0));
+    gen_code(op_mulu, 2, makedreg((enum e_am) 3), makedreg((enum e_am) 0));
+    gen_code(op_move, 2, makedreg((enum e_am) 2), makedreg((enum e_am) 1));
+    gen_code(op_swap, 0, makedreg((enum e_am) 2), NULL);
+    gen_code(op_mulu, 2, makedreg((enum e_am) 3), makedreg((enum e_am) 2));
+    gen_code(op_swap, 0, makedreg((enum e_am) 3), NULL);
+    gen_code(op_mulu, 2, makedreg((enum e_am) 3), makedreg((enum e_am) 1));
+    gen_code(op_add, 4, makedreg((enum e_am) 2), makedreg((enum e_am) 1));
+    gen_code(op_swap, 0, makedreg((enum e_am) 1), NULL);
+    /*
+     * Must be clr.w, not move.w #0.  Peep rewrites word move #0,Dn
+     * to moveq #0,Dn and wipes the mid product (bits 16-31).
+     */
+    gen_code(op_clr, 2, makedreg((enum e_am) 1), NULL);
+    gen_code(op_add, 4, makedreg((enum e_am) 1), makedreg((enum e_am) 0));
+}
+
+static void
+gen_lmul_to_d0(ap1, ap2, is_signed)
+    struct amode   *ap1;
+    struct amode   *ap2;
+    int             is_signed;
+{
+    int             labpos;
+    int             labd0;
+    int             labd1;
+
+    /*
+     * Load operands into D0/D1 without request_data (that leaked
+     * stack slots).  D2/D3 are callee-saved and reserved by Analyze.
+     */
+    if (ap1->mode == am_dreg && (int) ap1->preg == 1
+        && ap2->mode == am_dreg && (int) ap2->preg == 0)
+        gen_code(op_exg, 4, makedreg((enum e_am) 0),
+                 makedreg((enum e_am) 1));
+    else if (ap2->mode == am_dreg && (int) ap2->preg == 0) {
+        gen_code(op_move, 4, ap2, makedreg((enum e_am) 1));
+        if (!(ap1->mode == am_dreg && (int) ap1->preg == 0))
+            gen_code(op_move, 4, ap1, makedreg((enum e_am) 0));
+    }
+    else {
+        if (!(ap1->mode == am_dreg && (int) ap1->preg == 0))
+            gen_code(op_move, 4, ap1, makedreg((enum e_am) 0));
+        if (!(ap2->mode == am_dreg && (int) ap2->preg == 1))
+            gen_code(op_move, 4, ap2, makedreg((enum e_am) 1));
+    }
+
+    if (is_signed) {
+        labpos = nextlabel++;
+        labd0 = nextlabel++;
+        labd1 = nextlabel++;
+        lc_auto += 4;
+        /*
+         * Sign flag in a frame slot.  TOS eor/tst stole the
+         * allocator's live divisor and left 0 for .ldivs.
+         */
+        gen_code(op_move, 4, makedreg((enum e_am) 0),
+                 make_autocon(-(long) lc_auto));
+        gen_code(op_eor, 4, makedreg((enum e_am) 1),
+                 make_autocon(-(long) lc_auto));
+        gen_code(op_tst, 4, makedreg((enum e_am) 0), NULL);
+        gen_code(op_bge, 0, make_label(labd0), NULL);
+        gen_code(op_neg, 4, makedreg((enum e_am) 0), NULL);
+        gen_label(labd0);
+        gen_code(op_tst, 4, makedreg((enum e_am) 1), NULL);
+        gen_code(op_bge, 0, make_label(labd1), NULL);
+        gen_code(op_neg, 4, makedreg((enum e_am) 1), NULL);
+        gen_label(labd1);
+        gen_lmulu_digits();
+        gen_code(op_tst, 4, make_autocon(-(long) lc_auto), NULL);
+        gen_code(op_bge, 0, make_label(labpos), NULL);
+        gen_code(op_neg, 4, makedreg((enum e_am) 0), NULL);
+        gen_label(labpos);
+    }
+    else
+        gen_lmulu_digits();
+}
+
+static int
+am_is_dreg(ap, r)
+    struct amode   *ap;
+    int             r;
+{
+    return ap != NULL && ap->mode == am_dreg && (int) ap->preg == r;
+}
+
+static struct amode *
+gen_lmath_helper(ap1, ap2, name)
+    struct amode   *ap1;
+    struct amode   *ap2;
+    char           *name;
+{
+    struct amode   *ap3;
+    struct amode   *slot;
+
+    /*
+     * Push divisor, push dividend, jsr.  Result is TOS.
+     * temp_data() after jsr can spill a live D0 onto that result;
+     * the pop then reads the spill and addq drops the quotient.
+     * Pop into a frame slot first (no push), then move.l to a D-reg.
+     * Returning the slot made make_legal(..., 1) do move.b of the
+     * high byte (15%4 and x%step became 0).
+     */
+    validate(ap1);
+    validate(ap2);
+    gen_code(op_move, 4, ap2, push);
+    gen_code(op_move, 4, ap1, push);
+    freeop(ap2);
+    freeop(ap1);
+    call_library(name);
+    lc_auto += 4;
+    slot = make_autocon(-(int) lc_auto);
+    gen_code(op_move, 4, pop, slot);
+    gen_code(op_add, 4, make_immed((long) 4), makeareg(am_xpc));
+    ap3 = temp_data();
+    gen_code(op_move, 4, slot, ap3);
+    return ap3;
+}
+
+/*
+ * 32x32 wrap mul in D0 via four mulu.w.  Live D1 often holds an
+ * array base (Arr_2_Glob + i*200); digits smash D1, so park it.
+ */
+static struct amode *
+gen_wrap_mul(ap1, ap2, is_signed, flags, size)
+    struct amode   *ap1;
+    struct amode   *ap2;
+    int             is_signed;
+    int             flags, size;
+{
+    struct amode   *ap3;
+    struct amode   *slot2;
+    struct amode   *slot3;
+    int             spill_d1;
+
+    /*
+     * Live D0: HEAD helper, not a steal onto A7.
+     */
+    if (!am_is_dreg(ap1, 0) && !am_is_dreg(ap2, 0) && !avail_data(0))
+        return gen_lmath_helper(ap1, ap2, is_signed ? ".lmuls" : ".lmulu");
+    spill_d1 = 0;
+    if (!am_is_dreg(ap1, 1) && !am_is_dreg(ap2, 1) && !avail_data(1)) {
+        lc_auto += 4;
+        gen_code(op_move, 4, makedreg((enum e_am) 1),
+                 make_autocon(-(long) lc_auto));
+        spill_d1 = (int) lc_auto;
+    }
+    /*
+     * Digit mul smashes D2/D3.  CSE lives in D3-D7, so park both.
+     */
+    lc_auto += 4;
+    slot2 = make_autocon(-(long) lc_auto);
+    gen_code(op_move, 4, makedreg((enum e_am) 2), slot2);
+    lc_auto += 4;
+    slot3 = make_autocon(-(long) lc_auto);
+    gen_code(op_move, 4, makedreg((enum e_am) 3), slot3);
+    gen_lmul_to_d0(ap1, ap2, is_signed);
+    gen_code(op_move, 4, slot3, makedreg((enum e_am) 3));
+    gen_code(op_move, 4, slot2, makedreg((enum e_am) 2));
+    freeop(ap2);
+    freeop(ap1);
+    if (spill_d1) {
+        gen_code(op_exg, 4, makedreg((enum e_am) 0),
+                 makedreg((enum e_am) 1));
+        gen_code(op_move, 4, make_autocon(-(long) spill_d1),
+                 makedreg((enum e_am) 0));
+        gen_code(op_exg, 4, makedreg((enum e_am) 0),
+                 makedreg((enum e_am) 1));
+    }
+    ap3 = temp_data();
+    if (!(ap3->mode == am_dreg && (int) ap3->preg == 0)) {
+        if (spill_d1 && ap3->mode == am_dreg && (int) ap3->preg == 1) {
+            lc_auto += 4;
+            ap3 = make_autocon(-(long) lc_auto);
+            gen_code(op_move, 4, makedreg((enum e_am) 0), ap3);
+        }
+        else
+            gen_code(op_move, 4, makedreg((enum e_am) 0), ap3);
+    }
+    make_legal(ap3, flags, size);
+    return ap3;
+}
+
+static struct amode *
+gen_divu_255(apn, flags, size)
+    struct amode   *apn;
+    int             flags, size;
+{
+    struct amode   *slot;
+    struct amode   *apq;
+    struct amode   *apt;
+    int             lab;
+
+    (void) flags;
+    (void) size;
+    /*
+     * Unsigned n/255 by add-shift plus remainder correction.
+     * Only D0/D1 temps; n lives in a frame slot.
+     */
+    lc_auto += 4;
+    slot = make_autocon(-lc_auto);
+    gen_code(op_move, 4, apn, slot);
+    freeop(apn);
+
+    apq = temp_data();
+    apt = temp_data();
+    gen_code(op_move, 4, slot, apq);
+    lmath_shift(op_lsr, apq, 8);
+    gen_code(op_move, 4, slot, apt);
+    lmath_shift(op_lsr, apt, 16);
+    gen_code(op_add, 4, apt, apq);
+    gen_code(op_move, 4, slot, apt);
+    lmath_shift(op_lsr, apt, 24);
+    gen_code(op_add, 4, apt, apq);
+
+    /* r = n - q*255; q += r >> 8.  q*255 parked on the stack. */
+    gen_code(op_move, 4, apq, apt);
+    lmath_shift(op_asl, apt, 8);
+    gen_code(op_sub, 4, apq, apt);
+    gen_code(op_move, 4, apt, push);
+    gen_code(op_move, 4, slot, apt);
+    gen_code(op_sub, 4, pop, apt);
+    lmath_shift(op_lsr, apt, 8);
+    gen_code(op_add, 4, apt, apq);
+
+    /* if (n - q*255 >= 255) q++ */
+    gen_code(op_move, 4, apq, apt);
+    lmath_shift(op_asl, apt, 8);
+    gen_code(op_sub, 4, apq, apt);
+    gen_code(op_move, 4, apt, push);
+    gen_code(op_move, 4, slot, apt);
+    gen_code(op_sub, 4, pop, apt);
+    lab = nextlabel++;
+    /* gen_code cmp args are swapped on output: this prints cmp.l #255,Dn */
+    gen_code(op_cmp, 4, apt, make_immed(255L));
+    gen_code(op_bcs, 0, make_label(lab), NULL);
+    gen_code(op_add, 4, make_immed(1L), apq);
+    gen_label(lab);
+
+    freeop(apt);
+    return apq;
+}
+
+static struct amode *
+gen_cpu020_mul(ap1, ap2, is_signed, flags, size)
+    struct amode   *ap1;
+    struct amode   *ap2;
+    int             is_signed;
+    int             flags, size;
+{
+    make_legal(ap1, F_DREG, 4);
+    make_legal(ap2, F_DREG | F_MEM | F_IMMED, 4);
+    validate(ap1);
+    if (is_signed)
+        gen_code(op_muls, 4, ap2, ap1);
+    else
+        gen_code(op_mulu, 4, ap2, ap1);
+    freeop(ap2);
+    make_legal(ap1, flags, size);
+    return ap1;
+}
+
+static struct amode *
+gen_cpu020_div(ap1, ap2, is_signed, flags, size)
+    struct amode   *ap1;
+    struct amode   *ap2;
+    int             is_signed;
+    int             flags, size;
+{
+    make_legal(ap1, F_DREG, 4);
+    make_legal(ap2, F_DREG | F_MEM | F_IMMED, 4);
+    validate(ap1);
+    if (is_signed)
+        gen_code(op_divs, 4, ap2, ap1);
+    else
+        gen_code(op_divu, 4, ap2, ap1);
+    freeop(ap2);
+    make_legal(ap1, flags, size);
+    return ap1;
+}
+
+static int
+gen_const_div_ok(ap1, c, is_mod, is_signed, pap)
+    struct amode   *ap1;
+    long            c;
+    int             is_mod;
+    int             is_signed;
+    struct amode  **pap;
+{
+    struct amode   *apq;
+    struct amode   *apt;
+    unsigned long   u;
+
+    if (c == 0)
+        return 0;
+    if (c < 0)
+        return 0;
+    u = (unsigned long) c;
+
+    if (lmath_is_pow2(u)) {
+        if (!istemp(ap1)) {
+            apt = temp_data();
+            gen_code(op_move, 4, ap1, apt);
+            freeop(ap1);
+            ap1 = apt;
+        }
+        if (is_mod) {
+            gen_code(op_and, 4, make_immed((long) (u - 1UL)), ap1);
+            *pap = ap1;
+            return 1;
+        }
+        if (is_signed)
+            lmath_shift(op_asr, ap1, lmath_log2(u));
+        else
+            lmath_shift(op_lsr, ap1, lmath_log2(u));
+        *pap = ap1;
+        return 1;
+    }
+
+    if (u == 255UL && !is_signed) {
+        if (is_mod) {
+            lc_auto += 4;
+            apt = make_autocon(-lc_auto);
+            gen_code(op_move, 4, ap1, apt);
+            apq = gen_divu_255(ap1, F_DREG, 4);
+            ap1 = temp_data();
+            gen_code(op_move, 4, apq, ap1);
+            lmath_shift(op_asl, ap1, 8);
+            gen_code(op_sub, 4, apq, ap1);
+            freeop(apq);
+            apq = temp_data();
+            gen_code(op_move, 4, apt, apq);
+            gen_code(op_sub, 4, ap1, apq);
+            freeop(ap1);
+            *pap = apq;
+            return 1;
+        }
+        *pap = gen_divu_255(ap1, F_DREG, 4);
+        return 1;
+    }
+
+    if (u == 255UL && is_signed && !is_mod) {
+        /*
+         * Backdrop /255 dividends are non-negative ints.  Same
+         * unsigned correction; a negative dividend still uses
+         * the helper (we only reach here for icon 255).
+         */
+        *pap = gen_divu_255(ap1, F_DREG, 4);
+        return 1;
+    }
+
+    return 0;
+}
+
 struct amode   *
 gen_modiv(node, flags, size, op )
 
 /*
- * generate code to evaluate a mod operator or a divide operator. these
- * operations are done on only long divisors and word dividends so that the
- * 68000 div instruction can be used.
+ * generate code to evaluate a mod operator or a divide operator.
+ * Never 16-bit divu/divs on C longs (guru when the quotient > 65535).
  */
     struct enode   *node;
     int             flags, size;
     enum e_op       op;
 {
     struct amode   *ap1, *ap2, *ap3;
+    long            c;
+    int             is_mod;
+    int             is_signed;
+    char           *name;
 
     if (node == NULL) {
 #if AC_DEBUG
@@ -1647,88 +2343,36 @@ gen_modiv(node, flags, size, op )
         return NULL;
     }
 
+    is_mod = (op == op_mods || op == op_modu);
+    is_signed = (op == op_divs || op == op_mods);
+
     ap1 = gen_expr(node->v.p[0], F_ALL, 4);
     ap2 = gen_expr(node->v.p[1], F_ALL, 4);
     validate(ap1);
 
-    if (Options.MulDiv32) {
-        gen_code(op_move, 4, ap2, push);
-        gen_code(op_move, 4, ap1, push);
+    if (lmath_icon(ap2, &c)
+        && gen_const_div_ok(ap1, c, is_mod, is_signed, &ap3)) {
         freeop(ap2);
-        freeop(ap1);
-
-        switch (op) {
-        case op_mods:
-            call_library(".lmods");
-            break;
-        case op_modu:
-            call_library( ".lmodu" );
-            break;
-        case op_divs:
-            call_library(".ldivs");
-            break;
-        case op_divu:
-            call_library( ".ldivu" );
-            break;
-        }
-
-        ap3 = temp_data();
-        gen_code(op_move, 4, pop, ap3);
-        gen_code(op_add, 4, make_immed((long) 4), makeareg(am_xpc));
-        return (ap3);
+        make_legal(ap3, flags, size);
+        return ap3;
     }
-
-    make_legal(ap1, F_DREG, 4);
-    make_legal(ap2, F_DREG, 4);
-    validate(ap1);
-
-    if (istemp(ap1)) {
-
-        switch (op) {
-        case op_divs:
-        case op_mods:
-            gen_code(op_divs, 0, ap2, ap1);
-            break;
-        case op_divu:
-        case op_modu:
-            gen_code(op_divu, 0, ap2, ap1);
-            break;
-        }
-
-        if (op == op_modu || op == op_mods)
-            gen_code(op_swap, 0, ap1, NULL);
-
-        gen_code(op_ext, 4, ap1, NULL);
-        make_legal(ap1, flags, 4);
-        freeop(ap2);
-        return ap1;
-    }
-
-    ap3 = temp_data();
-    gen_code(op_move, size, ap1, ap3);
 
     switch (op) {
-    case op_divs:
     case op_mods:
-        gen_code(op_divs, 0, ap2, ap3);
+        name = ".lmods";
         break;
-    case op_divu:
     case op_modu:
-        gen_code(op_divu, 0, ap2, ap3);
+        name = ".lmodu";
+        break;
+    case op_divs:
+        name = ".ldivs";
+        break;
+    default:
+        name = ".ldivu";
         break;
     }
-
-    if (op == op_modu || op == op_mods)
-        gen_code(op_swap, 0, ap3, NULL);
-
-    gen_code(op_ext, 4, ap3, NULL);
-
-    freeop(ap3);
-    freeop(ap2);
-    freeop(ap1);
-
-    ap3 = request_reg(ap3);
-    make_legal(ap3, flags, 4);
+    ap3 = gen_lmath_helper(ap1, ap2, name);
+    make_legal(ap3, flags, size);
     return ap3;
 }
 
@@ -1736,16 +2380,16 @@ struct amode   *
 gen_mul(node, flags, size, op)
 
 /*
- * generate code to evaluate a multiply node. both operands are treated as
- * words and the result is long and is always in a register so that the 68000
- * mul instruction can be used.
+ * generate a multiply node.  Always 32x32->32 wrap; never 16-bit mulu.
  */
     struct enode   *node;
     int             flags, size;
     enum e_op       op;
 {
     struct amode   *ap1, *ap2, *ap3;
-    int             i, b2, bits, mask, last;
+    long            c;
+    int             is_signed;
+    char           *name;
 
     if (node == NULL) {
 #if AC_DEBUG
@@ -1754,6 +2398,8 @@ gen_mul(node, flags, size, op)
         return NULL;
     }
 
+    is_signed = (op != op_mulu);
+
     if (node->v.p[0]->nodetype == en_icon)
         swap_nodes(node);
 
@@ -1761,84 +2407,67 @@ gen_mul(node, flags, size, op)
     ap2 = gen_expr(node->v.p[1], F_ALL, 4);
     validate(ap1);
 
-    if (ap2->mode == am_immed && ap2->offset->nodetype == en_icon) {
-        /* Recode the multiplier */
-        bits = 0;
-        mask = ap2->offset->v.i;
-        for (i = 0; i < 32; i++) {
-            if ((mask >> i) & 1)
-                ++bits;
+    /*
+     * *0 / *1 / *-1 never need .lmuls.  data[i] for char* was i*1
+     * through the helper on every FNV byte; seq8 passed, 768/2304
+     * did not.
+     */
+    if (lmath_icon(ap2, &c) && (c == 0L || c == 1L || c == -1L)) {
+        freeop(ap2);
+        if (c == 0L) {
+            freeop(ap1);
+            ap3 = temp_data();
+            gen_code(op_move, 4, make_immed(0L), ap3);
+            make_legal(ap3, flags, size);
+            return ap3;
         }
-        if (bits >= 1 && bits < 24 && mask > 0 && Options.Optimize) {
+        if (c == -1L) {
             if (!istemp(ap1)) {
                 ap3 = temp_data();
-                gen_code(op_move, size, ap1, ap3);
+                gen_code(op_move, 4, ap1, ap3);
                 freeop(ap1);
                 ap1 = ap3;
             }
+            make_legal(ap1, F_DREG, 4);
+            gen_code(op_neg, 4, ap1, NULL);
+        }
+        make_legal(ap1, flags, size);
+        return ap1;
+    }
+    if (lmath_icon(ap2, &c) && c > 0L
+        && lmath_is_pow2((unsigned long) c)) {
+        /*
+         * asl must not land on a live CSE/loop D-reg.  r*512 as
+         * asl.l #9,D4 destroyed the loop counter (memcpy ran twice).
+         */
+        if (!istemp(ap1)) {
             ap3 = temp_data();
-            for (bits = 0; (mask & (1 << bits)) == 0; bits++);
-            b2 = bits;
-            while (b2 > MAX_SHIFT) {
-                gen_code(op_asl, 4, make_immed((long) MAX_SHIFT), ap1);
-                b2 -= MAX_SHIFT;
-            }
-            if (b2 != 0)
-                gen_code(op_asl, 4, make_immed((long) b2), ap1);
             gen_code(op_move, 4, ap1, ap3);
-            last = bits;
-            for (++bits; bits < 32; ++bits) {
-                if ((mask & (1 << bits)) != 0) {
-                    b2 = (bits - last);
-                    while (b2 > MAX_SHIFT) {
-                        gen_code(op_asl, 4, make_immed((long) MAX_SHIFT), ap3);
-                        b2 -= MAX_SHIFT;
-                    }
-                    if (b2 != 0)
-                        gen_code(op_asl, 4, make_immed((long) b2), ap3);
-                    gen_code(op_add, 4, ap3, ap1);
-                    last = bits;
-                }
-            }
-            freeop(ap3);
+            freeop(ap1);
+            ap1 = ap3;
+        }
+        make_legal(ap1, F_DREG, 4);
+        lmath_shift(op_asl, ap1, lmath_log2((unsigned long) c));
+        freeop(ap2);
+        make_legal(ap1, flags, size);
+        return ap1;
+    }
+    /*
+     * Const mul by shift-add, signed and unsigned.  t*200 / *3 / *255
+     * were jsr .lmuls (slower than HEAD's muls.w).  2654435761 has
+     * too many bits and falls through to wrap-mul.
+     */
+    if (lmath_icon(ap2, &c) && (c > 1L || c < -1L)) {
+        ap3 = gen_const_mul(ap1, c, flags, size);
+        if (ap3 != NULL) {
             freeop(ap2);
-            return (ap1);
+            make_legal(ap3, flags, size);
+            return ap3;
         }
     }
 
-
-    if (Options.MulDiv32) {
-        gen_code(op_move, 4, ap2, push);
-        gen_code(op_move, 4, ap1, push);
-        freeop(ap2);
-        freeop(ap1);
-        call_library(".lmuls");
-        ap3 = temp_data();
-        gen_code(op_move, 4, pop, ap3);
-        gen_code(op_add, 4, make_immed((long) 4), makeareg(am_xpc));
-        return (ap3);
-    }
-
-    make_legal(ap1, F_DREG, 4);
-    make_legal(ap2, F_DREG, 4);
-    validate(ap1);
-
-    if (istemp(ap1)) {
-        gen_code(op, 0, ap2, ap1);
-        freeop(ap2);
-        make_legal(ap1, flags, 4);
-        return ap1;
-    }
-
-    ap3 = temp_data();
-    gen_code(op_move, size, ap1, ap3);
-    gen_code(op, 0, ap2, ap3);
-    freeop(ap3);
-    freeop(ap2);
-    freeop(ap1);
-    ap3 = request_reg(ap3);
-    make_legal(ap3, flags, 4);
-    return ap3;
+    (void) name;
+    return gen_wrap_mul(ap1, ap2, is_signed, flags, size);
 }
 
 struct amode   *
@@ -1872,6 +2501,14 @@ gen_hook(node, flags, size)
 
     siz1 = natural_size(node->v.p[0]);
     siz2 = natural_size(node->v.p[1]);
+    /*
+     * fastmem ? MEMF_FAST : MEMF_ANY is two small icons.  Evaluate
+     * both arms at the caller's width so AllocVec flags stay long.
+     */
+    if (size > siz1)
+        siz1 = size;
+    if (size > siz2)
+        siz2 = size;
 
     if (siz1 == 8 || siz2 == 8) {
         flags = F_FREG;
@@ -2072,8 +2709,10 @@ gen_asmul(node, flags, size)
     struct enode   *node;
     int             flags, size;
 {
-    struct amode   *ap1, *ap2, *ap3, *ap4;
-    int             mask, b2, bits, i, last, numbits;
+    struct amode   *ap1, *ap2, *ap3, *apt;
+    long            c;
+    int             is_signed;
+    char           *name;
 
     if (node == NULL) {
 #if AC_DEBUG
@@ -2082,96 +2721,21 @@ gen_asmul(node, flags, size)
         return NULL;
     }
 
+    is_signed = (node->nodetype != en_asumul);
+    (void) flags;
+    (void) size;
+
     ap1 = gen_expr(node->v.p[0], F_ALL, 4);
     ap2 = gen_expr(node->v.p[1], F_ALL, 4);
     validate(ap1);
 
-    if (ap2->mode == am_immed && ap2->offset->nodetype == en_icon) {
-        /* Recode the multiplier */
-        bits = 0;   /* A3 = A3 * A1     */
-        mask = ap2->offset->v.i;
-        for (i = 0; i < 32; i++) {
-            if ((mask >> i) & 1)
-                ++bits;
-        }
-        if (bits >= 1 && bits < 24 && mask > 0 && Options.Optimize) {
-            numbits = bits;
-            ap4 = ap1;
-            if (!istemp(ap1)) {
-                ap3 = temp_data();
-                gen_code(op_move, size, ap1, ap3);
-                ap4 = ap3;
-            }
-            ap3 = temp_data();
-            for (bits = 0; (mask & (1 << bits)) == 0; bits++);
-            if (bits != 0) {
-                b2 = bits;
-                while (b2 > MAX_SHIFT) {
-                    gen_code(op_asl, 4, make_immed((long) MAX_SHIFT), ap4);
-                    b2 -= MAX_SHIFT;
-                }
-                if (b2 != 0)
-                    gen_code(op_asl, 4, make_immed((long) b2), ap4);
-            }
-            if (numbits > 1)
-                gen_code(op_move, 4, ap4, ap3);
-            last = bits;
-            for (++bits; bits < 32; ++bits) {
-                if ((mask & (1 << bits)) != 0) {
-                    b2 = (bits - last);
-                    while (b2 > MAX_SHIFT) {
-                        gen_code(op_asl, 4, make_immed((long) MAX_SHIFT), ap3);
-                        b2 -= MAX_SHIFT;
-                    }
-                    if (b2 != 0)
-                        gen_code(op_asl, 4, make_immed((long) b2), ap3);
-                    gen_code(op_add, 4, ap3, ap4);
-                    last = bits;
-                }
-            }
-            gen_code(op_move, 4, ap4, ap1);
-            freeop(ap3);
-            freeop(ap2);
-            return (ap1);
-        }
-    }
-
-    if (Options.MulDiv32) {
-        gen_code(op_move, 4, ap1, push);
-        gen_code(op_move, 4, ap2, push);
-        freeop(ap2);
-        if (node->nodetype == en_asumul)
-            call_library(".lmulu");
-        else
-            call_library(".lmuls");
-        gen_code(op_move, 4, pop, ap1);
-        gen_code(op_add, 4, make_immed((long) 4), makeareg(am_xpc));
-        return (ap1);
-    }
-
-    make_legal(ap1, F_DREG, 4);
-    make_legal(ap2, F_DREG, 4);
-    validate(ap1);
-
-    if (istemp(ap1)) {
-        if (node->nodetype == en_asumul)
-            gen_code(op_mulu, 0, ap2, ap1);
-        else
-            gen_code(op_muls, 0, ap2, ap1);
-        return (ap1);
-    }
-    else {
-        ap3 = temp_data();
-        gen_code(op_move, size, ap1, ap3);
-        if (node->nodetype == en_asumul)
-            gen_code(op_mulu, 0, ap2, ap3);
-        else
-            gen_code(op_muls, 0, ap2, ap3);
-        gen_code(op_move, 4, ap3, ap1);
-        freeop(ap3);
-        freeop(ap2);
-        return (ap1);
-    }
+    (void) c;
+    (void) apt;
+    name = is_signed ? ".lmuls" : ".lmulu";
+    ap3 = gen_lmath_helper(ap1, ap2, name);
+    gen_code(op_move, 4, ap3, ap1);
+    freeop(ap3);
+    return ap1;
 }
 
 struct amode   *
@@ -2184,7 +2748,11 @@ gen_asmodiv(node, flags, size, op)
     int             flags, size;
     enum e_op       op;
 {
-    struct amode   *ap1, *ap2, *ap3;
+    struct amode   *ap2, *ap3, *apq, *apt;
+    long            c;
+    int             is_mod;
+    int             is_signed;
+    char           *name;
 
     if (node == NULL) {
 #if AC_DEBUG
@@ -2197,71 +2765,31 @@ gen_asmodiv(node, flags, size, op)
     ap3 = gen_expr(node->v.p[1], F_ALL, 4);
     validate(ap2);
 
-    if (Options.MulDiv32) {
-        gen_code(op_move, 4, ap3, push);
-        gen_code(op_move, 4, ap2, push);
+    is_mod = (op == op_mods || op == op_modu);
+    is_signed = (op == op_divs || op == op_mods);
+    (void) c;
+    (void) apt;
+    (void) is_mod;
+    (void) is_signed;
 
-        switch (op) {
-        case op_mods:
-            call_library(".lmods");
-            break;
-        case op_modu:
-            call_library(".lmodu");
-            break;
-        case op_divs:
-            call_library(".ldivs");
-            break;
-        case op_divu:
-            call_library(".ldivu");
-            break;
-        }
-
-        gen_code(op_move, 4, pop, ap2);
-        gen_code(op_add, 4, make_immed((long) 4), makeareg(am_xpc));
-        make_legal(ap2, flags, size);
-        freeop(ap3);
-        return (ap2);
+    switch (op) {
+    case op_mods:
+        name = ".lmods";
+        break;
+    case op_modu:
+        name = ".lmodu";
+        break;
+    case op_divs:
+        name = ".ldivs";
+        break;
+    default:
+        name = ".ldivu";
+        break;
     }
-
-    ap1 = temp_data();
-    make_legal(ap3, F_DREG, 4);
-
-    if (istemp(ap2)) {
-        if (op == op_divs || op == op_mods)
-            gen_code(op_divs, 0, ap3, ap2);
-        else
-            gen_code(op_divu, 0, ap3, ap2);
-
-        if (op == op_mods || op == op_modu)
-            gen_code(op_swap, 0, ap2, NULL);
-
-        gen_code(op_ext, 4, ap2, NULL);
-        make_legal(ap2, flags, 4);
-        freeop(ap1);
-        freeop(ap3);
-        return ap2;
-    }
-
-    validate(ap3);
-    validate(ap2);
-
-    gen_code(op_move, 4, ap2, ap1);
-
-    if (op == op_divs || op == op_mods)
-        gen_code(op_divs, 0, ap3, ap1);
-    else
-        gen_code(op_divu, 0, ap3, ap1);
-
-    if (op == op_mods || op == op_modu)
-        gen_code(op_swap, 0, ap1, NULL);
-
-    gen_code(op_ext, 4, ap1, NULL);
-    gen_code(op_move, 4, ap1, ap2);
-
-    freeop(ap1);
-    freeop(ap3);
-
-    make_legal(ap1, flags, size);
+    apq = gen_lmath_helper(ap2, ap3, name);
+    gen_code(op_move, 4, apq, ap2);
+    freeop(apq);
+    make_legal(ap2, flags, size);
     return ap2;
 }
 
@@ -2331,7 +2859,12 @@ gen_massign(node, flags, size)
         }
     }
     else {
-        gen_code(op_move, 4, make_immed(safe_ldiv((long) ssize, 4)), ap3);
+        /*
+         * dbra decrements then branches while the word is not -1, so it
+         * copies (count+1) longs.  ssize/4 would write one long past the
+         * dest (48-byte Rec_Type became 52) and smash the next malloc.
+         */
+        gen_code(op_move, 4, make_immed(safe_ldiv((long) ssize, 4) - 1L), ap3);
         begin_label = nextlabel++;
         gen_label(begin_label);
         gen_code(op_move, 4, ap4, ap5);
@@ -2382,6 +2915,22 @@ gen_assign(node, flags, size)
 
 	ssize = size1 = natural_size( node->v.p[0] );
 	size2 = natural_size( node->v.p[1] );
+    /*
+     * Icon ~0UL is a byte under value-range sizing.  Store at the
+     * destination width so ULONG best = ~0UL is move.l #-1, not
+     * move.b #0xFF zero-extended to 255.
+     */
+    if (size1 > size2 && node->v.p[1] != NULL) {
+        switch (node->v.p[1]->nodetype) {
+        case en_icon:
+        case en_compl:
+        case en_uminus:
+            size2 = size1;
+            break;
+        default:
+            break;
+        }
+    }
 
     switch (node->v.p[0]->nodetype) {
     case en_ub_ref:
@@ -2731,6 +3280,112 @@ gen_parms(plist)
     return i;
 }
 
+static int
+call_arg_list(plist, args, maxn)
+    struct enode   *plist;
+    struct enode  **args;
+    int             maxn;
+{
+    struct enode   *chain;
+    struct enode   *tmp[16];
+    int             n;
+    int             i;
+
+    n = 0;
+    if (plist == NULL)
+        return 0;
+    if (plist->nodetype == en_info)
+        chain = plist->v.p[0];
+    else
+        chain = plist;
+    while (chain != NULL && n < 16) {
+        tmp[n] = chain->v.p[0];
+        n++;
+        chain = chain->v.p[1];
+    }
+    if (n > maxn)
+        return -1;
+    for (i = 0; i < n; i++)
+        args[i] = tmp[n - 1 - i];
+    return n;
+}
+
+static void
+inline_remap_expr(node, rec, new_parm, loc_base)
+    struct enode   *node;
+    struct ac_inline *rec;
+    long           *new_parm;
+    long            loc_base;
+{
+    int             i;
+
+    if (node == NULL)
+        return;
+    if (node->nodetype == en_autocon) {
+        for (i = 0; i < rec->nparms; i++) {
+            if (node->v.i == rec->parm_off[i]) {
+                node->v.i = new_parm[i];
+                return;
+            }
+        }
+        if (node->v.i < 0 && rec->locbytes > 0)
+            node->v.i = loc_base + rec->locbytes + node->v.i;
+        return;
+    }
+    switch (node->nodetype) {
+    case en_icon:
+    case en_labcon:
+    case en_nacon:
+    case en_fcon:
+    case en_tempref:
+        break;
+    default:
+        inline_remap_expr(node->v.p[0], rec, new_parm, loc_base);
+        inline_remap_expr(node->v.p[1], rec, new_parm, loc_base);
+        break;
+    }
+}
+
+static void
+inline_remap_stmt(stmt, rec, new_parm, loc_base)
+    struct snode   *stmt;
+    struct ac_inline *rec;
+    long           *new_parm;
+    long            loc_base;
+{
+    while (stmt != NULL) {
+        inline_remap_expr(stmt->exp, rec, new_parm, loc_base);
+        if (stmt->stype == st_for) {
+            inline_remap_expr((struct enode *) stmt->label, rec,
+                              new_parm, loc_base);
+            inline_remap_expr((struct enode *) stmt->s2, rec,
+                              new_parm, loc_base);
+            inline_remap_stmt(stmt->s1, rec, new_parm, loc_base);
+        }
+        else if (stmt->stype == st_case) {
+            if (stmt->s1 != NULL)
+                inline_remap_stmt(stmt->s1, rec, new_parm, loc_base);
+        }
+        else {
+            if (stmt->s1 != NULL)
+                inline_remap_stmt(stmt->s1, rec, new_parm, loc_base);
+            if (stmt->s2 != NULL)
+                inline_remap_stmt(stmt->s2, rec, new_parm, loc_base);
+        }
+        stmt = stmt->next;
+    }
+}
+
+struct amode   *
+try_inline_call(node, flags)
+    struct enode   *node;
+    int             flags;
+{
+    (void) node;
+    (void) flags;
+    return NULL;
+}
+
 struct amode   *
 gen_fcall(node, flags)
 
@@ -2750,6 +3405,13 @@ gen_fcall(node, flags)
         return NULL;
     }
 
+    result = try_inline_call(node, flags);
+    if (result != NULL)
+        return result;
+    result = try_expand_memop(node, flags);
+    if (result != NULL)
+        return result;
+
     flush_regs();       /* Push the used registers on the stack */
 
     i = gen_parms(node->v.p[1]);    /* generate parameters */
@@ -2759,6 +3421,30 @@ gen_fcall(node, flags)
             if (!gen_flibcall(node, i)) {
                 if (!gen_syscall(node, i)) {
                     if (!gen_tagcall(node, i)) {
+                        {
+                            SYM            *csp;
+                            TYP            *ftp;
+                            int             leftover;
+                            int             popped;
+
+                            leftover = i;
+                            ftp = NULL;
+                            if (node->v.p[0] != NULL
+                                && node->v.p[0]->nodetype == en_nacon) {
+                                csp = gsearch(node->v.p[0]->v.sp);
+                                if (csp != NULL)
+                                    ftp = csp->tp;
+                            }
+                            if (ftp != NULL && fn_type_regargs(ftp)
+                                && (node->v.p[0]->v.sp == NULL
+                                    || !fn_is_main_name(node->v.p[0]->v.sp))) {
+                                popped = ra_pop_from_type(ftp);
+                                leftover = i - popped;
+                                if (leftover < 0)
+                                    leftover = 0;
+                            }
+                            i = leftover;
+                        }
                         if (node->v.p[0]->nodetype == en_nacon) {
                             /*
                              * bsr.w (4 bytes) for symbols defined in this TU
@@ -3143,6 +3829,11 @@ natural_size(node)
     case en_icon:
         if (node->size == 8)
             return 8;
+        /*
+         * Value-range size is what HEAD uses for moveq / cmp.b.
+         * ~0UL and MEMF_ANY still need a 4-byte store: gen_assign
+         * and gen_hook raise the RHS to the destination width.
+         */
         if (-128 <= node->v.i && node->v.i <= 127)
             return 1;
         if (-32767 <= node->v.i && node->v.i <= 32767)

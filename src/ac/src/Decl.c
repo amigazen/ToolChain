@@ -148,8 +148,12 @@ typesize_mul(count, elemsize)
      */
     if (elemsize == -1)
         return count;
-    if (elemsize != (int) ICON16L((long) elemsize))
-        elemsize = (int) ICON16L((long) elemsize);
+    /*
+     * icon_unpoison, not ICON16L: 34000 (large frames) is not
+     * (e_sc<<16)|n.  ICON16L(34000) is -31536 and type_size then
+     * returned 0, so char buf[34000] got no frame and smashed A5.
+     */
+    elemsize = (int) icon_unpoison((long) elemsize);
     if (elemsize <= 0)
         elemsize = 4;
     if (count <= 0)
@@ -219,9 +223,7 @@ type_size(tp)
         esz = type_size(tp->btp);
         if (esz <= 0)
             esz = 4;
-        sz = (long) tp->size;
-        if (sz != -1L && sz != ICON16L(sz))
-            sz = ICON16L(sz);
+        sz = icon_unpoison((long) tp->size);
         if (sz > 0L && esz > 0) {
             if (sz < (long) esz || (sz % (long) esz) != 0L) {
                 n = (int) sz;
@@ -235,14 +237,7 @@ type_size(tp)
         return (int) sz;
     }
 
-    sz = (long) tp->size;
-    /*
-     * Unpoison (e_sc<<16)|n.  Do not use a 65535 literal - 16-bit hosts
-     * fold it to -1 so (~65535L)==0 and the mask never strips the high word
-     * (that returned 393216 as a pointer stride and broke argv[i]).
-     */
-    if (sz != -1L && sz != ICON16L(sz))
-        sz = ICON16L(sz);
+    sz = icon_unpoison((long) tp->size);
     if (sz <= 0)
         return 0;
     return (int) sz;
@@ -300,6 +295,24 @@ maketype(enum e_bt bt, int siz)
     tp->qualifiers = 0;  /* Initialize qualifiers to none */
     tp->mem_section = 0; /* Initialize memory section to none */
     return tp;
+}
+
+/*
+ * Shallow copy.  Parameter "array of T" -> "pointer to T" must not
+ * clear val_flag on a shared typedef (Str_30 in dhry.h): later locals
+ * of that type became uninitialized pointers and strcpy wrote to junk.
+ */
+TYP *
+copy_type(tp)
+    TYP            *tp;
+{
+    TYP            *np;
+
+    if (tp == NULL)
+        return NULL;
+    np = (TYP *) xalloc(SZ_TYP);
+    memcpy((char *) np, (char *) tp, SZ_TYP);
+    return np;
 }
 
 TYP            *
@@ -804,6 +817,11 @@ decl1(void)
     decl_callconv();
 
     switch (lastst) {
+    case kw_bool:
+        /* SAS/C: typedef enum { false, true } bool;  bool is a C23 type
+         * keyword; accept it as the declarator name.  Later `bool` still
+         * parses as the built-in type (searchkw wins over the typedef).
+         */
     case id:
         declid = litlate(lastid);
         getsym();
@@ -930,7 +948,10 @@ decl2(void)
                 save_h = lsyms.head;
                 save_t = lsyms.tail;
                 save_declid = declid;
+                proto_ellipsis = 0;
                 declproto(&temp1->lst);
+                if (proto_ellipsis)
+                    temp1->qualifiers |= QUAL_VARIADIC;
                 needpunc(closepa);
                 head = temp1;
                 tail = temp1;
@@ -1100,6 +1121,7 @@ declare(table, al, ilc, ztype, ral)
              * globals like char *incldir[10] (array of pointers).
              */
             if (head->type == bt_pointer && head->val_flag != 0) {
+                head = tail = copy_type(head);
                 head->val_flag = 0;
                 head->size = 4;
             }
@@ -1442,7 +1464,11 @@ enumbody(SYM *sym_sp, TABLE *table)
     SYM            *sp, *sp2;
 
     evalue = 0;
-    while (lastst == id) {
+    /*
+     * SAS/C compiler.h: typedef enum { false, true } bool;
+     * true/false are C23 keywords; lastid still holds the spelling.
+     */
+    while (lastst == id || lastst == kw_true || lastst == kw_false) {
         sp = (SYM *) xalloc(SZ_SYM);
         sp->name = litlate(lastid);
         sp->storage_class = sc_const;
@@ -1817,6 +1843,7 @@ declproto(TABLE *table)  /* table is the argument table for the function */
     int             nbytes;
 
     nbytes = 8;     /* return block */
+    proto_ellipsis = 0;
     global_flag++;
 
     /*
@@ -1856,6 +1883,7 @@ declproto_one:
          * (including sized arrays like int a[10]).
          */
         if (head->type == bt_pointer && head->val_flag != 0) {
+            head = copy_type(head);
             head->val_flag = 0;
             head->size = 4;
         }
@@ -1908,6 +1936,7 @@ declproto_one:
         getsym();
     }
     if (lastst == ellipsis) {
+        proto_ellipsis = 1;
         getsym();
         if (lastst != closepa)
             error(ERR_SYNTAX, NULL);

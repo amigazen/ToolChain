@@ -198,25 +198,31 @@ list_var(sp, i)
     }
 
     if (sp->storage_class == sc_external) {
-        if (strncmp("__BUILTIN_", sp->name, 10) != 0) {
-            if (strncmp("__LIBCALL_", sp->name, 10) != 0) {
-                if (sp->value.i != 0) { /* Don't do xref if not used */
-                    if (sp->storage_type == sc_library)
-                        fprintf( output, "\tXREF\t%s\n", sp->name );
-                    else
-                        fprintf( output, "\tXREF\t_%s\n", sp->name );
-                }
+        disp = call_basename(sp->name);
+        if (disp == sp->name) {
+            if (sp->value.i != 0) { /* Don't do xref if not used */
+                if (sp->storage_type == sc_library)
+                    fprintf( output, "\tXREF\t%s\n", disp );
+                else if (fn_uses_regargs(sp))
+                    fprintf( output, "\tXREF\t@%s\n", disp );
+                else
+                    fprintf( output, "\tXREF\t_%s\n", disp );
             }
         }
+        else if (sp->value.i != 0)
+            fprintf( output, "\tXREF\t_%s\n", disp );
     }
 
     else if (sp->storage_class == sc_global) {
         if (sp->tp == NULL || sp->tp->type != bt_typedef) {
-            if (strncmp("__BUILTIN_", sp->name, 10) != 0) {
-                if (strncmp("__LIBCALL_", sp->name, 10) != 0) {
-                    fprintf( output, "\tXDEF\t_%s\n", sp->name );
-                }
+            disp = call_basename(sp->name);
+            if (fn_uses_regargs(sp)) {
+                fprintf( output, "\tXDEF\t@%s\n", disp );
+                if (fn_uses_both(sp))
+                    fprintf( output, "\tXDEF\t_%s\n", disp );
             }
+            else
+                fprintf( output, "\tXDEF\t_%s\n", disp );
         }
     }
 

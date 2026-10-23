@@ -372,6 +372,8 @@ void
 putconst(offset)
     struct enode   *offset;
 {
+    char           *nm;
+
     if (offset == NULL) {
 #if AC_DEBUG
         fprintf(AC_DIAG_STREAM, "DIAG -- NULL argument to putconst.\n" );
@@ -397,7 +399,12 @@ putconst(offset)
         fprintf( output, "L%d", offset->v.i);
         break;
     case en_nacon:
-        fprintf( output, "_%s", offset->v.p[0] );
+        nm = call_basename((char *) offset->v.p[0]);
+        if (nm == NULL)
+            nm = (char *) offset->v.p[0];
+        fprintf( output, "%c%s",
+                 asm_name_prefix(nm),
+                 nm );
         break;
     case en_intrlab:
         fprintf( output, "%s", offset->v.p[0] );
@@ -776,12 +783,31 @@ gendouble(val)
     }
 }
 
+static int
+static_data_lab(sp)
+
+/*
+ * Static data is Ln (put_label on the object).  Static functions are
+ * _name / @name from gen_func_lab; using Ln here left A68k with
+ * undefined L1/L6 in struct bench { setup, run } initializers.
+ */
+    SYM            *sp;
+{
+    if (sp->storage_class != sc_static)
+        return 0;
+    if (sp->tp != NULL
+        && (sp->tp->type == bt_func || sp->tp->type == bt_ifunc))
+        return 0;
+    return 1;
+}
+
 void
 genref(sp, offset)
     SYM            *sp;
     int             offset;
 {
     char            sign;
+    char           *nm;
 
     if (sp == NULL) {
 #if AC_DEBUG
@@ -796,36 +822,42 @@ genref(sp, offset)
         offset = -offset;
     }
 
-    if (gentype == longgen && outcol < 55 - strlen(sp->name)) {
-        if (sp->storage_class == sc_static) {
+    nm = call_basename(sp->name);
+    if (nm == NULL)
+        nm = sp->name;
+
+    if (gentype == longgen && outcol < 55 - strlen(nm)) {
+        if (static_data_lab(sp)) {
             fprintf( output, ",L%d", sp->value.i );
             if (offset != 0) {
                 fprintf( output, "%c%d", sign, offset );
             }
         }
         else {
-            fprintf( output, ",_%s", sp->name );
+            fprintf( output, ",%c%s",
+                     fn_uses_regargs(sp) ? '@' : '_', nm );
             if (offset != 0) {
                 fprintf( output, "%c%d", sign, offset );
             }
         }
-        outcol += (11 + strlen(sp->name));
+        outcol += (11 + strlen(nm));
     }
     else {
         nl();
-        if (sp->storage_class == sc_static) {
+        if (static_data_lab(sp)) {
             fprintf( output, "\tDC.l\tL%d", sp->value.i );
             if (offset != 0) {
                 fprintf( output, "%c%d", sign, offset );
             }
         }
         else {
-            fprintf( output, "\tDC.l\t_%s", sp->name );
+            fprintf( output, "\tDC.l\t%c%s",
+                     fn_uses_regargs(sp) ? '@' : '_', nm );
             if (offset != 0) {
                 fprintf( output, "%c%d", sign, offset );
             }
         }
-        outcol = 26 + strlen(sp->name);
+        outcol = 26 + strlen(nm);
         gentype = longgen;
     }
 }

@@ -224,6 +224,15 @@ install_defines()
     setdefine("__SASC", " 1 ");
     setdefine("_SASC", " 1 ");
     setdefine("__SASC__", " 1 ");
+    /*
+     * NDK proto/*.h: without this, __SASC takes `#pragma syscall Func off mask`
+     * (exec_pragmas.h).  SAS/C sets __USE_SYSBASE so proto uses
+     * `#pragma libcall SysBase ...` (exec_sysbase_pragmas.h).
+     */
+    setdefine("__USE_SYSBASE", " 1 ");
+    /* SAS/C: BENCH_COMPILER uses STR(__VERSION__) "." STR(__REVISION__) */
+    setdefine("__VERSION__", " 4 ");
+    setdefine("__REVISION__", " 0 ");
 
 
     if (Options.Builtin) {

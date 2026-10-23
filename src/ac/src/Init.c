@@ -48,6 +48,7 @@ extern SYM     *gsearch();
 extern TYP     *exprnc(), *asforcefit(), *deref();
 extern void     opt4();
 extern long     intexpr(), stringlit();
+extern int      icon_const_value();
 extern char    *xalloc();
 extern double   floatexpr();
 extern struct enode *addrexpr();
@@ -244,7 +245,82 @@ initshort()
 int
 initlong()
 {
-    genlong((long) intexpr());
+    TYP            *tp;
+    struct enode   *node;
+    struct enode   *ep;
+    SYM            *sp;
+    int             offset;
+    long            val;
+
+    /*
+     * long/unsigned data init: a 32-bit constant expression (STACK_NEEDED
+     * * 2) or an address constant (&sym, lab, sym+off).  opt0 will not
+     * fold 32*1024, so icon_const_value walks the tree; addrexpr() is
+     * not used (it re-parses and rejects en_mul).
+     */
+    tp = exprnc(&node);
+    if (tp != NULL && node != NULL) {
+        opt0(&node);
+        if (node->nodetype == en_icon) {
+            genlong(node->v.i);
+            return 4;
+        }
+        if (icon_const_value(node, &val)) {
+            genlong(val);
+            return 4;
+        }
+        ep = node;
+        switch (ep->nodetype) {
+        case en_l_ref:
+        case en_ul_ref:
+        case en_w_ref:
+        case en_uw_ref:
+        case en_b_ref:
+        case en_ub_ref:
+            ep = ep->v.p[0];
+        }
+        if (ep->nodetype == en_icon)
+            genlong(ep->v.i);
+        else if (ep->nodetype == en_labcon)
+            gen_labref((int) ep->v.i, 0);
+        else if (ep->nodetype == en_add || ep->nodetype == en_sub) {
+            if (ep->v.p[0]->nodetype != en_nacon
+                && ep->v.p[0]->nodetype != en_labcon)
+                swap_nodes(ep);
+            if (ep->v.p[0]->nodetype != en_nacon
+                && ep->v.p[0]->nodetype != en_labcon)
+                error(ERR_IDEXPECT, NULL);
+            else if (ep->v.p[0]->nodetype == en_labcon) {
+                offset = (int) ICON16L((long) ep->v.p[1]->v.i);
+                if (ep->nodetype == en_add)
+                    gen_labref((int) ep->v.p[0]->v.i, offset);
+                else
+                    gen_labref((int) ep->v.p[0]->v.i, -offset);
+            } else if ((sp = gsearch(ep->v.p[0]->v.sp)) == NULL)
+                error(ERR_UNDEFINED, ep->v.p[0]->v.sp);
+            else if (sp->storage_class == sc_auto)
+                error(ERR_NOINIT, NULL);
+            else if (ep->v.p[1]->nodetype != en_icon)
+                error(ERR_SYNTAX, "offset is not constant");
+            else {
+                offset = (int) ICON16L((long) ep->v.p[1]->v.i);
+                if (ep->nodetype == en_add)
+                    genref(sp, offset);
+                else
+                    genref(sp, -offset);
+            }
+        } else if (ep->nodetype == en_nacon) {
+            if ((sp = gsearch(ep->v.sp)) == NULL)
+                error(ERR_UNDEFINED, ep->v.sp);
+            else if (sp->storage_class == sc_auto)
+                error(ERR_NOINIT, NULL);
+            else
+                genref(sp, 0);
+        } else
+            error(ERR_SYNTAX, "integer or address constant expected");
+        return 4;
+    }
+    error(ERR_SYNTAX, "integer or address constant expected");
     return 4;
 }
 
@@ -418,11 +494,7 @@ inittype(tp)
         break;
     case bt_long:
     case bt_unsigned:
-#ifdef OLD_tfunc
         nbytes = initlong();
-#else
-        nbytes = initpointer();
-#endif
         break;
     case bt_longlong:
     case bt_ulonglong:

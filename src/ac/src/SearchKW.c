@@ -69,6 +69,7 @@ static struct kwblk keywords[] = {
     {"__d7", kw_d7},
     {"__far", kw_far},
     {"__fast", kw_fast},
+    {"__inline", kw_inline},
     {"__interrupt", kw_interrupt},
     {"__near", kw_near},
     {"__regargs", kw_regargs},

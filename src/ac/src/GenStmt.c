@@ -752,6 +752,10 @@ genreturn(stmt)
                 gen_code(op_move, 4, ap, makedreg(am_dreg));
         }
     }
+    if (inline_retlab >= 0) {
+        gen_code(op_bra, 0, make_label(inline_retlab), NULL);
+        return;
+    }
     if (retlab == -1) {
         retlab = nextlabel++;
         gen_label(retlab);
@@ -861,6 +865,8 @@ genfunc(stmt)
 
     retlab = contlab = breaklab = fnamelab = -1;
     omit_frame = 0;
+    inline_retlab = -1;
+    save_mask = 0;
 
     maxlabel = nextlabel++;
 
@@ -898,6 +904,10 @@ genfunc(stmt)
      */
     gen_code(op_link, 0, makeareg((enum e_am) Options.Frame),
              make_immed(0L));
+
+    /* SAS/C __regargs: copy D0/D1/A0/A1 into the frame slots Func.c reserved. */
+    if (lastfunc != NULL && fn_uses_regargs(lastfunc))
+        gen_regargs_spill(lastfunc);
 
     /* Handle __saveds functions - save registers that need to be preserved */
     if (lastfunc->tp->qualifiers & QUAL_SAVEDS) {

@@ -406,6 +406,22 @@ make_macro_formal(name, variadic)
     return sp1;
 }
 
+/*
+ * Macro / #ifdef names.  C23 keywords (true, false, bool, inline,
+ * restrict, ...) keep lastid after searchkw remaps lastst.  SAS/C
+ * compiler.h and Dhrystone #define those spellings.  Operator tokens
+ * (land from && or "and") stay out: they are not kw_* and are not names.
+ */
+static int
+pp_ident_token()
+{
+    if (lastst == id)
+        return 1;
+    if (lastst >= (int) kw_auto && lastst < (int) eof)
+        return 1;
+    return 0;
+}
+
 void
 dodefine()
 {
@@ -424,7 +440,7 @@ dodefine()
     oneline = FALSE;
     inpreproc = FALSE;
 
-    if (lastst != id) {
+    if (!pp_ident_token()) {
         error(ERR_DEFINE, "token to define is not an identifier");
         ac_getline(incldepth == 0);
         return;
@@ -606,7 +622,7 @@ doundef()
     getsym();       /* get past #undef */
     inpreproc = FALSE;
 
-    if (lastst != id) {
+    if (!pp_ident_token()) {
         error(ERR_DEFINE, "missing identifier");
         ac_getline(incldepth == 0);
         return;
@@ -1230,7 +1246,7 @@ doifdef(mode)
     getsym();       /* get past #ifdef */
     inpreproc = FALSE;
 
-    if (lastst != id) {
+    if (!pp_ident_token()) {
         error(ERR_DEFINE, "identifier expected");
         ac_getline(incldepth == 0);
         return;

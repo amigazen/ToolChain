@@ -388,6 +388,46 @@ opt_omit_frame()
     peep_delete(unlkp);
 }
 
+static int
+peep_amode_has_dreg(ap, r)
+    struct amode   *ap;
+    int             r;
+{
+    if (ap == NULL)
+        return 0;
+    if (ap->mode == am_dreg && (int) ap->preg == r)
+        return 1;
+    if ((ap->mode == am_indx2 || ap->mode == am_indx3)
+        && (int) ap->sreg == r)
+        return 1;
+    return 0;
+}
+
+/*
+ * True if Dr is read after ip.  Labels are treated as live.
+ * move.l D3,D0 / move.l D0,D1 / add.l D1,D0  must not drop the first
+ * move: D0 is the *255 accumulator (backdrop y*255 used stale dy).
+ */
+static int
+peep_dreg_used_after(ip, r)
+    struct ocode   *ip;
+    int             r;
+{
+    struct ocode   *p;
+
+    p = ip->fwd;
+    while (p != NULL) {
+        if (p->opcode == op_label)
+            return 1;
+        if (peep_amode_has_dreg(p->oper1, r))
+            return 1;
+        if (peep_amode_has_dreg(p->oper2, r))
+            return 1;
+        p = p->fwd;
+    }
+    return 0;
+}
+
 void
 peep_move(ip)
 
@@ -401,6 +441,7 @@ peep_move(ip)
 {
     struct ocode   *prev;
     struct ocode   *nxt;
+    struct ocode   *scan;
     struct enode   *ep;
 
     /*
@@ -422,7 +463,8 @@ peep_move(ip)
         && ip->fwd->oper1->mode == am_dreg
         && ip->fwd->oper1->preg == ip->oper2->preg
         && (ip->fwd->oper2->mode == am_areg
-            || ip->fwd->oper2->mode == am_dreg)) {
+            || ip->fwd->oper2->mode == am_dreg)
+        && !peep_dreg_used_after(ip->fwd, (int) ip->oper2->preg)) {
         ip->oper2 = ip->fwd->oper2;
         peep_delete(ip->fwd);
         /* Fall through - may become moveq / lea on the folded insn. */
@@ -431,11 +473,47 @@ peep_move(ip)
     if (ip->oper1 == NULL || ip->oper2 == NULL)
         return;
 
+    if (ip->oper1->mode == am_dreg && ip->oper2->mode == am_dreg
+        && ip->oper1->preg == ip->oper2->preg) {
+        peep_delete(ip);
+        return;
+    }
+
     if (ip->oper1->mode != am_immed) {
         if (ip->oper1->mode == am_ainc) {   /* move (A7)+,xxxx  */
             prev = ip->back;
             while (prev != NULL && is_comment(prev->opcode))
                 prev = prev->back;
+            /*
+             * Helpers leave the result on the stack; do not fold a
+             * pop that follows jsr/bsr .lmulu/.ldivs.
+             */
+            if (prev != NULL && (prev->opcode == op_jsr
+                                 || prev->opcode == op_bsr))
+                return;
+            /*
+             * A temp_data spill after jsr looks like
+             * move.l D0,-(A7) / move.l (A7)+,D0 and used to fold
+             * to move.l D0,D0, dropping the helper result.
+             * Refuse the fold if a call sits between pop and push.
+             */
+            scan = prev;
+            while (scan != NULL) {
+                if (is_comment(scan->opcode)) {
+                    scan = scan->back;
+                    continue;
+                }
+                if (scan->opcode == op_jsr || scan->opcode == op_bsr)
+                    return;
+                if (scan->opcode == op_label)
+                    break;
+                if (scan->opcode == op_move && scan->length == ip->length
+                    && scan->oper2 != NULL
+                    && scan->oper2->mode == am_adec
+                    && ip->oper1->preg == scan->oper2->preg)
+                    break;
+                scan = scan->back;
+            }
             if (prev != NULL) {
                 if (prev->opcode == op_pea && ip->oper2->mode == am_areg) {
                     if (ip->length == 4) {
@@ -566,7 +644,11 @@ peep_move(ip)
             ip->length = 2;
     }
     else if (ip->oper2->mode == am_dreg) {
-        if (-128 <= ep->v.i && ep->v.i <= 127) {
+        /*
+         * moveq is a long write.  move.w #0,Dn after swap (wrap-mul
+         * mid product) must keep the high word; only long moves fold.
+         */
+        if (ip->length == 4 && -128 <= ep->v.i && ep->v.i <= 127) {
             ip->opcode = op_moveq;
             ip->length = 0;
             while (ip->fwd && ip->fwd->opcode == op_ext) {
@@ -584,7 +666,8 @@ peep_move(ip)
                 && ip->fwd->oper1 != NULL && ip->fwd->oper2 != NULL
                 && ip->fwd->oper1->mode == am_dreg
                 && ip->fwd->oper1->preg == ip->oper2->preg
-                && (int) ip->oper2->preg <= 1) {
+                && (int) ip->oper2->preg <= 1
+                && !peep_dreg_used_after(ip->fwd, (int) ip->oper2->preg)) {
                 if (ip->fwd->oper2->mode == am_areg && ep->v.i == 0) {
                     ip->opcode = op_sub;
                     ip->length = 4;

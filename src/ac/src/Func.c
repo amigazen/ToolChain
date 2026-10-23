@@ -39,6 +39,9 @@
 extern char    *litlate();
 extern SYM     *search();
 extern SYM     *copysym();
+extern          insert();
+
+int             in_function = 0;
 
 extern struct snode *compound();
 extern struct snode *linestmt();
@@ -97,12 +100,346 @@ param_set_offset(sp1, poffsetp)
     }
 }
 
+/*
+ * Spill a SAS/C register argument into a local-frame slot.  Caller
+ * widened char/short to 4 bytes; keep the declared object in the low
+ * bytes of that slot so &param / sizeof stay correct.
+ */
+static void
+param_set_spill(sp1)
+    SYM            *sp1;
+{
+    int             size;
+    int             base;
+    int             t;
+    SYM            *lsp;
+
+    size = 4;
+    if (sp1->tp != NULL) {
+        t = sp1->tp->type;
+        if (t == bt_float || t == bt_double
+            || t == bt_longlong || t == bt_ulonglong)
+            size = 8;
+    }
+    if (lc_auto & 1)
+        lc_auto++;
+    lc_auto += size;
+    base = -lc_auto;
+    if (sp1->tp != NULL) {
+        t = sp1->tp->type;
+        if (t == bt_char || t == bt_uchar || t == bt_bool)
+            sp1->value.i = base + 3;
+        else if (t == bt_short || t == bt_ushort)
+            sp1->value.i = base + 2;
+        else
+            sp1->value.i = base;
+    }
+    else
+        sp1->value.i = base;
+
+    if (sp1->name != NULL) {
+        lsp = search(sp1->name, lsyms.head);
+        if (lsp != NULL)
+            lsp->value.i = sp1->value.i;
+    }
+}
+
+static void
+param_finish(sp1)
+    SYM            *sp1;
+{
+    if (in_function == 1) {
+        sp1->storage_class = sc_auto;
+        sp1->storage_type = sc_parameter;
+#ifdef  GENERATE_DBX
+        dbx_ident(sp1);
+#endif
+    }
+}
+
+static void
+param_layout(fn)
+    SYM            *fn;
+{
+    SYM            *sp1;
+    int             poffset;
+    int             use_ra;
+
+    poffset = 8;
+    use_ra = fn_uses_regargs(fn);
+    if (use_ra)
+        lc_auto = 0;
+    if (fn == NULL || fn->tp == NULL)
+        return;
+    for (sp1 = fn->tp->lst.head; sp1 != NULL; sp1 = sp1->next) {
+        if (use_ra && ra_for_param(fn->tp, sp1) != RA_STACK)
+            param_set_spill(sp1);
+        else
+            param_set_offset(sp1, &poffset);
+        param_finish(sp1);
+    }
+}
+
 extern int      castbegin();
 extern int      declproto();
 
 void    funcbottom(), block();
 
-int     in_function = 0;
+static struct enode *
+inline_copy_expr(node)
+    struct enode   *node;
+{
+    struct enode   *n;
+
+    if (node == NULL)
+        return NULL;
+    n = (struct enode *) xalloc(SZ_ENODE);
+    n->nodetype = node->nodetype;
+    n->size = node->size;
+    n->constflag = node->constflag;
+    n->signedflag = node->signedflag;
+    switch (node->nodetype) {
+    case en_icon:
+    case en_labcon:
+    case en_autocon:
+    case en_tempref:
+        n->v.i = node->v.i;
+        break;
+    case en_nacon:
+        n->v.sp = node->v.sp;
+        break;
+    case en_fcon:
+        n->v.f = node->v.f;
+        break;
+    default:
+        n->v.p[0] = inline_copy_expr(node->v.p[0]);
+        n->v.p[1] = inline_copy_expr(node->v.p[1]);
+        break;
+    }
+    return n;
+}
+
+static struct snode *
+inline_copy_stmt(stmt)
+    struct snode   *stmt;
+{
+    struct snode   *n;
+
+    if (stmt == NULL)
+        return NULL;
+    n = (struct snode *) xalloc(sizeof(struct snode));
+    n->stype = stmt->stype;
+    n->line = stmt->line;
+    n->value = stmt->value;
+    n->exp = inline_copy_expr(stmt->exp);
+    n->next = inline_copy_stmt(stmt->next);
+    if (stmt->stype == st_for) {
+        n->label = (long *) inline_copy_expr((struct enode *) stmt->label);
+        n->s1 = inline_copy_stmt(stmt->s1);
+        n->s2 = (struct snode *) inline_copy_expr((struct enode *) stmt->s2);
+    }
+    else if (stmt->stype == st_case) {
+        n->label = stmt->label;
+        n->s1 = inline_copy_stmt(stmt->s1);
+        n->s2 = stmt->s2;
+    }
+    else {
+        n->label = stmt->label;
+        n->s1 = inline_copy_stmt(stmt->s1);
+        n->s2 = inline_copy_stmt(stmt->s2);
+    }
+    return n;
+}
+
+static int
+inline_expr_cost(node, pcalls)
+    struct enode   *node;
+    int            *pcalls;
+{
+    int             n;
+
+    if (node == NULL)
+        return 0;
+    n = 1;
+    if (node->nodetype == en_fcall)
+        *pcalls += 1;
+    switch (node->nodetype) {
+    case en_icon:
+    case en_labcon:
+    case en_autocon:
+    case en_nacon:
+    case en_fcon:
+    case en_tempref:
+        return n;
+    default:
+        n += inline_expr_cost(node->v.p[0], pcalls);
+        n += inline_expr_cost(node->v.p[1], pcalls);
+        return n;
+    }
+}
+
+static int
+inline_stmt_ok(stmt, pcost, pcalls)
+    struct snode   *stmt;
+    int            *pcost;
+    int            *pcalls;
+{
+    while (stmt != NULL) {
+        if (stmt->stype == st_while || stmt->stype == st_for
+            || stmt->stype == st_do || stmt->stype == st_switch
+            || stmt->stype == st_goto || stmt->stype == st_asm)
+            return 0;
+        *pcost += 1;
+        *pcost += inline_expr_cost(stmt->exp, pcalls);
+        if (stmt->s1 != NULL && !inline_stmt_ok(stmt->s1, pcost, pcalls))
+            return 0;
+        /* default: s2 is the flag (snode *)1, not a statement. */
+        if (stmt->s2 != NULL && stmt->stype != st_for
+            && stmt->stype != st_case
+            && !inline_stmt_ok(stmt->s2, pcost, pcalls))
+            return 0;
+        stmt = stmt->next;
+    }
+    return 1;
+}
+
+static int
+inline_fcall_ok(node, self)
+    struct enode   *node;
+    char           *self;
+{
+    int             i;
+    char           *nm;
+
+    if (node == NULL)
+        return 1;
+    if (node->nodetype == en_fcall) {
+        if (node->v.p[0] == NULL || node->v.p[0]->nodetype != en_nacon)
+            return 0;
+        nm = node->v.p[0]->v.sp;
+        if (nm == NULL || (self != NULL && strcmp(nm, self) == 0))
+            return 0;
+        for (i = 0; i < ac_ninline; i++) {
+            if (strcmp(nm, ac_inlines[i].name) == 0)
+                return inline_fcall_ok(node->v.p[1], self);
+        }
+        return 0;
+    }
+    switch (node->nodetype) {
+    case en_icon:
+    case en_labcon:
+    case en_autocon:
+    case en_nacon:
+    case en_fcon:
+    case en_tempref:
+        return 1;
+    default:
+        if (!inline_fcall_ok(node->v.p[0], self))
+            return 0;
+        return inline_fcall_ok(node->v.p[1], self);
+    }
+}
+
+static int
+inline_stmt_calls_ok(stmt, self)
+    struct snode   *stmt;
+    char           *self;
+{
+    while (stmt != NULL) {
+        if (!inline_fcall_ok(stmt->exp, self))
+            return 0;
+        if (stmt->s1 != NULL && !inline_stmt_calls_ok(stmt->s1, self))
+            return 0;
+        if (stmt->s2 != NULL && stmt->stype != st_for
+            && stmt->stype != st_case
+            && !inline_stmt_calls_ok(stmt->s2, self))
+            return 0;
+        stmt = stmt->next;
+    }
+    return 1;
+}
+
+static int
+inline_addr_of_auto(node)
+    struct enode   *node;
+{
+    if (node == NULL)
+        return 0;
+    if (node->nodetype == en_autocon)
+        return 1;
+    switch (node->nodetype) {
+    case en_b_ref:
+    case en_ub_ref:
+    case en_w_ref:
+    case en_uw_ref:
+    case en_l_ref:
+    case en_ul_ref:
+    case en_ll_ref:
+    case en_ull_ref:
+    case en_m_ref:
+    case en_f_ref:
+    case en_d_ref:
+        /* Address is consumed by the load; not &param. */
+        if (node->v.p[0] != NULL && node->v.p[0]->nodetype == en_autocon)
+            return 0;
+        return inline_addr_of_auto(node->v.p[0]);
+    case en_icon:
+    case en_labcon:
+    case en_nacon:
+    case en_fcon:
+    case en_tempref:
+        return 0;
+    default:
+        if (inline_addr_of_auto(node->v.p[0]))
+            return 1;
+        return inline_addr_of_auto(node->v.p[1]);
+    }
+}
+
+static int
+inline_stmt_addr(stmt)
+    struct snode   *stmt;
+{
+    while (stmt != NULL) {
+        if (inline_addr_of_auto(stmt->exp))
+            return 1;
+        if (stmt->s1 != NULL && inline_stmt_addr(stmt->s1))
+            return 1;
+        if (stmt->s2 != NULL && stmt->stype != st_for
+            && stmt->stype != st_case
+            && inline_stmt_addr(stmt->s2))
+            return 1;
+        stmt = stmt->next;
+    }
+    return 0;
+}
+
+void
+inline_offer(sp, stmt)
+    SYM            *sp;
+    struct snode   *stmt;
+{
+    /*
+     * HEAD had no inliner.  Offer is off until x/step inlining in
+     * bd_render is proven not to feed .ldivs a 0 divisor.
+     */
+    (void) sp;
+    (void) stmt;
+}
+
+struct snode   *
+inline_copy_for_call(stmt)
+    struct snode   *stmt;
+{
+    int             saveg;
+    struct snode   *n;
+
+    saveg = global_flag;
+    global_flag = 1;
+    n = inline_copy_stmt(stmt);
+    global_flag = saveg;
+    return n;
+}
 
 void
 funcbody(sp)
@@ -115,7 +452,7 @@ funcbody(sp)
     SYM            *sp;
 {
     char           *names[MAX_FUNCPARMS];
-    int             nparms, poffset, i;
+    int             nparms, i;
     SYM            *sp1, *makeint();
 
     ++in_function;
@@ -137,7 +474,6 @@ funcbody(sp)
     lastfunc = sp;      /* Save the last function type */
     padstr(__funcbuf, lastfunc->name);
 
-    poffset = 8;        /* size of return block */
     nparms = 0;
 
     /*
@@ -147,33 +483,18 @@ funcbody(sp)
      */
     if (sp->tp->lst.head != NULL
         && (lastst == begin || lastst == semicolon)) {
-        for (sp1 = sp->tp->lst.head; sp1 != NULL; sp1 = sp1->next) {
-            param_set_offset(sp1, &poffset);
-            if (in_function == 1) {
-                sp1->storage_class = sc_auto;
-                sp1->storage_type = sc_parameter;
-#ifdef  GENERATE_DBX
-                dbx_ident(sp1);
-#endif
-            }
-        }
+        param_layout(sp);
     }
     else if (castbegin(lastst)) {
+        proto_ellipsis = 0;
         if (in_function > 1)
             declproto(&(sp->tp->lst), NULL );
         else
             declproto(&(sp->tp->lst), &lsyms );
+        if (proto_ellipsis)
+            sp->tp->qualifiers |= QUAL_VARIADIC;
         needpunc(closepa);
-        for (sp1 = sp->tp->lst.head; sp1 != NULL; sp1 = sp1->next) {
-            param_set_offset(sp1, &poffset);
-            if (in_function == 1) {
-                sp1->storage_class = sc_auto;
-                sp1->storage_type = sc_parameter;
-#ifdef  GENERATE_DBX
-                dbx_ident(sp1);
-#endif
-            }
-        }
+        param_layout(sp);
     }
     else if (lastst == id) {/* declare parameters */
         while (lastst == id) {
@@ -189,15 +510,10 @@ funcbody(sp)
         for (i = 0; i < nparms; ++i) {
             if ((sp1 = search(names[i], lsyms.head)) == NULL)
                 sp1 = makeint(names[i]);
-            param_set_offset(sp1, &poffset);
-            if (in_function == 1) {
-                sp1->storage_class = sc_auto;
-                sp1->storage_type = sc_parameter;
-#ifdef  GENERATE_DBX
-                dbx_ident(sp1);
-#endif
-            }
+            if (search(names[i], sp->tp->lst.head) == NULL)
+                insert(copysym(sp1), &sp->tp->lst);
         }
+        param_layout(sp);
     }
     if (lastst == semicolon) {
         getsym();
@@ -303,7 +619,7 @@ block(sp)
 
     cseg();
 
-    gen_strlab(sp->name);
+    gen_func_lab(sp);
 
 #if 0
     if (sp->storage_class == sc_static) {
@@ -314,8 +630,11 @@ block(sp)
     }
 #endif
 
-    if (!fatal)
+    if (!fatal) {
+        if (Options.Optimize)
+            inline_offer(sp, stmt);
         genfunc(stmt);
+    }
 
     flush_peep();
 

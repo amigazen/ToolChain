@@ -253,6 +253,10 @@ initstack()
 /*
  * this routine should be called before each expression is evaluated to make
  * sure the stack is balanced and all of the registers are marked free.
+ *
+ * Only sr_void / sr_void2 are still on A7.  Other leftover states are
+ * allocator bookkeeping — addq'ing them (the recent drain) walked A7
+ * past the return address and crashed ac-test in print_summary.
  */
 {
     while (stackptr > 0) {
@@ -696,6 +700,25 @@ freeop(ap)
 }
 
 void
+spill_addr_temps()
+{
+    struct amode   *ap1;
+    struct amode   *ap2;
+
+    /*
+     * jsr clobbers A0/A1.  Spill live address temps so validate()
+     * can reload them after the call.  px[y*w+x] kept px in A0
+     * across .lmuls; HEAD used a shift for y*32 so A0 survived.
+     * Must run before helper args are pushed so the spill is
+     * not TOS when .lmuls reads the dividend.
+     */
+    ap1 = temp_addr();
+    ap2 = temp_addr();
+    freeop(ap2);
+    freeop(ap1);
+}
+
+void
 flush_regs()
 {
     struct amode   *ap1, *ap2;
@@ -713,11 +736,7 @@ flush_regs()
     freeop(ap2);
     freeop(ap1);
 
-    ap1 = temp_addr();
-    ap2 = temp_addr();
-
-    freeop(ap2);
-    freeop(ap1);
+    spill_addr_temps();
 }
 
 struct amode   *

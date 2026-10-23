@@ -125,12 +125,26 @@ makenode(nt, v1, v2)
     struct enode   *ep;
 
     ep = (struct enode *) xalloc(SZ_ENODE);
+#if defined(AC_HOST_POSIX)
     ep->nodetype = nt;
     ep->size = 0;
     ep->constflag = 0;
     ep->signedflag = 1;
     ep->v.i = v1;
     ep->v.p[1] = v2;
+#else
+    /*
+     * bootstrap/self/Expr.s: words at 0/2/4/6, v.i at 8, v.p[1] at 12.
+     * Self-host C members can collapse onto offset 0, so `v.p[1] = v2`
+     * wipes nodetype and v1 (NULL for leaves) and putconst prints nothing.
+     */
+    *(short *) ((char *) ep + 0) = (short) nt;
+    *(short *) ((char *) ep + 2) = 0;
+    *(short *) ((char *) ep + 4) = 0;
+    *(short *) ((char *) ep + 6) = 1;
+    *(long *) ((char *) ep + 8) = v1;
+    *(struct enode **) ((char *) ep + 12) = v2;
+#endif
     return ep;
 }
 
@@ -285,6 +299,14 @@ types_compatible(tp1, tp2)
     if (equal_types(tp1, tp2))
         return (TRUE);
     if (is_inttype(tp1) && is_inttype(tp2))
+        return (TRUE);
+    /*
+     * K&R / AC widen a float parameter to double (declare + en_cfd push).
+     * The call still has type float, so float vs double must match or
+     * every fp_float_to_long(f) is a prototype mismatch.
+     */
+    if ((tp1->type == bt_float || tp1->type == bt_double)
+        && (tp2->type == bt_float || tp2->type == bt_double))
         return (TRUE);
     if (is_pointer(tp1) && is_pointer(tp2))
         return (TRUE);
@@ -820,9 +842,13 @@ primary(node)
             {
                 int             esz;
 
-                /* Incomplete array (size 0): index is already a byte offset. */
+                /*
+                 * Size 0: incomplete array, index is already a byte offset.
+                 * Size 1: char/uchar, i*1 must not go through .lmuls
+                 * (bd_checksum data[i] did jsr per byte).
+                 */
                 esz = type_size(tptr);
-                if (esz <= 0)
+                if (esz <= 1)
                     qnode = rnode;
                 else {
                     qnode = makenode(en_icon, (long) esz, NULL);
@@ -1428,20 +1454,30 @@ addops(node)
         }
         if (tp1->type == bt_pointer) {
             if (tp2->type != bt_pointer) {
+                int             stride;
+
                 tp2 = forcefit(NULL, &stdint, &ep2, tp2);
-                ep3 = makenode(en_icon, (long) pointer_stride(tp1->btp), NULL);
-                ep3->constflag = 1;
-                ep2 = makenode(en_mul, ep3, ep2);
-                ep2->constflag = ep2->v.p[1]->constflag;
+                stride = pointer_stride(tp1->btp);
+                if (stride > 1) {
+                    ep3 = makenode(en_icon, (long) stride, NULL);
+                    ep3->constflag = 1;
+                    ep2 = makenode(en_mul, ep3, ep2);
+                    ep2->constflag = ep2->v.p[1]->constflag;
+                }
             }
         }
         else if (tp2->type == bt_pointer) {
             if (tp1->type != bt_pointer) {
+                int             stride;
+
                 tp1 = forcefit(NULL, &stdint, &ep1, tp1);
-                ep3 = makenode(en_icon, (long) pointer_stride(tp2->btp), NULL);
-                ep3->constflag = 1;
-                ep1 = makenode(en_mul, ep3, ep1);
-                ep1->constflag = ep1->v.p[1]->constflag;
+                stride = pointer_stride(tp2->btp);
+                if (stride > 1) {
+                    ep3 = makenode(en_icon, (long) stride, NULL);
+                    ep3->constflag = 1;
+                    ep1 = makenode(en_mul, ep3, ep1);
+                    ep1->constflag = ep1->v.p[1]->constflag;
+                }
             }
         }
         tp1 = forcefit(&ep1, tp1, &ep2, tp2);
@@ -1896,8 +1932,13 @@ asnop(node)
             getsym();
             tp2 = asnop(&ep2);
             if (tp1->type == bt_pointer) {
-                ep3 = makenode(en_icon, (long) pointer_stride(tp1->btp), NULL);
-                ep2 = makenode(en_mul, ep2, ep3);
+                int             stride;
+
+                stride = pointer_stride(tp1->btp);
+                if (stride > 1) {
+                    ep3 = makenode(en_icon, (long) stride, NULL);
+                    ep2 = makenode(en_mul, ep2, ep3);
+                }
             }
             goto ascomm2;
         case asminus:

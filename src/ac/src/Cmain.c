@@ -175,7 +175,12 @@ char *HelpMsg[] = {
     "\t-p [0|file]\tCreate or use precompiled header\n",
     "\t-q\t\tRun quietly\n",
     "\t-r\t\tUse library for integer math\n",
+    "\t-rr\t\tparameters=register (SAS/C @name / D0 D1 A0 A1)\n",
+    "\t-rb\t\tparameters=both (_name stub + @name)\n",
+    "\t-rs\t\tparameters=stack (default)\n",
+    "\t-parms=mode\tstack, register, or both (also parameters=)\n",
     "\t-S\t\tEnable stack checking\n",
+    "\t-cpu=68020\tEmit 68020 mulu.l/divu.l (default 68000)\n",
     "\t-W error\t\tTreat warnings as errors\n",
     "\t-W no-error\t\tDon't treat warnings as errors\n",
     "\t-W column\t\tShow column numbers in error messages\n",
@@ -242,6 +247,49 @@ add_option(TABLE *tbl, char *cmd)
     --global_flag;
 }
 
+int
+parse_cpu_option(arg)
+    char           *arg;
+{
+    if (arg == NULL)
+        return 0;
+    if (strcmp(arg, "-cpu=68020") == 0
+        || strcmp(arg, "-m68020") == 0
+        || strcmp(arg, "-mcpu=68020") == 0) {
+        OPT_REF(OPT_OFF_Cpu020) = 1;
+        return 1;
+    }
+    if (strcmp(arg, "-cpu=68000") == 0
+        || strcmp(arg, "-m68000") == 0
+        || strcmp(arg, "-mcpu=68000") == 0) {
+        OPT_REF(OPT_OFF_Cpu020) = 0;
+        return 1;
+    }
+    return 0;
+}
+
+int
+strip_cpu_options(argc, argv)
+    int             argc;
+    char          **argv;
+{
+    int             i;
+    int             j;
+
+    if (argv == NULL)
+        return argc;
+    j = 1;
+    for (i = 1; i < argc; i++) {
+        if (parse_cpu_option(argv[i]))
+            continue;
+        argv[j] = argv[i];
+        j++;
+    }
+    if (j < argc)
+        argv[j] = NULL;
+    return j;
+}
+
 void
 default_options(void)
 {
@@ -298,6 +346,8 @@ main(int argc, char **argv)
     open_stdio();
 #endif
 
+    argc = strip_parms_options(argc, argv);
+    argc = strip_cpu_options(argc, argv);
     argc0 = argc;
     if (frontend_mode == FE_CC) {
         ac_dbg("acdbg: parse_cc begin\n");
@@ -541,10 +591,11 @@ int
 openfiles(char *s)
 {
     /*
-     * Do not fclose(stderr) here.  That was an ac.lib FILE-table hack.
-     * Under cclib, stderr often aliases the same FILE* as stdout
-     * (ErrorOutput == Output); closing it makes the next fputs(stdout)
-     * hit CClib panic code 20 (stale/forged stream).
+     * Do not fclose(stderr) here.  That was an old ac.lib FILE-table hack
+     * to free a slot.  Diagnostics should keep using stderr; modern
+     * cclib keeps stdout/stderr as distinct FILE* (shared FileDesc when
+     * ErrorOutput == Output), so closing stderr would only drop one
+     * ref — still pointless for the compiler.
      */
 
     if (!OPT_REF(OPT_OFF_Quiet) && frontend_mode != FE_CC) {
