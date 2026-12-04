@@ -4,15 +4,6 @@ AC is a freely distributable C99 compatible C compiler for Amiga, based on prior
 
 The current version is **AC 4.1**. AC compiles C to Motorola 680x0 assembly in A68k syntax, for the 68000 to the 68040. It runs on AmigaOS, where it can compile itself, and on POSIX hosts such as macOS and Linux as a cross compiler. AC is written in ANSI C89, so it builds with SAS/C, with itself and with any modern C compiler.
 
-See [CHANGELOG.md](CHANGELOG.md) for the full list of changes in each version and [IMPLEMENTATION_DEFINED.md](IMPLEMENTATION_DEFINED.md) for how AC resolves the C89 implementation-defined behaviours.
-
-## Copyright and Distribution
-
-**PDC Compiler 3.30 Copyright (C) 1989 Paul Petersen and Lionel Hummel.**
-**PDC Software Distribution (C) 1989 Lionel Hummel and Paul Petersen.**
-
-This code is freely redistributable upon the conditions that this notice remains intact and that modified versions of this file not be distributed as part of the PDC Software Distribution without the express consent of the copyright holders.
-
 ## Why a new C compiler?
 
 In 2026 the Amiga has two C compilers that are still maintained: GCC and VBCC.
@@ -31,7 +22,7 @@ AC aims to be a compiler for that SAS/C code which also accepts the C99-C23 feat
 ## AC Features
 
 ### C language
-- **C89/C90** - The full language, with the implementation-defined choices documented in [IMPLEMENTATION_DEFINED.md](IMPLEMENTATION_DEFINED.md). `__STDC_VERSION__` is 199901.
+- **C89/C90** - `__STDC_VERSION__` is 199901.
 - **C99**:
   - `long long` and `unsigned long long`, with every operator including the op-assign forms, `++`/`--` and `switch`.
   - `_Bool` and `<stdbool.h>`.
@@ -65,27 +56,6 @@ AC aims to be a compiler for that SAS/C code which also accepts the C99-C23 feat
 - **Large programs** - `-code=far` for modules over 32K. Objects and stack frames can be larger than 64K.
 
 ## Using AC
-
-### Toolchain
-
-AC writes assembly source. A complete build uses:
-
-- **AC** - the compiler (`ac` on the Amiga, `AC` on a POSIX host).
-- **A68k 4.x** - the assembler (A68kEnh 3.01 + AmigaZen 4.01, from `github/a68k-amiga`). It accepts the 68020+ instructions and the `MACHINE` directive AC emits.
-- **Alink** - the linker (Blink also works for most programs).
-- **The C runtime** - cclib.library (shared) with AC's own startup code in `src/crt`:
-  - `ac_start.o`, which must be linked first.
-  - `ac_crt.o`, `ac_lvos.o`, `ac_lmath.o`, `ac_llmath.o`, `ac_fdopen.o` and `ac_fdtopen.o`.
-  - `ac_ieee.lib`, which every program links. It holds the floating-point glue, the `<math.h>` functions and the string helpers.
-  - The SDK's `amiga.lib`, and `math.lib` for the remaining maths extras.
-
-```
-ac -c -o hello.s hello.c
-A68k -ohello.o hello.s
-Alink WITH hello.with
-```
-
-`hello.with` lists the startup code first, then the program's objects, then the libraries. `src/Makefile` (target `hello-dos`) shows a complete example.
 
 ### Command-line options
 
@@ -138,10 +108,6 @@ On the Amiga, headers are searched in this order:
 2. The `-I` directories, in order.
 3. `include:`.
 
-### Stack
-
-AC needs a large stack. The Amiga build of `ac` declares a 256K stack.
-
 ## Building AC
 
 ### On a POSIX host (macOS, Linux)
@@ -174,25 +140,3 @@ The comments at the top of `src/Makefile` describe every target. The compiler is
 - **`scripts/fuzz_expr.py`** - Compares random expressions compiled by AC with the host compiler's results.
 - **Real code** - `scripts/mbedtls_selftest.py` and `scripts/mbedtls_tls_test.py` build Mbed TLS 4 with AC and run its self-tests and real TLS 1.2/1.3 handshakes on the emulator. `make test-bearssl` builds BearSSL, and `make test-ndk` compiles every NDK include.
 - **`scripts/bench_host.py`** - Runs the Benchwork kernels and reports cycle counts.
-
-## History
-
-AC continues PDC, the Publicly Distributable C compiler:
-
-- **Fish disk #110** - Gathered Charlie Gibb's assembler and Jeff Lydiatt's PDC port.
-- **PDC 3.1** - Paul Petersen added floats and an integrated preprocessor, and fixed many bugs.
-- **PDC 3.2** - Repackaging and maintenance release (limited distribution).
-- **PDC 3.33** (1989) - ANSI preprocessor, function prototypes, structure passing and assignment, Lattice libcall pragmas, pre-compiled headers, inline builtins, stack checking and DBX debugging information.
-- **AC 4.0** - Renamed and modernised by amigazen project:
-  - C99 `long long`, `_Bool`, mixed declarations and variadic macros.
-  - SAS/C keywords and pragmas.
-  - GCC-style diagnostics, self-hosting, and a POSIX host build.
-  - Fixes for the PDC 3.33 known bugs (`&` of char/short parameters, stack frames over 32K).
-- **AC 4.1** - Builds Mbed TLS, AmiTLS and BearSSL:
-  - C99 initialisers and compound literals.
-  - SAS/C `__asm` register functions.
-  - 68010-68040 targets.
-  - Direct IEEE maths.
-  - Inlining and a much faster code generator, verified by running the generated code under emulation.
-
-PDC 3.33 shipped with the A68k assembler, the BLink linker, the CCX front end and the PDC.lib and Math.lib libraries. AC 4.1 uses A68k 4.x, Alink, cclib.library and its own runtime in `src/crt` instead.
