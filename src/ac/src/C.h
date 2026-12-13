@@ -49,6 +49,8 @@ enum e_sym {
     kw_int8, kw_uint8, kw_int16, kw_uint16,
     kw_int32, kw_uint32, kw_int64, kw_uint64,
     kw_intptr, kw_uintptr, kw_intmax, kw_uintmax,
+    /* POSIX <sys/types.h> names: same role as int32_t (single tokens). */
+    kw_off_t, kw_ssize_t, kw_mode_t, kw_time_t, kw_size_t,
     /* C23 constants / no-op aliases of existing behaviour */
     kw_true, kw_false, kw_nullptr,
     kw_restrict, kw_inline, kw_noreturn,
@@ -60,8 +62,10 @@ enum e_sym {
 
 /*
  * C23 spellings (and, or, not, compl, ...) are lexer keywords for user code.
- * Implementation sources use sym_* names above - do not #define and/or back:
- * the self-hosted compiler rejects #define on keyword tokens.
+ * Implementation sources use sym_* names above - do not #define and/or:
+ * those become operator tokens (land/lor), not kw_*, and are not #define
+ * names.  kw_* C23 keywords (true, false, bool, inline, restrict) may be
+ * #defined so SAS/C compiler.h and Dhrystone compile.
  */
 
 enum e_sc {
@@ -90,6 +94,7 @@ struct slit {
     long        len;
     enum e_sym      type;
     char       *str;
+    int         owned;  /* dumped after the function that uses it */
 };
 
 struct sym;     /* forward */
@@ -108,6 +113,7 @@ struct typ {
     char       *sname;
     char        qualifiers; /* type qualifiers: const=1, volatile=2 */
     char        mem_section; /* memory section: chip=1, far=2, near=3, fast=4 */
+    char        kr_func;    /* bt_func/bt_ifunc from an identifier list: no prototype */
 };
 
 struct sym {
@@ -138,13 +144,24 @@ struct sym {
  * are not truncated (Mac crash in list_var with multiple globals).
  */
 #include "host_posix.h"
+
+/*
+ * Exit status for a failed compile: 1 on POSIX hosts; 20 (RETURN_FAIL,
+ * as SAS/C's sc) on the Amiga, so an AmigaDOS script (FailAt 10) or smake
+ * stops on it - exit(1) is below FailAt and a failed compile went on.
+ */
+#if defined(AC_HOST_POSIX)
+#define AC_FAIL     1
+#else
+#define AC_FAIL     20
+#endif
 #if defined(AC_HOST_POSIX)
 #define SZ_SYM      ((int)sizeof(struct sym))
 #define SZ_TYP      ((int)sizeof(struct typ))
 #define SZ_ENODE    24
 #else
 #define SZ_SYM      28
-#define SZ_TYP      26
+#define SZ_TYP      28  /* 27 bytes of fields, padded to even */
 #define SZ_ENODE    16
 #endif
 #define ICON16L(v)  ((long)((short)((unsigned long)(v) & (unsigned long)65535)))
@@ -160,11 +177,26 @@ extern int      d16_ok(long v);
 /* Type qualifier constants */
 #define QUAL_CONST     1
 #define QUAL_VOLATILE  2
+#define QUAL_VARIADIC  4   /* prototype ended with ... - always _name / stack */
 #define QUAL_INTERRUPT 8
 #define QUAL_REGARGS   16
 #define QUAL_STDARGS   32
 #define QUAL_SAVEDS    64
-#define QUAL_ASM       128  /* SAS/C __asm: registerized parameters */
+#define QUAL_ASM       128  /* SAS/C __asm: registerized parameters; stays _name */
+/* Calling-convention keywords: belong on the bt_func type, never the return type */
+#define QUAL_CALLCONV  (QUAL_INTERRUPT | QUAL_REGARGS | QUAL_STDARGS | QUAL_SAVEDS)
+
+/* SAS/C parameters= : stack (default), register (@name), both (_name stub + @name) */
+#define PARMS_STACK     0
+#define PARMS_REGISTER  1
+#define PARMS_BOTH      2
+
+/* SAS/C __regargs placement: first two integrals D0/D1, first two pointers A0/A1 */
+#define RA_STACK        0
+#define RA_D0           1
+#define RA_D1           2
+#define RA_A0           3
+#define RA_A1           4
 
 /* Memory section constants */
 #define MEM_CHIP       1
@@ -194,6 +226,7 @@ extern int      d16_ok(long v);
 struct enode;
 
 /* Type system function declarations */
+extern TYP *copy_type();
 extern TYP *integer_promote(TYP *tp, struct enode **node);
 extern TYP *array_decay(TYP *tp, struct enode **node);
 extern TYP *usual_arithmetic_conversions(TYP *tp1, TYP *tp2, struct enode **node1, struct enode **node2);
@@ -205,6 +238,9 @@ extern TYP *usual_arithmetic_conversions(TYP *tp1, TYP *tp2, struct enode **node
 #define MAX_IDP1    65
 #define MAX_STRLEN  1024
 #define MAX_STLP1   1025
+#define MAX_LINE    32768   /* logical source line / macro text */
+/* A target unsigned long held in a host long (64-bit on LP64 hosts). */
+#define U32(x)      ((unsigned long) (x) & 0xffffffffUL)
 #define MAX_FUNCPARMS 99
 
 #define ERR_SYNTAX  0

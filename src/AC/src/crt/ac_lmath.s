@@ -28,395 +28,281 @@
 *   If the third column is greater than zero, or the total of the second column
 *   is greater than 2^16, then there is an overflow condition.
 *****************************************************************************
-*                                                                           *
-*       .lmuls  long signed multiply                                        *
-*                                                                           *
-*       multiplies two long operands on the stack and returns the           *
-*       result on the stack, along with the second operand.                 *
-*                                                                           *
+*
+*       .lmuls .lmulu   32-bit multiply, stack arguments
+*
+*       4(A7) = a, 8(A7) = b on entry; the low 32 bits of a*b replace a.
+*       Every register is preserved (GenCode uses these when D0/D1 hold
+*       live values).  The work is .rmulu's, fast paths included.
+*
 *****************************************************************************
                XDEF    .lmuls
+               XDEF    .lmulu
 .lmuls:
-               link    A6,#0           ; Link the current frame
-               movem.l D0-D4,-(A7)     ; Save the registers
-               tst.w   8(A6)           ; Test the high word for zero
-               bne     Lmul1           ;       do a full multiply
-               tst.w   12(A6)          ; Test the high word for zero
-               bne     Lmul1           ;       do a full multiply
-               move.w  10(A6),D0       ; Move the first word
-               mulu    14(A6),D0       ; Do a half multiply
-               move.l  D0,8(A6)        ; Replace the answer on the stack
-               movem.l (A7)+,D0-D4     ; Restore the registers
-               unlk    A6
-               rts                     ; Return answer in D0
-Lmul1:
-               move.l  #1,D4           ; Load the sign of the answer
-               move.l  8(A6),D2        ; Load the first argument into D2
-               bge     Lmul2
-               neg.l   D2              ; Make first argument positive
-               neg.l   D4              ; Adjust the sign of the result
-Lmul2:
-               move.l  12(A6),D3       ; Load the second argument into D3
-               bge     Lmul3
-               neg.l   D3              ; Make the second argument positive
-               neg.l   D4              ; Adjust the sign of the result
-Lmul3:
-               clr.l   D0              ; Clear high word of D0
-               move.w  D2,D0           ; Move low word of first argument
-               mulu    D3,D0           ; Multiply by low word of second arg
-               move.w  D2,D1           ; Save low word of first arg
-               swap    D2              ; Exchange low and high word of arg #1
-               mulu    D3,D2           ; Multiply by low word of arg #2
-               swap    D3              ; Exchange low and high word of arg #2
-               mulu    D3,D1           ; Multiply high word of #2 by low #1
-               add.l   D2,D1           ; Add the partial results
-               swap    D1              ; Swap the low and high of partial ans.
-               clr.w   D1              ; Clear the unneeded low word
-               add.l   D1,D0           ; Add the partial results to get ans.
-               tst.l   D4              ; Test if the result should be negative
-               bge     Lmul4
-               neg.l   D0              ; Change result
-Lmul4:
-               move.l  D0,8(A6)        ; Replace the answer on the stack
-               movem.l (A7)+,D0-D4     ; Restore the registers
-               unlk    A6
+.lmulu:
+               movem.l D0-D1,-(A7)
+               movem.l 12(A7),D0-D1    ; a, b
+               bsr     .rmulu
+               move.l  D0,12(A7)
+               movem.l (A7)+,D0-D1
                rts
 
 ******************************************************************************
-*                                                                            *
-*       .lmulu   long unsigned multiply (LMU)                                *
-*                                                                            *
-*       multiplies two long operands on the stack and returns the            *
-*       result on the stack, along with the second operand.                  *
-*                                                                            *
-******************************************************************************
-               XDEF    .lmulu
-.lmulu:
-               link    A6,#0           ; Link the current frame
-               movem.l D0-D3,-(A7)     ; Save the registers
-               tst.w   8(A6)
-               bne     LMUTough
-               tst.w   12(A6)
-               bne     LMUTough
-               move.w  10(A6),D0       ; Both operands fit in 16 bits
-               mulu    14(A6),D0
-               bra     LMUDone
-LMUTough:
-               ; C unsigned long multiply is low 32 bits of the 64-bit
-               ; product (wrap).  Saturating to $FFFFFFFF (old SIGFPE
-               ; path) broke Knuth-style hashes: 0x10000*0x10000 is 0.
-               move.l  8(A6),D2
-               move.l  12(A6),D3
-               clr.l   D0
-               move.w  D2,D0
-               mulu    D3,D0           ; l1 * l2
-               move.w  D2,D1
-               swap    D2
-               mulu    D3,D2           ; u1 * l2
-               swap    D3
-               mulu    D3,D1           ; u2 * l1
-               add.l   D2,D1           ; mid (low 32 is enough for wrap)
-               swap    D1
-               clr.w   D1              ; (mid & $FFFF) << 16
-               add.l   D1,D0           ; wrap
-LMUDone:
-               move.l  D0,8(A6)        ; Replace the answer on the stack
-               movem.l (A7)+,D0-D3     ; Restore the registers
-               unlk    A6
-               rts                     ; Also return answer in D0
-
-******************************************************************************
-*                                                                            *
-*       .ldivs   long signed divide                                          *
-*                                                                            *
-*       divides two long operands on the stack and returns the               *
-*       result on the stack, along with the second operand.                  *
-*                                                                            *
-******************************************************************************
-
-               XDEF    .ldivs
-.ldivs:
-               link    A6,#0           ; Link the current frame
-               movem.l D0,-(A7)        ; Save the registers
-
-               tst.w   12(A6)          ; Test the high word of arg #2
-               bne.s   Ldiv1           ; If not zero do a full divide
-               move.l  8(A6),D0        ; Test the high word of arg #1
-               bmi.s   Ldiv1           ; If negative do full divide
-               divu    14(A6),D0       ; Perform the division
-               bvs.s   Ldiv1           ; If overflow then do full divide
-               and.l   #65535,D0       ; Mask the results into 16 bits
-
-               move.l  D0,8(A6)        ; Replace the answer on the stack
-               movem.l (A7)+,D0        ; Restore the registers
-               unlk    A6
-               rts                     ; Return to the caller
-Ldiv1:
-               movem.l D1-D5,-(A7)     ; Save the aux registers
-               move.l  #1,D5           ; Set the sign of the result
-               move.l  8(A6),D0        ; Load arg #1
-               bge.s   Ldiv2           ; If negative, then
-               neg.l   D0              ;       adjust the sign of arg #1
-               neg.l   D5              ;       and the result
-Ldiv2:
-               move.l  D0,D3           ; Save arg #1
-               move.l  12(A6),D1       ; Load arg #2
-               bge.s   Ldiv3           ; If negative, then
-               neg.l   D1              ;       adjust the sign of arg #2
-               neg.l   D5              ;       and the result
-Ldiv3:
-               move.l  D1,D4           ; Save arg #2
-               cmp.l   #65536,D1       ; If the divisor is bigger than a word
-               bge.s   Ldiv4           ;       do the big division algorithm
-               clr.w   D0              ; Clear the low word of arg #1
-               swap    D0              ; Move high word into low word
-               divu    D1,D0           ; Get partial results
-               move.w  D0,D2           ; and Save into reg D2
-               move.w  D3,D0           ; Move low word of arg #1 into D0
-               divu    D1,D0           ; Get more partial results
-               swap    D0              ; Exchange low and high words of result
-               move.w  D2,D0           ; Move low word of partial into D0
-               swap    D0              ; Exchange low and high words
-               bra.s   Ldiv6
-Ldiv4:
-               lsr.l   #1,D0           ; Divide denumerator
-               lsr.l   #1,D1           ; and numerator by 2
-               cmp.l   #65536,D1       ; If still too big then
-               bge.s   Ldiv4           ; repeat
-               divu    D1,D0           ; Perform the division
-               and.l   #65535,D0       ; Mask the results to 16 bits
-               move.l  D0,D2           ; Save the preliminary result
-               move.l  D0,-(A7)        ; Test the result by multiplying
-               move.l  D4,-(A7)        ;       The quoient by the divisor
-               bsr     .lmuls          ;       Call the multiply routine
-               move.l  (A7)+,D0        ;       Retrieve the answer
-               add.w   #4,A7           ;       Adjust the stack pointer
-               cmp.l   D0,D3           ; If our guess is too hight
-               bge.s   Ldiv5           ;       Then
-               subq.l  #1,D2           ;               adjust our guess down
-Ldiv5:
-               move.l  D2,D0           ; Move the results into D0
-Ldiv6:
-               tst.l   D5              ; Test the sign of the result
-               bge.s   Ldiv7           ; If negative
-               neg.l   D0              ;       then adjust the result
-Ldiv7:
-               move.l  D0,8(A6)        ; Replace the answer on the stack
-               movem.l (A7)+,D1-D5     ; Restore the aux registers
-               movem.l (A7)+,D0        ; Restore the registers
-               unlk    A6
-               rts                     ; Return to the caller
-
-******************************************************************************
-*                                                                            *
-*       .ldivu   long unsigned divide (LDU)                                  *
-*                                                                            *
-*       divides two long operands on the stack and returns the               *
-*       result on the stack, along with the second operand.                  *
-*                                                                            *
+*
+*       .ldivs .ldivu .lmods .lmodu   32-bit divide and remainder
+*
+*       Stack on entry (after link A6):  8(A6) = dividend, 12(A6) = divisor.
+*       The result replaces the dividend at 8(A6).  Every register is
+*       preserved.  C99 rules: quotients truncate toward zero and the
+*       remainder takes the sign of the dividend.  A zero divisor traps
+*       (divu), as the 68000 does.
+*
+*       All four share one unsigned core:
+*         divisor < 65536:  two 32/16 divu steps (quotient digit by digit)
+*         divisor >= 65536: the quotient fits in 16 bits, so 16 steps of
+*                           shift-and-subtract finish it
+*
 ******************************************************************************
 
                XDEF    .ldivu
+               XDEF    .lmodu
+               XDEF    .ldivs
+               XDEF    .lmods
 .ldivu:
-               link    A6,#0           ; Link the current frame
-               movem.l D0,-(A7)        ; Save the registers
-
-               move.l  8(A6),D0        ; Get the dividend
-               tst.w   12(A6)          ; Test the high word of divisor
-               bne.s   LDULookCloser   ; If not zero, then maybe a full divide
-               divu    14(A6),D0       ; Else it could be real easy
-               bvs.s   LDU32           ; If overflow then do full 32-bits
-               and.l   #65535,D0       ; Mask the results into 16 bits
-               move.l  D0,8(A6)        ; Replace the answer on the stack
-LDUExit:
-               movem.l (A7)+,D0        ; Restore the registers
-               unlk    A6
-               rts                     ; Return to the caller
-LDU32:
-               movem.l D1/D2,-(A7)
-               move.w  14(A6),D1       ; We'll need the denominator a bit more
-               moveq   #0,D2
-               swap    D0
-               move.w  D0,D2
-               divu    D1,D2
-               move.w  D2,8(A6)        ; The MSW of the answer
-               swap    D2
-               move.w  D2,D0
-               swap    D0
-               divu    D1,D0
-               move.w  D0,10(A6)       ; The LSW of the answer
-               movem.l (A7)+,D1/D2
-               bra     LDUExit
-LDULookCloser:
-               movem.l D1-D5,-(A7)     ; Save the aux registers
-               move.l  12(A6),D1       ; Load arg #2 (divisor) into D1
-               cmp.l   D1,D0           ; Screen other simple cases
-               bgt     LDULong
-               beq     LDUOne
-               move.l  #0,D0
-               bra     LDUDone
-LDUOne:
-               move.l  #1,D0
-               bra     LDUDone
-LDULong:
-               move.l  D0,D5           ; Save the original numerator
-               move.l  D1,D3           ; Save the original denominator
-LDULoop:
-               lsr.l   #1,D0           ; Divide numerator
-               lsr.l   #1,D1           ; and denomenator by 2
-               cmp.l   #65536,D1       ; If still too big then
-               bge.s   LDULoop         ; repeat
-               divu    D1,D0           ; Perform the division
-               and.l   #$FFFF,D0       ; Mask out the remainder
-               move.l  D0,D2           ; Save the preliminary result
-LDUTest:
-	       move.l  D3,-(A7)        ; Test the result by multiplying
-               move.l  D2,-(A7)
-               bsr     .lmulu          ;       Call the multiply routine
-	       
-	     
-               move.l  (A7)+,D0        ;       Retrieve the answer
-               addq.w  #4,A7
-               cmp.l   D5,D0
-               beq.s   LDUGood
-               blt.s   LDUChkRem
-               subq.l  #1,D2
-               bra.s   LDUTest         ; Retry test (is this necessary?)
-LDUChkRem:
-               move.l  D5,D4
-               sub.l   D0,D4
-               cmp.l   D3,D4           ; If low by the denominator or more
-               ble.s   LDUGood         ;       Then
-               addq.l  #1,D2           ;               adjust our guess up
-               bra.s   LDUTest
-LDUGood:
-               move.l  D2,D0           ; Move the results into D0
-LDUDone:
-               move.l  D0,8(A6)        ; Replace the answer on the stack
-               movem.l (A7)+,D1-D5     ; Restore the aux registers
-               bra     LDUExit
-
-******************************************************************************
-*
-*       .lmods  long signed modulus (remainder)
-*
-*       Compute the remainder of the two long operands on the stack and
-*               returns the result on the stack, along with the second operand.
-*
-******************************************************************************
-
-                        XDEF    .lmods
-.lmods:
-               link    A6,#0           ; Link the current frame
-               movem.l D0-D4,-(A7)     ; Save the registers
-
-               tst.w   12(A6)          ; Test the high word of arg #2
-               bne.s   Lmod1           ; If non-zero do a full remainder
-               move.l  8(A6),D0        ; Test the first argument
-               bmi.s   Lmod1           ; If negative then do a full remainder
-               divu    14(A6),D0       ; Perform the modulus
-               bvs.s   Lmod1           ; If overflow then do a full remainder
-               clr.w   D0              ; Clear the quotient part
-               swap    D0              ; Swap the remainder into the low word
-
-               move.l  D0,8(A6)        ; Replace the answer on the stack
-               movem.l (A7)+,D0-D4     ; Restore the registers
-               unlk    A6
-               rts                     ; Return to the caller
-Lmod1:
-               move.l  #1,D4           ; Set the sign of the result
-               move.l  8(A6),D0        ; Get the first argument
-               bge.s   Lmod2           ; If negative, then
-               neg.l   D0              ;       adjust the sign of the argument
-               neg.l   D4              ;       and of the result
-Lmod2:
-               move.l  D0,D2           ; Save the first argument
-               move.l  12(A6),D1       ; Get the second argument
-               bge.s   Lmod3           ; If negative, then
-               neg.l   D1              ;       adjust the sign of the argument
-Lmod3:
-               cmp.l   #65536,D1       ; If the moduli is to large, then
-               bge.s   Lmod4           ;       use the complete algorithm
-               clr.w   D0              ; Clear the low word of arg #1
-               swap    D0              ; Exchange low and high words
-               divu    D1,D0           ; Do division to get partial result
-               move.w  D2,D0           ; Replace low word of arg #1 with arg #2
-               divu    D1,D0           ; Do division to get partial result
-               clr.w   D0              ; Clear the low word
-               swap    D0              ; Exchange low and high words
-               bra.s   Lmod7           ; Exit from this routine
-Lmod4:
-               move.l  D1,D3           ; Save the second argument
-Lmod5:
-               lsr.l   #1,D0           ; Divide both the dividend and the
-               lsr.l   #1,D1           ; Quotient by 2 until
-               cmp.l   #65536,D1       ; They both fit in bounds
-               bge.s   Lmod5
-               divu    D1,D0           ; Perform the division
-               and.l   #65535,D0       ; Mask the results to 16 bits
-
-               move.l  D0,-(A7)        ; Multiply the quoient
-               move.l  D3,-(A7)        ;       By the divisor
-               bsr     .lmuls          ; Do the multiply
-               move.l  (A7)+,D0        ; Retreive the results
-               add.w   #4,A7           ; And adjust the stack
-
-               cmp.l   D0,D2           ; If the product is greater
-               bcc.s   Lmod6           ; Than what we started with, then
-               sub.l   D3,D0           ;       subract off the divisor
-Lmod6:
-               sub.l   D2,D0           ; Get the remainder since we subtracted
-               neg.l   D0              ; backwords, we will just negate the answer
-Lmod7:
-               tst.l   D4              ; Check the sign of the result
-               bge.s   Lmod8           ; If it should be negative, then
-               neg.l   D0              ;       adjust our answer
-Lmod8:
-               move.l  D0,8(A6)        ; Replace the answer on the stack
-               movem.l (A7)+,D0-D4     ; Restore the registers
-               unlk    A6
-               rts                     ; Return to the caller
-
-******************************************************************************
-*
-*       .lmodu  long unsigned modulus (LMU)
-*
-*       Compute the remainder of the two long operands on the stack and
-*               returns the result on the stack, along with the second operand.
-*
-******************************************************************************
-
-                        XDEF    .lmodu
+               movem.l D0-D1,-(A7)
+               movem.l 12(A7),D0-D1    ; dividend, divisor
+               bsr     .rdivu
+               bra.s   LSdone
 .lmodu:
-               link    A6,#0           ; Link the current frame
-               movem.l D0-D3,-(A7)     ; Save the registers
+               movem.l D0-D1,-(A7)
+               movem.l 12(A7),D0-D1
+               bsr     .rmodu
+               bra.s   LSdone
+.ldivs:
+               movem.l D0-D1,-(A7)
+               movem.l 12(A7),D0-D1
+               bsr     .rdivs
+               bra.s   LSdone
+.lmods:
+               movem.l D0-D1,-(A7)
+               movem.l 12(A7),D0-D1
+               bsr     .rmods
+LSdone:
+               move.l  D0,12(A7)
+               movem.l (A7)+,D0-D1
+               rts
 
-               move.l  8(A6),D0        ; Get the base
-               tst.w   12(A6)          ; Test the HIGH word of the modulus
-               bne.s   LMUfull         ; If non-zero do a full remainder
-               divu    14(A6),D0       ; Perform the modulus
-               bvs.s   LMUfull         ; If overflow then do a full remainder
-               clr.w   D0              ; Clear the quotient part
-               swap    D0              ; Swap the remainder into the low word
+*****************************************************************************
+* Register entry points (GenCode gen_lmath_helper): D0 op D1 -> D0.
+* Only D0/D1 change; no frame, no stack arguments.  The low 32 bits of a
+* product are the same signed or unsigned, so .rmuls is .rmulu.
+*****************************************************************************
 
-               move.l  D0,8(A6)        ; Replace the answer on the stack
-               movem.l (A7)+,D0-D3     ; Restore the registers
-               unlk    A6
-               rts                     ; Return to the caller
-LMUfull:
-               move.l  12(A6),D3       ; Get the ENTIRE modulus
-               move.l  D0,D2           ; Put the base in a safe register
+               XDEF    .rdivu
+.rdivu:
+               move.l  D2,-(A7)
+               move.l  D1,D2
+               swap    D2
+               tst.w   D2
+               bne.s   LRdu1           ; divisor >= 65536
+               move.l  D0,D2
+               divu    D1,D2
+               bvs.s   LRdu1           ; quotient > 65535
+               moveq   #0,D0
+               move.w  D2,D0
+               move.l  (A7)+,D2
+               rts
+LRdu1:
+               move.l  (A7)+,D2
+               movem.l D2-D3,-(A7)
+               bsr     LQcore
+               movem.l (A7)+,D2-D3
+               rts
+
+               XDEF    .rmodu
+.rmodu:
+               move.l  D2,-(A7)
+               move.l  D1,D2
+               swap    D2
+               tst.w   D2
+               bne.s   LRmu1
+               move.l  D0,D2
+               divu    D1,D2
+               bvs.s   LRmu1
+               swap    D2              ; remainder
+               moveq   #0,D0
+               move.w  D2,D0
+               move.l  (A7)+,D2
+               rts
+LRmu1:
+               move.l  (A7)+,D2
+               movem.l D2-D3,-(A7)
+               bsr     LQcore
+               move.l  D1,D0
+               movem.l (A7)+,D2-D3
+               rts
+
+               XDEF    .rdivs
+.rdivs:
+               move.l  D2,-(A7)
+               move.w  D1,D2
+               ext.l   D2
+               cmp.l   D1,D2
+               bne.s   LRds0           ; divisor outside -32768..32767
+               move.l  D0,D2
+               divs    D1,D2
+               bvs.s   LRds0           ; quotient outside 16 bits
+               move.w  D2,D0
+               ext.l   D0
+               move.l  (A7)+,D2
+               rts
+LRds0:
+               move.l  (A7)+,D2
+               movem.l D2-D4,-(A7)
+               move.l  D0,D4
+               eor.l   D1,D4           ; D4 < 0: quotient is negative
+               tst.l   D0
+               bpl.s   LRds1
+               neg.l   D0
+LRds1:
+               tst.l   D1
+               bpl.s   LRds2
+               neg.l   D1
+LRds2:
+               bsr     LQcore
+               tst.l   D4
+               bpl.s   LRds3
+               neg.l   D0
+LRds3:
+               movem.l (A7)+,D2-D4
+               rts
+
+               XDEF    .rmods
+.rmods:
+               move.l  D2,-(A7)
+               move.w  D1,D2
+               ext.l   D2
+               cmp.l   D1,D2
+               bne.s   LRms0
+               move.l  D0,D2
+               divs    D1,D2
+               bvs.s   LRms0
+               swap    D2              ; remainder, sign of the dividend
+               move.w  D2,D0
+               ext.l   D0
+               move.l  (A7)+,D2
+               rts
+LRms0:
+               move.l  (A7)+,D2
+               movem.l D2-D4,-(A7)
+               move.l  D0,D4           ; D4 < 0: remainder is negative
+               bpl.s   LRms1
+               neg.l   D0
+LRms1:
+               tst.l   D1
+               bpl.s   LRms2
+               neg.l   D1
+LRms2:
+               bsr     LQcore
+               move.l  D1,D0
+               tst.l   D4
+               bpl.s   LRms3
+               neg.l   D0
+LRms3:
+               movem.l (A7)+,D2-D4
+               rts
+
+               XDEF    .rmuls
+               XDEF    .rmulu
+.rmuls:
+.rmulu:
+               move.l  D2,-(A7)
+               move.w  D0,D2
+               ext.l   D2
+               cmp.l   D0,D2
+               bne.s   LRm0            ; a outside -32768..32767
+               move.w  D1,D2
+               ext.l   D2
+               cmp.l   D1,D2
+               bne.s   LRm0
+               muls    D1,D0           ; exact, so right signed or not
+               move.l  (A7)+,D2
+               rts
+LRm0:
+               move.l  D0,D2
+               swap    D2              ; a.hi
+               tst.w   D2
+               bne.s   LRm1
+               move.l  D1,D2
+               swap    D2              ; b.hi
+               tst.w   D2
+               bne.s   LRm2
+               mulu    D1,D0           ; both fit 16 bits
+               move.l  (A7)+,D2
+               rts
+LRm1:
+               mulu    D1,D2           ; a.hi * b.lo
                move.l  D3,-(A7)
-               move.l  D0,-(A7)
-               bsr     .ldivu          ; Leave result on stack and call ...
-               move.l  D3,-(A7)
-               bsr     .lmulu
-               move.l  (A7)+,D1
-               addq.w  #8,A7           ; Restore also from previous funcall
-               sub.l   D1,D2           ; Return base - ((base/modulo)*modulo)
-               move.l  D2,8(A6)        ; Replace the answer on the stack
-               movem.l (A7)+,D0-D3     ; Restore the registers
-               unlk    A6
-               rts                     ; Return to the caller
+               move.l  D1,D3
+               swap    D3
+               mulu    D0,D3           ; b.hi * a.lo
+               add.w   D3,D2
+               move.l  (A7)+,D3
+               swap    D2
+               clr.w   D2
+               mulu    D1,D0           ; a.lo * b.lo
+               add.l   D2,D0
+               move.l  (A7)+,D2
+               rts
+LRm2:
+               mulu    D0,D2           ; b.hi * a.lo  (a.hi is 0)
+               swap    D2
+               clr.w   D2
+               mulu    D1,D0
+               add.l   D2,D0
+               move.l  (A7)+,D2
+               rts
 
-	END
+* Unsigned core.  In: D0 = N, D1 = D.  Out: D0 = N / D, D1 = N % D.
+* Uses D2, D3.  (-2^31 arrives as $80000000, which is right unsigned.)
+LQcore:
+               move.l  D1,D2
+               swap    D2
+               tst.w   D2
+               bne.s   LQbig           ; divisor >= 65536
+               move.l  D0,D2
+               clr.w   D2
+               swap    D2              ; 0 : N.hi
+               divu    D1,D2           ; r1 : q1
+               move.w  D2,D3           ; q1
+               move.w  D0,D2           ; r1 : N.lo  (r1 < D: no overflow)
+               divu    D1,D2           ; r : q0
+               swap    D3
+               move.w  D2,D3           ; q1 : q0
+               move.l  D3,D0
+               clr.w   D2
+               swap    D2
+               move.l  D2,D1           ; r
+               rts
+LQbig:
+               move.l  D0,D3
+               clr.w   D3
+               swap    D3              ; R = N >> 16 (< D)
+               swap    D0
+               clr.w   D0              ; N.lo waits in the high word
+               moveq   #15,D2
+LQloop:
+               add.l   D0,D0           ; R:Q <<= 1
+               addx.l  D3,D3
+               bcs.s   LQsub           ; R overflowed 32 bits: R > D
+               cmp.l   D1,D3
+               bcs.s   LQnext          ; R < D
+LQsub:
+               sub.l   D1,D3
+               addq.w  #1,D0
+LQnext:
+               dbra    D2,LQloop
+               move.l  D3,D1           ; D0 = Q (high word shifted out)
+               rts
+
+               END

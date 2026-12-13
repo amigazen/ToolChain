@@ -92,6 +92,7 @@ struct enode {
         char           *sp;
         struct dnode   *dp;
         struct enode   *p[2];
+        struct typ     *tp;     /* call type mark (en_info hint chain end) */
     }               v;
 };
 
@@ -111,6 +112,7 @@ struct snode {
     int             line;   /* Line number for dbx      */
     long           *label;  /* label number for goto    */
     long            value;  /* Extra value field        */
+    char           *file;   /* source file of line (-g) */
 };
 
 struct cse {
@@ -120,6 +122,20 @@ struct cse {
     int             duses;  /* number of dereferenced uses */
     int             voidf;  /* cannot optimize flag */
     int             reg;    /* allocated register */
+    int             dataop; /* target of &= |= ^= <<= >>= *= /= %=: no An */
+    int             inl_expr; /* inliner temp: id of its only expression */
+};
+
+#define AC_MAX_INLINE 160
+#define AC_INLINE_MAXPARM 8
+struct ac_inline {
+    char           *name;
+    struct sym     *sym;
+    struct snode   *body;
+    int             nparms;
+    int             locbytes;
+    long            parm_off[AC_INLINE_MAXPARM];
+    struct enode   *parm_ref[AC_INLINE_MAXPARM]; /* x_ref(autocon), global */
 };
 
 /*

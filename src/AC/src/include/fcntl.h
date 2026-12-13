@@ -1,3 +1,5 @@
+#ifndef __AC_FCNTL_H
+#define __AC_FCNTL_H
 /*
  * Libraries and headers for PDC release 3.3 (C) 1989 Lionel Hummel.
  * PDC Software Distribution (C) 1989 Lionel Hummel and Paul Petersen.
@@ -37,3 +39,4 @@ struct _device {
 extern short _numdev;
 
 #define DEF_PMODE 0666L
+#endif /* __AC_FCNTL_H */

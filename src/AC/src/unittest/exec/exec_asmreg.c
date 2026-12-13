@@ -1,0 +1,226 @@
+/*
+ * exec_asmreg.c - SAS/C __asm functions (register __d0..__a6 on each
+ * parameter), run by scripts/m68k_exec.py.  A C call loads the named
+ * registers and enters the function's _name stub, as a function table or
+ * an assembler caller would.  The t_ functions are stack-convention
+ * entries the harness calls.
+ */
+
+long __asm as3(register __d2 long a, register __a2 long *p,
+               register __a6 long b)
+{
+    return a * 100 + *p * 10 + b;
+}
+
+long __asm as_mix(register __a0 long *p, register __d0 long a,
+                  register __d7 long b, register __a3 long c,
+                  register __d1 long d)
+{
+    return *p + a * 3 + b * 5 + c * 7 + d * 11;
+}
+
+long __asm as_char(register __d3 char c, register __a1 short s,
+                   register __d4 long l)
+{
+    return c * 100 + s * 10 + l;
+}
+
+static long sq(long v) { return v * v; }
+
+long __asm as_nest(register __a6 long a, register __d0 long b)
+{
+    long v = a - b;
+
+    /* a call inside an __asm function whose arguments are its own */
+    return as3(a, &v, b) + sq(b);
+}
+
+long t_as3(long x, long y)
+{
+    long v;
+
+    v = y;
+    return as3(x, &v, x - y);
+}
+
+long t_as_mix(long x, long y)
+{
+    long v;
+
+    v = x ^ y;
+    return as_mix(&v, x, y, x + y, sq(y));
+}
+
+long t_as_char(long x, long y) { return as_char((char) x, (short) y, x + y); }
+
+long t_as_nest(long x, long y) { return as_nest(x, y); }
+
+/* Values live in callee-saved registers across the calls. */
+long t_as_live(long x, long y)
+{
+    long a, b, c, d, e;
+    long *p;
+
+    a = x + 1;
+    b = y + 2;
+    c = x * y;
+    d = x - y;
+    e = a ^ b;
+    p = &c;
+    return as3(a, p, b) + as3(b, &d, a) + a + b * 3 + c * 5 + d * 7 + e * 11;
+}
+
+/*
+ * Parameters read in place (no stub): crossed callee-saved registers
+ * changed in a loop, busy locals that must not take an argument
+ * register before it is read, a pointer in a data register.
+ */
+long __asm as_loop(register __d3 long n, register __d2 long k,
+                   register __d4 long *p, register __a3 long m,
+                   register __d5 long once)
+{
+    long s, t, u, i;
+
+    s = 0;
+    t = 1;
+    u = *p;
+    for (i = 0; i < 6; i++) {
+        s += n * i + k;
+        t = t * 3 + u;
+        u ^= s;
+        n--;
+        k += 2;
+        m += n;
+    }
+    return s + t * 5 + u * 7 + n * 11 + k * 13 + m * 17 + once;
+}
+
+long t_as_loop(long x, long y)
+{
+    long v, a, b;
+
+    v = x - y;
+    a = x * 3;
+    b = y + 9;
+    return as_loop(x, y, &v, x ^ y, a + b) + a * 19 + b * 23;
+}
+
+/*
+ * #pragma libcall through a library base built here: two 6-byte jmp
+ * entries below the base (LVO -6 and -12) that reach __asm functions.
+ * SAS/C resolves the base name like any identifier, so a local or a
+ * parameter called LvBase is used in place of the global.
+ */
+long __asm lv_one(register __d0 long a, register __a0 long *p,
+                  register __a6 char *base)
+{
+    return a * 10 + *p + (base[0] == 'L' ? 1000 : 0);
+}
+
+long __asm lv_two(register __d1 long a, register __d2 long b,
+                  register __a6 char *base)
+{
+    return a * 3 + b * 5 + (base[0] == 'L' ? 2000 : 0);
+}
+
+long __asm lv_three(register __d3 long a, register __a1 long *p,
+                    register __d0 long b, register __a0 long *q,
+                    register __a6 char *base)
+{
+    return a * 7 + *p * 11 + b * 13 + *q * 17 + (base[0] == 'L' ? 3000 : 0);
+}
+
+char *LvBase;
+long lvone(long a, long *p);
+long lvtwo(long a, long b);
+long lvthree(long a, long *p, long b, long *q);
+#pragma libcall LvBase lvone 6 8002
+#pragma libcall LvBase lvtwo c 2102
+#pragma libcall LvBase lvthree 12 809304
+
+static unsigned short lv_table[10];
+
+static char *
+lv_make(void)
+{
+    unsigned long   a;
+
+    a = (unsigned long) lv_three;
+    lv_table[0] = 0x4EF9;   /* -18: jmp lv_three */
+    lv_table[1] = (unsigned short) (a >> 16);
+    lv_table[2] = (unsigned short) a;
+    a = (unsigned long) lv_two;
+    lv_table[3] = 0x4EF9;   /* -12: jmp lv_two */
+    lv_table[4] = (unsigned short) (a >> 16);
+    lv_table[5] = (unsigned short) a;
+    a = (unsigned long) lv_one;
+    lv_table[6] = 0x4EF9;   /* -6: jmp lv_one */
+    lv_table[7] = (unsigned short) (a >> 16);
+    lv_table[8] = (unsigned short) a;
+    lv_table[9] = 0x4C00;   /* base: 'L' */
+    return (char *) &lv_table[9];
+}
+
+static long
+lv_plain(long a, long b)
+{
+    return a * 31 - b;
+}
+
+/*
+ * Arguments loaded straight into the LVO registers (gen_lvo_direct):
+ * nested library calls and plain calls as arguments, a D3 target,
+ * register variables live across the calls, A6 saved by the prologue.
+ */
+long t_lb_mix(long x, long y)
+{
+    long            v[3], i, s, t, u;
+
+    LvBase = lv_make();
+    v[0] = x;
+    v[1] = y;
+    v[2] = x ^ y;
+    s = 0;
+    t = x + 1;
+    u = y - 1;
+    for (i = 0; i < 3; i++) {
+        s += lvthree(lvone(t, &v[i]), &v[(i + 1) % 3],
+                     lv_plain(u, i) + lvtwo(i, t), v + i);
+        s = s * 3 + lvtwo(s, u) + t + u;
+        t += lvthree(i, &v[2], s, &v[0]);
+    }
+    return s ^ t ^ u;
+}
+
+long t_lb_global(long x, long y)
+{
+    long v;
+
+    LvBase = lv_make();
+    v = y;
+    return lvone(x, &v) + lvtwo(x, y);
+}
+
+long t_lb_local(long x, long y)
+{
+    char *LvBase;
+    long v;
+
+    LvBase = lv_make();
+    v = y;
+    return lvone(x, &v) + lvtwo(y, x);
+}
+
+static long lb_param(char *LvBase, long x, long y)
+{
+    long v;
+
+    v = x - y;
+    return lvone(y, &v) * 2 + lvtwo(x, x);
+}
+
+long t_lb_param(long x, long y)
+{
+    LvBase = (char *) 0;        /* must not be used */
+    return lb_param(lv_make(), x, y);
+}

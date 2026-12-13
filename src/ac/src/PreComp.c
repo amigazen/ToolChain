@@ -44,7 +44,7 @@
 extern char    *litlate(), *itoa();
 extern char    *xalloc();
 
-extern char     prepbuffer[];
+extern char    *prepbuffer;
 
 extern TABLE    tagtable;
 
@@ -336,7 +336,7 @@ dump_precomp(name)
 {
     if ((fp = fopen(name, "w")) == NULL) {
         fprintf(AC_DIAG_STREAM, "Error in opening precomp file '%s' !\n", name );
-        exit(1);
+        exit(AC_FAIL);
     }
 
     dump_tbl(&defsyms);
@@ -479,7 +479,7 @@ read_libcall()
 
     if ((enum e_comp) ctype != TOPLEV_LIBCALL) {
         fprintf(AC_DIAG_STREAM, "Reading a LIBCALL start, got [%d]\n", ctype );
-        exit(1);
+        exit(AC_FAIL);
     }
 
     libpragma = NULL;
@@ -519,7 +519,7 @@ read_tbl(tbl)
 
     if ((enum e_comp) ctype != TOPLEV_TBL) {
         fprintf(AC_DIAG_STREAM, "Reading a TABLE start, got [%d]\n", ctype );
-        exit(1);
+        exit(AC_FAIL);
     }
 
     memset((char *)tbl, 0, sizeof(TABLE));
@@ -563,7 +563,7 @@ read_precomp(name)
 {
     if ((fp = fopen(name, "r")) == NULL) {
         fprintf(AC_DIAG_STREAM, "Error in opening precomp file '%s'!\n", name );
-        exit(1);
+        exit(AC_FAIL);
     }
 
     read_tbl(&defsyms);
@@ -1024,7 +1024,7 @@ fmt_precomp(name)
 
     if ((fp = fopen(name, "w")) == NULL) {
         fprintf(AC_DIAG_STREAM, "Error in opening precomp file '%s' !\n", name );
-        exit(1);
+        exit(AC_FAIL);
     }
     fprintf( fp, comment_string );
     fmt_define(&defsyms);

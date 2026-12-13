@@ -40,4 +40,18 @@ int bcmp(const void *s1, const void *s2, size_t n);
 void bzero(void *s, size_t n);
 char *strerror(int errnum);
 
+/*
+ * SAS/C-style builtins: AC moves a constant-size memcpy / memset in
+ * place (move.l / move.w / move.b; see Builtins.c for the 68000
+ * alignment rule) and calls the library function otherwise.  Only a
+ * call is mapped, so &memcpy still names the function.
+ * -DAC_NO_BUILTINS for plain calls.
+ */
+#if defined(__AC__) && !defined(AC_NO_BUILTINS)
+void *__builtin_memcpy(void *s1, const void *s2, size_t n);
+void *__builtin_memset(void *s, int c, size_t n);
+#define memcpy(s1, s2, n)   __builtin_memcpy((s1), (s2), (n))
+#define memset(s, c, n)     __builtin_memset((s), (c), (n))
+#endif
+
 #endif /* STRING_H */

@@ -18,15 +18,17 @@
 #endif
 
 /*
- * Path buffers for infile/outfile/-I names.  Classic Amiga kept these at 40;
- * host builds need room for absolute SDK and project paths (Mac fortify
- * aborts on strcpy past the old 40-byte arrays).
+ * Path buffers for infile/outfile/-I names.  Classic Amiga kept these at 40,
+ * but an AmigaDOS path runs to 255 characters: at 40, the .lis name of
+ * MBEDTLS:tf-psa-crypto/core/psa_crypto.c ran into outfile and the .s was
+ * written as "s".  Copies go through set_path() (Cmain.c), which stops on
+ * a name too long instead of overrunning.
  */
 #ifndef AC_PATHMAX
 #ifdef AC_HOST_POSIX
 #define AC_PATHMAX 512
 #else
-#define AC_PATHMAX 40
+#define AC_PATHMAX 256
 #endif
 #endif
 

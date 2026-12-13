@@ -162,6 +162,44 @@ icon_const_value(node, out)
             return 0;
         *out = a ^ b;
         return 1;
+    case en_eq:
+    case en_ne:
+    case en_lt:
+    case en_le:
+    case en_gt:
+    case en_ge:
+    case en_ult:
+    case en_ule:
+    case en_ugt:
+    case en_uge:
+        if (!icon_const_value(node->v.p[0], &a)
+            || !icon_const_value(node->v.p[1], &b))
+            return 0;
+        switch (node->nodetype) {
+        case en_eq:  *out = a == b; break;
+        case en_ne:  *out = a != b; break;
+        case en_lt:  *out = a < b; break;
+        case en_le:  *out = a <= b; break;
+        case en_gt:  *out = a > b; break;
+        case en_ge:  *out = a >= b; break;
+        case en_ult: *out = U32(a) < U32(b); break;
+        case en_ule: *out = U32(a) <= U32(b); break;
+        case en_ugt: *out = U32(a) > U32(b); break;
+        default:     *out = U32(a) >= U32(b); break;
+        }
+        return 1;
+    case en_land:
+    case en_lor:
+        if (!icon_const_value(node->v.p[0], &a)
+            || !icon_const_value(node->v.p[1], &b))
+            return 0;
+        *out = node->nodetype == en_land ? (a && b) : (a || b);
+        return 1;
+    case en_cond:
+        /* c ? x : y is en_cond(c, en_void(x, y)) */
+        if (node->v.p[1] == NULL || !icon_const_value(node->v.p[0], &a))
+            return 0;
+        return icon_const_value(node->v.p[1]->v.p[a ? 0 : 1], out);
     default:
         return 0;
     }
@@ -191,6 +229,38 @@ intexpr()
             return val;
     }
     error(ERR_SYNTAX,NULL);
+    return 0;
+}
+
+/* a constant expression's value as a long long: low half returned */
+long
+intexpr_ll(hi)
+    long           *hi;
+{
+    TYP            *tp;
+    struct enode   *node;
+    long            val;
+    extern long     llcon_hi();
+
+    *hi = 0;
+    tp = exprnc(&node);
+    if (tp != NULL) {
+        opt0(&node);
+        if (node != NULL && node->nodetype == en_icon) {
+            *hi = llcon_hi(node);
+            if (node->size != 8 && tp->type != bt_unsigned
+                && tp->type != bt_ulonglong)
+                *hi = node->v.i < 0 ? -1L : 0L;
+            else if (node->size != 8)
+                *hi = 0;
+            return node->v.i;
+        }
+        if (icon_const_value(node, &val)) {
+            *hi = val < 0 ? -1L : 0L;
+            return val;
+        }
+    }
+    error(ERR_SYNTAX, NULL);
     return 0;
 }
 
@@ -253,6 +323,15 @@ floatexpr()
                     if (ptr != NULL)
                         return (*ptr);
                 }
+            }
+            /* 1.0f: a pooled single (OutCode.c floatlits) */
+            if (node->nodetype == en_f_ref
+                && node->v.p[0]->nodetype == en_labcon) {
+                float          *fp;
+
+                fp = (float *) remlit((int) node->v.p[0]->v.i);
+                if (fp != NULL)
+                    return ((double) *fp);
             }
         }
     }

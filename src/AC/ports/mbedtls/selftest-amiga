@@ -1,0 +1,57 @@
+.key CPU/K
+.def CPU 68000
+.bra {
+.ket }
+; selftest-amiga - build and run the Mbed TLS self-tests on the Amiga.
+;
+; Run from the Mbed TLS checkout directory, after build-amiga:
+;   execute /github/TCC/src/ac/ports/mbedtls/selftest-amiga [CPU 68020]
+;
+; Needs: the AC C runtime built (make cclib-crt in github/TCC/src/ac/src),
+; and cclib.library installed in LIBS:.
+; Output: ACDIR:build/mbedtls/amiga-native.c<cpu>/selftest, then runs it.
+
+stack 262144
+assign MBEDTLS: ""
+assign ACDIR: /github/TCC/src/ac
+If NOT EXISTS ACDIR:src/crt/ac_string.o
+  echo "*** The AC C runtime is out of date: run make cclib-crt in ACDIR:src"
+  quit 20
+EndIf
+If NOT EXISTS ACDIR:build/mbedtls/amiga-native.c{CPU}/mbedtls.lib
+  echo "*** No mbedtls.lib: run build-amiga first"
+  quit 20
+EndIf
+cd MBEDTLS:library
+
+echo "compiling selftest_amiga.c"
+delete T:selftest-ac.s QUIET
+ACDIR:src/ac @ACDIR:ports/mbedtls/amiga.opts -cpu={CPU} -o T:selftest-ac.s ACDIR:ports/mbedtls/selftest_amiga.c
+If $RC GT 0 VAL
+  echo "*** AC failed on selftest_amiga.c"
+  quit 20
+EndIf
+A68k -q0 -oACDIR:build/mbedtls/amiga-native.c{CPU}/selftest_amiga.o T:selftest-ac.s
+If $RC GT 0 VAL
+  echo "*** A68k failed on selftest_amiga.c"
+  quit 20
+EndIf
+delete T:selftest-ac.s QUIET
+
+echo "linking"
+echo >T:selftest.with "from ACDIR:src/crt/ac_start.o +"
+echo >>T:selftest.with "ACDIR:src/crt/ac_crt.o ACDIR:src/crt/ac_lvos.o ACDIR:src/crt/ac_lmath.o +"
+echo >>T:selftest.with "ACDIR:src/crt/ac_llmath.o ACDIR:src/crt/ac_fdopen.o ACDIR:src/crt/ac_fdtopen.o +"
+echo >>T:selftest.with "ACDIR:build/mbedtls/amiga-native.c{CPU}/selftest_amiga.o"
+echo >>T:selftest.with "library ACDIR:build/mbedtls/amiga-native.c{CPU}/mbedtls.lib +"
+echo >>T:selftest.with "ACDIR:src/crt/ac_ieee.lib + ACDIR://SDK/lib/amiga.lib"
+echo >>T:selftest.with "to ACDIR:build/mbedtls/amiga-native.c{CPU}/selftest"
+ACDIR://SDK/C/ALink with T:selftest.with
+If $RC GT 0 VAL
+  echo "*** link failed"
+  quit 20
+EndIf
+delete T:selftest.with QUIET
+
+echo ""
+ACDIR:build/mbedtls/amiga-native.c{CPU}/selftest

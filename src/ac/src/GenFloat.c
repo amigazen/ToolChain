@@ -39,7 +39,7 @@
 
 struct amode   *temp_data(), *temp_addr(), *makeareg(), *makedreg();
 struct amode   *copy_addr(), *temp_float();
-struct amode   *make_autocon(), *make_delta();
+struct amode   *make_autocon(), *make_delta(), *make_immed();
 struct enode   *makenode();
 
 struct amode   *request_addr(), *request_data(), *request_float();
@@ -132,6 +132,8 @@ gen_stabs(node, flags, size)
     return ap1;
 }
 
+extern void     gen_ieee_call();     /* Builtins.c */
+
 struct amode   *
 gen_fsconvert(node, flags, size)
     struct enode   *node;
@@ -153,13 +155,18 @@ gen_fsconvert(node, flags, size)
     }
     freeop(ap1);
 
+    /* the call changes D0/D1/A0/A1: a live temporary there is pushed */
+    ap3 = request_data(1);
+    freeop(ap3);
     ap3 = request_addr(0);
+    freeop(ap3);
+    ap3 = request_addr(1);
     freeop(ap3);
 
     switch (node->nodetype) {
     case en_cld:
         PdcFlags |= PDC_IEEEDOUBLE;
-        call_library(".Fl2d");
+        gen_ieee_call(".Fl2d", "MathIeeeDoubBasBase", 36, IEEE_REG);
         break;
     case en_cfd:
         PdcFlags |= PDC_IEEEDOUBLE | PDC_IEEESINGLE;
@@ -167,19 +174,15 @@ gen_fsconvert(node, flags, size)
         break;
     case en_clf:
         PdcFlags |= PDC_IEEESINGLE;
-        call_library(".Fl2s");
+        gen_ieee_call(".Fl2s", "MathIeeeSingBasBase", 36, IEEE_REG);
         ap2 = temp_data();
         if ((int)ap2->preg != 0)
             gen_code( op_move, 4, makedreg(0), ap2 );
         return (ap2);
     case en_cfl:
-        /*
-         * float->long.  Prefer .Fs2d then .Fd2l: shipped math.lib
-         * mis-XDEFs the .Fs2l stub as .Fd2l, so .Fs2l never links.
-         */
-        PdcFlags |= PDC_IEEESINGLE | PDC_IEEEDOUBLE;
-        call_library(".Fs2d");
-        call_library(".Fd2l");
+        /* float->long: IEEESPFix truncates, like (long) in C */
+        PdcFlags |= PDC_IEEESINGLE;
+        gen_ieee_call(".Fs2l", "MathIeeeSingBasBase", 30, IEEE_REG);
         ap2 = temp_data();
         if ((int)ap2->preg != 0)
             gen_code( op_move, 4, makedreg(0), ap2 );
@@ -224,7 +227,7 @@ gen_fconvert(node, flags, size)
     switch (node->nodetype) {
     case en_cdl:
         PdcFlags |= PDC_IEEEDOUBLE;
-        call_library(".Fd2l");
+        gen_ieee_call(".Fd2l", "MathIeeeDoubBasBase", 30, IEEE_REG);
         break;
     case en_cdf:
         PdcFlags |= PDC_IEEEDOUBLE | PDC_IEEESINGLE;
@@ -277,7 +280,7 @@ gen_fsunary(node, flags, size, op)
     switch (op) {
     case op_fneg:
         PdcFlags |= PDC_IEEESINGLE;
-        call_library(".FSneg");
+        gen_ieee_call(".FSneg", "MathIeeeSingBasBase", 60, IEEE_REG);
         break;
     default:
 #if AC_DEBUG
@@ -333,7 +336,7 @@ gen_funary(node, flags, size, op)
     switch (op) {
     case op_fneg:
         PdcFlags |= PDC_IEEEDOUBLE;
-        call_library(".FDneg");
+        gen_ieee_call(".FDneg", "MathIeeeDoubBasBase", 60, IEEE_REG);
         break;
     default:
 #if AC_DEBUG
@@ -442,23 +445,28 @@ gen_fsbinary(node, flags, size, op)
     switch (op) {
     case op_fadd:
         PdcFlags |= PDC_IEEESINGLE;
-        call_library(".FSadd");
+        gen_ieee_call(".FSadd", "MathIeeeSingBasBase", 66, IEEE_REG);
         break;
     case op_fsub:
         PdcFlags |= PDC_IEEESINGLE;
-        call_library(".FSsub");
+        gen_ieee_call(".FSsub", "MathIeeeSingBasBase", 72, IEEE_REG);
         break;
     case op_fmul:
         PdcFlags |= PDC_IEEESINGLE;
-        call_library(".FSmul");
+        gen_ieee_call(".FSmul", "MathIeeeSingBasBase", 78, IEEE_REG);
         break;
     case op_fdiv:
         PdcFlags |= PDC_IEEESINGLE;
-        call_library(".FSdiv");
+        gen_ieee_call(".FSdiv", "MathIeeeSingBasBase", 84, IEEE_REG);
         break;
     case op_fmod:
         PdcFlags |= PDC_IEEESINGLE;
         call_library(".FSmod");
+        break;
+    case op_cmp:
+        /* D0 = -1/0/1 (left vs right); gen_compare tests it */
+        PdcFlags |= PDC_IEEESINGLE;
+        gen_ieee_call(".FScmp", "MathIeeeSingBasBase", 42, IEEE_REG);
         break;
     default:
 #if AC_DEBUG
@@ -580,19 +588,19 @@ gen_fbinary(node, flags, size, op)
     switch (op) {
     case op_fadd:
         PdcFlags |= PDC_IEEEDOUBLE;
-        call_library(".FDadd");
+        gen_ieee_call(".FDadd", "MathIeeeDoubBasBase", 66, IEEE_A0);
         break;
     case op_fmul:
         PdcFlags |= PDC_IEEEDOUBLE;
-        call_library(".FDmul");
+        gen_ieee_call(".FDmul", "MathIeeeDoubBasBase", 78, IEEE_A0);
         break;
     case op_fsub:
         PdcFlags |= PDC_IEEEDOUBLE;
-        call_library(".FDsub");
+        gen_ieee_call(".FDsub", "MathIeeeDoubBasBase", 72, IEEE_A0);
         break;
     case op_fdiv:
         PdcFlags |= PDC_IEEEDOUBLE;
-        call_library(".FDdiv");
+        gen_ieee_call(".FDdiv", "MathIeeeDoubBasBase", 84, IEEE_A0);
         break;
     case op_fmod:
         PdcFlags |= PDC_IEEEDOUBLE;
@@ -600,7 +608,7 @@ gen_fbinary(node, flags, size, op)
         break;
     case op_cmp:
         PdcFlags |= PDC_IEEEDOUBLE;
-        call_library(".FDcmp");
+        gen_ieee_call(".FDcmp", "MathIeeeDoubBasBase", 42, IEEE_A0);
         break;
     default:
 #if AC_DEBUG
@@ -684,11 +692,11 @@ gen_fsaincdec(node, flags, size, op)
     switch (op) {
     case op_fadd:
         PdcFlags |= PDC_IEEESINGLE;
-        call_library(".FSadd");
+        gen_ieee_call(".FSadd", "MathIeeeSingBasBase", 66, IEEE_REG);
         break;
     case op_fsub:
         PdcFlags |= PDC_IEEESINGLE;
-        call_library(".FSsub");
+        gen_ieee_call(".FSsub", "MathIeeeSingBasBase", 72, IEEE_REG);
         break;
     default:
 #if AC_DEBUG
@@ -794,11 +802,11 @@ gen_faincdec(node, flags, size, op)
     switch (op) {
     case op_fadd:
         PdcFlags |= PDC_IEEEDOUBLE;
-        call_library(".FDadd");
+        gen_ieee_call(".FDadd", "MathIeeeDoubBasBase", 66, IEEE_A0);
         break;
     case op_fsub:
         PdcFlags |= PDC_IEEEDOUBLE;
-        call_library(".FDsub");
+        gen_ieee_call(".FDsub", "MathIeeeDoubBasBase", 72, IEEE_A0);
         break;
     default:
 #if AC_DEBUG
@@ -819,5 +827,30 @@ gen_faincdec(node, flags, size, op)
     gen_code(op_move, 4, pop, makedreg((enum e_am) 1));
     gen_code(op_move, 4, pop, makedreg((enum e_am) 0));
 
+    return float_result_mem();
+}
+
+/*
+ * __builtin_fabs (<math.h> maps fabs to it): load the double into D0:D1
+ * as gen_fconvert does and clear the sign bit; no library call.
+ */
+struct amode   *
+gen_builtin_fabs(arg)
+    struct enode   *arg;
+{
+    struct amode   *ap1, *apt;
+
+    ap1 = gen_expr(arg, F_MEM | F_IMMED, 8);
+    make_legal(ap1, F_MEM | F_IMMED, 8);
+    if (ap1 != NULL && ap1->mode == am_freg)
+        ap1 = check_float(ap1);
+    if (ap1 == NULL)
+        return NULL;
+    validate(ap1);
+    gen_code(op_move, 4, ap1, makedreg((enum e_am) 0));
+    apt = make_delta(copy_addr(ap1), 4);
+    gen_code(op_move, 4, apt, makedreg((enum e_am) 1));
+    freeop(ap1);
+    gen_code(op_bclr, 0, make_immed(31L), makedreg((enum e_am) 0));
     return float_result_mem();
 }

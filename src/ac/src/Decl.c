@@ -52,7 +52,25 @@ static int      bf_unit_bytes = 0;
  */
 static int      decl_asm_pending = 0;
 
+/*
+ * SAS/C __regargs / __stdargs / __saveds / __interrupt / __asm.  decl() collects
+ * specifier keywords in decl_cc_spec; declare() copies them into
+ * decl_cc_pending per declarator, and decl2() moves them onto the first
+ * bt_func built.  Never OR them into head: head may be a typedef's shared
+ * TYP, and the return type is not the function.
+ */
+static int      decl_cc_spec = 0;
+static int      decl_cc_pending = 0;
+
+extern int      lc_complit;
+extern void     defer_flush();
+extern void     fdefer_flush();     /* Init.c: frame bytes used by compound literals */
 void    decl2(), declenum(), enumbody(), declstruct();
+static SYM     *tent_previous();
+static void     tent_note(), tent_defined(), tent_flush();
+extern void     doinit_bss();       /* Init.c */
+extern void     near_label();       /* OutCode.c: -data=near */
+extern int      near_far_type();
 void    decl1(void);
 void    decl_callconv(void);
 void    parse_alignas(void);
@@ -77,12 +95,23 @@ m68k_reg_to_asmreg(st)
  * Accept both keyword tokens (__d0 from SearchKW) and plain ids named
  * "__d0".."__a6" so a partial self-host rebuild still parses NDK headers.
  */
+/*
+ * Register named by the last register __d0.. keyword, for declproto() to
+ * record against the parameter it is building (SAS/C __asm functions).
+ */
+static int      decl_pending_asmreg = ASMREG_NONE;
+
+extern void     asmreg_note();      /* RegArgs.c */
+
 static void
 accept_m68k_regkw()
 {
     char           *s;
+    int             r;
 
-    if (m68k_reg_to_asmreg(lastst) != ASMREG_NONE) {
+    r = m68k_reg_to_asmreg(lastst);
+    if (r != ASMREG_NONE) {
+        decl_pending_asmreg = r;
         getsym();
         return;
     }
@@ -92,10 +121,14 @@ accept_m68k_regkw()
     if (s[0] != '_' || s[1] != '_' || s[2] == '\0' || s[3] == '\0'
         || s[4] != '\0')
         return;
-    if (s[2] == 'd' && s[3] >= '0' && s[3] <= '7')
+    if (s[2] == 'd' && s[3] >= '0' && s[3] <= '7') {
+        decl_pending_asmreg = ASMREG_D0 + (s[3] - '0');
         getsym();
-    else if (s[2] == 'a' && s[3] >= '0' && s[3] <= '6')
+    }
+    else if (s[2] == 'a' && s[3] >= '0' && s[3] <= '6') {
+        decl_pending_asmreg = ASMREG_A0 + (s[3] - '0');
         getsym();
+    }
 }
 
 void    apply_qualifiers();
@@ -153,12 +186,15 @@ typesize_mul(count, elemsize)
      * (e_sc<<16)|n.  ICON16L(34000) is -31536 and type_size then
      * returned 0, so char buf[34000] got no frame and smashed A5.
      */
-    elemsize = (int) icon_unpoison((long) elemsize);
+    /*
+     * Whole 32-bit product: icon_unpoison and u16_product took
+     * char b[70000] / long a[36000] modulo 64K (DS.b 4464 / 12928).
+     */
     if (elemsize <= 0)
         elemsize = 4;
     if (count <= 0)
         return 0;
-    return (int) u16_product((long) count, (long) elemsize);
+    return (int) safe_lmul((long) count, (long) elemsize);
 }
 
 int
@@ -223,7 +259,7 @@ type_size(tp)
         esz = type_size(tp->btp);
         if (esz <= 0)
             esz = 4;
-        sz = icon_unpoison((long) tp->size);
+        sz = (long) tp->size;   /* not icon_unpoison: 64K..16M are real */
         if (sz > 0L && esz > 0) {
             if (sz < (long) esz || (sz % (long) esz) != 0L) {
                 n = (int) sz;
@@ -294,6 +330,7 @@ maketype(enum e_bt bt, int siz)
     tp->btp = NULL;
     tp->qualifiers = 0;  /* Initialize qualifiers to none */
     tp->mem_section = 0; /* Initialize memory section to none */
+    tp->kr_func = 0;
     return tp;
 }
 
@@ -313,6 +350,30 @@ copy_type(tp)
     np = (TYP *) xalloc(SZ_TYP);
     memcpy((char *) np, (char *) tp, SZ_TYP);
     return np;
+}
+
+/*
+ * const/volatile on the declaration's base type.  A typedef name gives
+ * head as the typedef's own type: qualify a copy, or "volatile ULONG x"
+ * in one struct made every ULONG in the file volatile (and const).  A
+ * struct or union stays shared - a copy would miss the members of one
+ * completed later - so "volatile struct S" still marks S everywhere.
+ */
+static void
+qualify_head(q)
+    int             q;
+{
+    TYP            *np;
+
+    if (head == NULL || (head->qualifiers & q) == q)
+        return;
+    if (head->type != bt_struct && head->type != bt_union) {
+        np = copy_type(head);
+        if (tail == head)
+            tail = np;
+        head = np;
+    }
+    head->qualifiers |= (char) q;
 }
 
 TYP            *
@@ -343,10 +404,6 @@ is_class_error(void)
         error( ERR_SYNTAX, "auto keyword in wrong position" );
         getsym();
     }
-    else if (lastst == kw_const) {
-        error( ERR_SYNTAX, "const keyword in wrong position" );
-        getsym();
-    }
     else if (lastst == kw_static) {
         error( ERR_SYNTAX, "static keyword in wrong position" );
         getsym();
@@ -373,6 +430,7 @@ decl_int_specs()
     int             saw_int;
     int             cont;
     int             bad;
+    int             quals;      /* qualifiers among the specifiers */
 
     sign = 0;
     nshort = 0;
@@ -381,6 +439,7 @@ decl_int_specs()
     saw_int = 0;
     cont = 1;
     bad = 0;
+    quals = 0;
 
     while (cont) {
         switch (lastst) {
@@ -426,10 +485,19 @@ decl_int_specs()
                 saw_char = 1;
             getsym();
             break;
+        case kw_const:          /* unsigned const char (C89 3.5.3) */
+            quals |= QUAL_CONST;
+            getsym();
+            break;
+        case kw_volatile:
+            quals |= QUAL_VOLATILE;
+            getsym();
+            break;
         case kw_double:
             /* long double - map to double (8 bytes) on Amiga */
             if (nlong == 1 && !nshort && !saw_char && !saw_int && sign == 0) {
                 head = tail = maketype(bt_double, 8);
+                head->qualifiers |= quals;
                 getsym();
                 return 1;
             }
@@ -474,6 +542,7 @@ decl_int_specs()
         else
             head = tail = maketype(bt_long, 4);
     }
+    head->qualifiers |= quals;
     return 1;
 }
 
@@ -505,10 +574,8 @@ decl(TABLE *table)
          * parameter convention.  May appear as a declaration specifier.
          */
         getsym();
-        decl_asm_pending = 1;
+        decl_cc_spec |= QUAL_ASM;
         decl(table);
-        if (head != NULL)
-            head->qualifiers |= QUAL_ASM;
         break;
     case kw_aligned:
         /* SAS/C __aligned: force 4-byte alignment (like alignas(4)). */
@@ -521,14 +588,12 @@ decl(TABLE *table)
     case kw_const:
         getsym();
         decl(table);
-        if (head != NULL)
-            head->qualifiers |= QUAL_CONST;
+        qualify_head(QUAL_CONST);
         break;
     case kw_volatile:
         getsym();
         decl(table);
-        if (head != NULL)
-            head->qualifiers |= QUAL_VOLATILE;
+        qualify_head(QUAL_VOLATILE);
         break;
     case kw_restrict:
     case kw_inline:
@@ -569,27 +634,23 @@ decl(TABLE *table)
         break;
     case kw_interrupt:
         getsym();
+        decl_cc_spec |= QUAL_INTERRUPT;
         decl(table);
-        if (head != NULL)
-            head->qualifiers |= QUAL_INTERRUPT;
         break;
     case kw_regargs:
         getsym();
+        decl_cc_spec |= QUAL_REGARGS;
         decl(table);
-        if (head != NULL)
-            head->qualifiers |= QUAL_REGARGS;
         break;
     case kw_stdargs:
         getsym();
+        decl_cc_spec |= QUAL_STDARGS;
         decl(table);
-        if (head != NULL)
-            head->qualifiers |= QUAL_STDARGS;
         break;
     case kw_saveds:
         getsym();
+        decl_cc_spec |= QUAL_SAVEDS;
         decl(table);
-        if (head != NULL)
-            head->qualifiers |= QUAL_SAVEDS;
         break;
     case kw_char:
         head = tail = maketype(bt_char, 1);
@@ -678,6 +739,32 @@ decl(TABLE *table)
         getsym();
         is_class_error();
         break;
+    /* POSIX names from <sys/types.h>; cclib typedefs them to these widths. */
+    case kw_off_t:
+        head = tail = maketype(bt_long, 4);
+        getsym();
+        is_class_error();
+        break;
+    case kw_ssize_t:
+        head = tail = maketype(bt_long, 4);
+        getsym();
+        is_class_error();
+        break;
+    case kw_mode_t:
+        head = tail = maketype(bt_long, 4);
+        getsym();
+        is_class_error();
+        break;
+    case kw_time_t:
+        head = tail = maketype(bt_long, 4);
+        getsym();
+        is_class_error();
+        break;
+    case kw_size_t:
+        head = tail = maketype(bt_unsigned, 4);
+        getsym();
+        is_class_error();
+        break;
     case id:        /* no type declarator, or could be a typedef  */
         if ((tp = istypedef(table)) != NULL) {
             head = tail = tp;
@@ -712,6 +799,18 @@ decl(TABLE *table)
         is_class_error();
         break;
     }
+    /*
+     * C89 3.5.3: qualifiers may follow the type specifier, as in
+     * "char const *p" or "S volatile v".  Same effect as leading ones.
+     */
+    while (lastst == kw_const || lastst == kw_volatile
+           || lastst == kw_restrict) {
+        if (lastst == kw_const)
+            qualify_head(QUAL_CONST);
+        else if (lastst == kw_volatile)
+            qualify_head(QUAL_VOLATILE);
+        getsym();
+    }
 }
 
 /*
@@ -725,20 +824,29 @@ decl_callconv(void)
     while (lastst == kw_stdargs || lastst == kw_regargs
            || lastst == kw_saveds || lastst == kw_interrupt
            || lastst == kw_asm) {
-        if (lastst == kw_asm) {
-            decl_asm_pending = 1;
-            if (head != NULL)
-                head->qualifiers |= QUAL_ASM;
-        } else if (head != NULL) {
-            if (lastst == kw_stdargs)
-                head->qualifiers |= QUAL_STDARGS;
-            else if (lastst == kw_regargs)
-                head->qualifiers |= QUAL_REGARGS;
-            else if (lastst == kw_saveds)
-                head->qualifiers |= QUAL_SAVEDS;
-            else if (lastst == kw_interrupt)
-                head->qualifiers |= QUAL_INTERRUPT;
-        }
+        if (lastst == kw_asm)
+            decl_cc_pending |= QUAL_ASM;
+        else if (lastst == kw_stdargs)
+            decl_cc_pending |= QUAL_STDARGS;
+        else if (lastst == kw_regargs)
+            decl_cc_pending |= QUAL_REGARGS;
+        else if (lastst == kw_saveds)
+            decl_cc_pending |= QUAL_SAVEDS;
+        else if (lastst == kw_interrupt)
+            decl_cc_pending |= QUAL_INTERRUPT;
+        getsym();
+    }
+    /*
+     * SAS/C memory keywords may also follow the type, as in
+     * "int __chip buf[64];" or "int __far func(void);" - same effect as
+     * leading them (see decl(): kw_chip / kw_far / kw_near / kw_fast).
+     */
+    while (lastst == kw_chip || lastst == kw_far || lastst == kw_near
+           || lastst == kw_fast) {
+        if (head != NULL)
+            head->mem_section = (lastst == kw_chip) ? MEM_CHIP
+                : (lastst == kw_far) ? MEM_FAR
+                : (lastst == kw_near) ? MEM_NEAR : MEM_FAST;
         getsym();
     }
     /* alignas may appear after the type: int alignas(8) x; */
@@ -809,6 +917,16 @@ apply_decl_alignas(tp)
         tp->_pad_typ = (char) decl_alignas;
 }
 
+/*
+ * A function declarator nested in parentheses, as in T (*f(int x))[4]:
+ * decl2() leaves it here and the outermost grouping in decl1() makes it
+ * a definition (bt_ifunc, parameters kept) if a body follows.
+ */
+static int      decl_group_depth = 0;
+static TYP     *decl_pend_func = NULL;
+static SYM     *decl_pend_h;
+static SYM     *decl_pend_t;
+
 void
 decl1(void)
 {
@@ -822,6 +940,12 @@ decl1(void)
          * keyword; accept it as the declarator name.  Later `bool` still
          * parses as the built-in type (searchkw wins over the typedef).
          */
+    case kw_off_t:
+    case kw_ssize_t:
+    case kw_mode_t:
+    case kw_time_t:
+    case kw_size_t:
+        /* typedef long off_t; in <sys/types.h> -- name is already a type. */
     case id:
         declid = litlate(lastid);
         getsym();
@@ -868,12 +992,22 @@ decl1(void)
         temp1 = head;
         temp2 = tail;
         head = tail = NULL;
+        decl_group_depth++;
         decl1();
+        decl_group_depth--;
         needpunc(closepa);
         temp3 = head;
         temp4 = tail;
         head = temp1;
         tail = temp2;
+        /*
+         * SAS/C: "the indirection operator (*) resets all special
+         * keywords".  void __regargs (*f)(int) binds __regargs to the
+         * pointer, not the function; void (* __regargs f)(int) is the
+         * register-call form (kept on the pointer, see fn_type_regargs).
+         */
+        if (temp3 != NULL)
+            decl_cc_pending = 0;
         decl2();
         if (temp4 != NULL) {
             temp4->btp = head;
@@ -881,7 +1015,18 @@ decl1(void)
                 && head != NULL)
                 temp4->size = typesize_mul(temp4->size, type_size(head));
         }
-        head = temp3;
+        /* (name) alone, as in T (name)[4]: decl2 built the whole type */
+        if (temp3 != NULL)
+            head = temp3;
+        if (decl_group_depth == 0 && decl_pend_func != NULL) {
+            if (lastst == begin)
+                decl_pend_func->type = bt_ifunc;
+            else {
+                lsyms.head = decl_pend_h;
+                lsyms.tail = decl_pend_t;
+            }
+            decl_pend_func = NULL;
+        }
         break;
     default:
         decl2();
@@ -905,7 +1050,21 @@ decl2(void)
             getsym();
         }
         else {
+            /*
+             * The bound may hold a cast: char b[(uint32_t) 32] (Mbed TLS
+             * PSA_HASH_LENGTH).  Parsing its type name rewrites the global
+             * head/tail, which made the element type uint32_t.
+             */
+            TYP            *save_head, *save_tail;
+            char           *save_declid;
+
+            save_head = head;
+            save_tail = tail;
+            save_declid = declid;
             temp1->size = intexpr();
+            head = save_head;
+            tail = save_tail;
+            declid = save_declid;
             needpunc(closebr);
         }
         decl2();
@@ -927,11 +1086,19 @@ decl2(void)
             temp1->qualifiers |= QUAL_ASM;
             decl_asm_pending = 0;
         }
+        temp1->qualifiers |= decl_cc_pending;
+        decl_cc_pending = 0;
         head = temp1;
         if (lastst == closepa) {
             getsym();
             if (lastst == begin)
                 temp1->type = bt_ifunc;
+            else if (lastst == closepa && decl_group_depth > 0
+                     && decl_pend_func == NULL) {
+                decl_pend_func = temp1;     /* see the prototype case */
+                decl_pend_h = lsyms.head;
+                decl_pend_t = lsyms.tail;
+            }
         }
         else if (castbegin(lastst)) {
             /*
@@ -944,20 +1111,44 @@ decl2(void)
                 SYM            *save_h;
                 SYM            *save_t;
                 char           *save_declid;
+                int             save_cc_spec;
+                TYP            *save_tail;
 
                 save_h = lsyms.head;
                 save_t = lsyms.tail;
+                save_tail = tail;
                 save_declid = declid;
+                save_cc_spec = decl_cc_spec;
                 proto_ellipsis = 0;
                 declproto(&temp1->lst);
+                /* Parameter keywords must not leak to the outer declarator. */
+                decl_cc_spec = save_cc_spec;
+                decl_cc_pending = 0;
                 if (proto_ellipsis)
                     temp1->qualifiers |= QUAL_VARIADIC;
                 needpunc(closepa);
                 head = temp1;
-                tail = temp1;
+                /*
+                 * Keep the outer declarator's tail: in T (*f(int))[4]
+                 * the pointer is the tail that the [4] attaches to.
+                 */
+                tail = save_tail != NULL ? save_tail : temp1;
                 declid = save_declid;
                 if (lastst == begin)
                     temp1->type = bt_ifunc;
+                else if (lastst == closepa && decl_group_depth > 0
+                         && decl_pend_func == NULL) {
+                    /*
+                     * T (*f(int x))[4] { ... }: whether this is a
+                     * definition is known only after the enclosing
+                     * declarator; decl1() decides and keeps or drops
+                     * the parameters.
+                     */
+                    temp1->type = bt_func;
+                    decl_pend_func = temp1;
+                    decl_pend_h = save_h;
+                    decl_pend_t = save_t;
+                }
                 else {
                     temp1->type = bt_func;
                     lsyms.head = save_h;
@@ -965,11 +1156,48 @@ decl2(void)
                 }
             }
         }
-        else
+        else {
             /* K&R identifier list - leave tokens for funcbody(). */
             temp1->type = bt_ifunc;
+            temp1->kr_func = 1;
+        }
         break;
     }
+}
+
+/*
+ * C89 3.7.1: a parameter declared "function returning T" (int f(int),
+ * or a function typedef as Mbed TLS's ssl_tls_prf_t tls_prf) is adjusted
+ * to "pointer to function returning T".  Left as a function, calls and
+ * uses took the address of its stack slot.
+ */
+static TYP     *
+param_fn_pointer(tp)
+    TYP            *tp;
+{
+    TYP            *p;
+
+    p = maketype(bt_pointer, 4);
+    p->btp = tp;
+    p->val_flag = 0;
+    return p;
+}
+
+/* frame bytes of a local array of 2+ bytes (rounded even), else 0 */
+static int
+auto_array_size(al, tp)
+    int             al;
+    TYP            *tp;
+{
+    int             sz;
+
+    if (al != sc_auto || tp == NULL || tp->type != bt_pointer
+        || tp->val_flag == 0)
+        return 0;
+    sz = type_size(tp);
+    if (sz < 2)
+        return 0;
+    return (sz + 1) & ~1;
 }
 
 int
@@ -1058,14 +1286,21 @@ declare(table, al, ilc, ztype, ral)
     SYM            *sp, *sp1;
     TYP            *dhead, *tp2;
     int             nbytes = 0, num;
+    int             save_cc_spec, cc_spec;
 
+    /* Local copy: nested declare() (struct members) must not clobber it. */
+    save_cc_spec = decl_cc_spec;
+    decl_cc_spec = 0;
     if (lastst == kw_typedef) {
         getsym();
         decl(table);
+        cc_spec = decl_cc_spec;
+        decl_cc_spec = save_cc_spec;
         dhead = head;
         apply_decl_alignas(dhead);
         for (;;) {
             declid = NULL;
+            decl_cc_pending = cc_spec;
             decl1();
             if (declid != NULL) {
                 sp = (SYM *) xalloc(SZ_SYM);
@@ -1093,11 +1328,14 @@ declare(table, al, ilc, ztype, ral)
     }
 
     decl(table);
+    cc_spec = decl_cc_spec;
+    decl_cc_spec = save_cc_spec;
     dhead = head;
     apply_decl_alignas(dhead);
     for (;;) {
         declid = NULL;
         decl_asm_pending = 0;
+        decl_cc_pending = cc_spec;
         decl1();
 
         if (head == NULL) {
@@ -1125,6 +1363,9 @@ declare(table, al, ilc, ztype, ral)
                 head->val_flag = 0;
                 head->size = 4;
             }
+            /* ... and "function returning T" to "pointer to function" */
+            else if (head->type == bt_func || head->type == bt_ifunc)
+                head = param_fn_pointer(head);
         }
 
         if (declid != NULL || (al == sc_member && lastst == colon)) {
@@ -1234,12 +1475,24 @@ declare(table, al, ilc, ztype, ral)
             if (num <= 0)
                 num = 1;
             /*
+             * Local arrays start even, as globals do (CNOP 0,2): an auto's
+             * address is -(ilc + nbytes + size), so the size is rounded up
+             * too.  Word/long moves on them are then safe on the 68000
+             * (memcpy builtins, string initializers).
+             */
+            if (auto_array_size(al, head) > 0 && num < 2)
+                num = 2;
+            /*
              * Only bump nbytes here so lc_static stays accurate.
              * CNOP must be emitted in doinit() in the object's real
              * section (BSS vs DATA).  A DATA-section CNOP left BSS
              * odd; ac-self then skipped the pad when lc tracking
              * drifted, and A68k rejected move.l to odd _optarg.
              */
+            /* stay below compound literals already placed in the frame */
+            if (al == sc_auto && ral != sc_member && ral != sc_parameter
+                && ilc + nbytes < lc_complit)
+                nbytes = lc_complit - ilc;
             if (safe_lmod(ilc + nbytes, num) != 0) {
                 while (safe_lmod(ilc + nbytes, num) != 0)
                     ++nbytes;
@@ -1247,6 +1500,11 @@ declare(table, al, ilc, ztype, ral)
             sp->tp = head;
             if (al == sc_static) {
                 sp->value.i = nextlabel++;
+                /* -data=near: its storage goes in __MERGED (Init.c) */
+                if (OPT_REF(OPT_OFF_DataNear) && head != NULL
+                    && head->type != bt_func && head->type != bt_ifunc
+                    && !near_far_type(head))
+                    near_label((long) sp->value.i);
                 if (sp->tp->type == bt_ifunc) {
                     sp1 = search(sp->name, table->head);
                     if (sp1 != NULL && sp1->tp->type == bt_func) {
@@ -1261,7 +1519,8 @@ declare(table, al, ilc, ztype, ral)
             else
                 /* Full 32-bit frame offset; ICON16L truncated past +/-32K. */
                 sp->value.i = -(long) ilc - (long) nbytes
-                    - (long) type_size(head);
+                    - (long) (auto_array_size(al, head) > 0
+                              ? auto_array_size(al, head) : type_size(head));
 
             if (sp->tp->type == bt_func) {
                 if (sp->storage_class == sc_global || 
@@ -1283,11 +1542,29 @@ declare(table, al, ilc, ztype, ral)
                 int tsz;
 
                 tsz = type_size(head);
+                if (auto_array_size(al, head) > 0)
+                    tsz = auto_array_size(al, head);
                 if (tsz > 0)
                     nbytes += tsz;
             }
 
-            if (sp->tp->type != bt_ifunc) 
+            /*
+             * C tentative definitions: `int x; int x = 5;`, or
+             * `APTR FuncTab[];` then `APTR FuncTab[] = {...};` at file
+             * scope, are one object.  Reuse the first symbol (one label,
+             * one XDEF, the same static label) and take the completed
+             * type; tent_* defers the BSS until the end of the file.
+             */
+            sp1 = NULL;
+            if (table == &gsyms && (al == sc_global || al == sc_static)
+                && sp->tp->type != bt_func && sp->tp->type != bt_ifunc)
+                sp1 = tent_previous(sp);
+            if (sp1 != NULL) {
+                if (type_size(sp->tp) > 0 || lastst == assign)
+                    sp1->tp = sp->tp;
+                sp = sp1;
+            }
+            else if (sp->tp->type != bt_ifunc) 
                 insert(sp, table);
             else {
                 sp1 = search(sp->name, table->head);
@@ -1307,12 +1584,25 @@ declare(table, al, ilc, ztype, ral)
                 }
             }
 
-            if (al == sc_auto)
-                doinitauto(sp);
+            /* an unsized char a[] = "..." gets its size here */
+            if (al == sc_auto) {
+                /* a compound literal in the initializer goes past sp */
+                if (ral != sc_member && ral != sc_parameter
+                    && ilc + nbytes > lc_complit)
+                    lc_complit = ilc + nbytes;
+                nbytes += doinitauto(sp);
+            }
 
             if ((al == sc_global || al == sc_static) &&
-                (sp->tp->type != bt_func && sp->tp->type != bt_ifunc))
-                doinit(sp);
+                (sp->tp->type != bt_func && sp->tp->type != bt_ifunc)) {
+                if (table == &gsyms && lastst != assign)
+                    tent_note(sp);      /* BSS at the end, unless defined */
+                else {
+                    if (table == &gsyms)
+                        tent_defined(sp);
+                    doinit(sp);
+                }
+            }
 
 #ifdef  GENERATE_DBX
             if (ral != sc_parameter)
@@ -1740,6 +2030,11 @@ dodecl(defclass)
         case kw_uintptr:
         case kw_intmax:
         case kw_uintmax:
+        case kw_off_t:
+        case kw_ssize_t:
+        case kw_mode_t:
+        case kw_time_t:
+        case kw_size_t:
         case kw_restrict:
         case kw_inline:
         case kw_noreturn:
@@ -1813,10 +2108,29 @@ compile(void)
 #endif
 
     while (lastst != eof) {
+        long            before;
+
         if (fatal)
             return;
+        before = getsym_calls;
         dodecl(sc_global);
-        if (lastst != eof)
+        /*
+         * dodecl() returns without consuming a token it cannot start a
+         * declaration with (e.g. stray `)` or `,` after a failed macro
+         * expansion).  Skip it so file scope cannot spin forever.
+         */
+        if (getsym_calls == before && lastst != eof) {
+            error(ERR_SYNTAX, NULL);
+            getsym();
+            continue;
+        }
+        /*
+         * block() already reads the token after `}`.  Only consume a
+         * leftover close-brace here so we do not skip `void` / STUB_*.
+         */
+        if (lastst == end)
+            getsym();
+        else if (lastst == semicolon)
             getsym();
     }
 
@@ -1825,7 +2139,117 @@ compile(void)
         flush_peep();
         autohead = autotail = NULL;
     }
+    fdefer_flush();     /* functions held for later inlining (Func.c) */
+    defer_flush();      /* the static functions something refers to */
+    tent_flush();       /* BSS for tentative definitions never given a value */
     dumplits();
+}
+
+/*
+ * File-scope objects declared without an initializer (C tentative
+ * definitions).  Their BSS is emitted by tent_flush() at the end of the
+ * file unless a later declaration gives them a value.
+ */
+struct tent_ent {
+    SYM            *sp;
+    int             pending;    /* still needs BSS */
+};
+
+static struct tent_ent *tent_tab = NULL;
+static int      tent_n = 0;
+static int      tent_cap = 0;
+
+static int
+tent_find(sp)
+    SYM            *sp;
+{
+    int             i;
+
+    for (i = 0; i < tent_n; i++) {
+        if (tent_tab[i].sp == sp)
+            return i;
+    }
+    return -1;
+}
+
+/*
+ * An earlier file-scope declaration of the object sp names (global or
+ * static, not extern), or NULL.  Only objects already seen through
+ * tent_note/tent_defined qualify.
+ */
+static SYM *
+tent_previous(sp)
+    SYM            *sp;
+{
+    int             i;
+    SYM            *old;
+
+    if (sp == NULL || sp->name == NULL)
+        return NULL;
+    for (i = 0; i < tent_n; i++) {
+        old = tent_tab[i].sp;
+        if (old->name != NULL && strcmp(old->name, sp->name) == 0
+            && old->storage_class == sp->storage_class)
+            return old;
+    }
+    return NULL;
+}
+
+static void
+tent_add(sp, pending)
+    SYM            *sp;
+    int             pending;
+{
+    struct tent_ent *nt;
+
+    if (tent_n >= tent_cap) {
+        tent_cap = tent_cap ? tent_cap * 2 : 64;
+        nt = (struct tent_ent *) realloc((char *) tent_tab,
+                    (unsigned) tent_cap * sizeof(struct tent_ent));
+        if (nt == NULL) {
+            fprintf(stderr, "AC: out of memory\n");
+            exit(AC_FAIL);
+        }
+        tent_tab = nt;
+    }
+    tent_tab[tent_n].sp = sp;
+    tent_tab[tent_n].pending = pending;
+    tent_n++;
+}
+
+static void
+tent_note(sp)
+    SYM            *sp;
+{
+    if (tent_find(sp) < 0)
+        tent_add(sp, 1);
+}
+
+static void
+tent_defined(sp)
+    SYM            *sp;
+{
+    int             i;
+
+    i = tent_find(sp);
+    if (i < 0)
+        tent_add(sp, 0);
+    else
+        tent_tab[i].pending = 0;
+}
+
+static void
+tent_flush()
+{
+    int             i;
+
+    for (i = 0; i < tent_n; i++) {
+        if (tent_tab[i].pending) {
+            tent_tab[i].pending = 0;
+            doinit_bss(tent_tab[i].sp);
+        }
+    }
+    tent_n = 0;
 }
 
 int
@@ -1841,10 +2265,12 @@ declproto(TABLE *table)  /* table is the argument table for the function */
 {
     SYM            *sp, *sp2;
     int             nbytes;
+    int             preg;
 
     nbytes = 8;     /* return block */
     proto_ellipsis = 0;
     global_flag++;
+    preg = ASMREG_NONE;
 
     /*
      * ISO C: a parameter list that is exactly (void) means no parameters.
@@ -1869,7 +2295,20 @@ declproto(TABLE *table)  /* table is the argument table for the function */
     for (;;) {
         declid = NULL;
 
+        /*
+         * "..." ends the list (handled below).  Parsing it as a parameter
+         * reused the previous type: f(char *s, ...) got a phantom second
+         * char * parameter and every double argument was a mismatch.
+         */
+        if (lastst == ellipsis)
+            break;
+
+        decl_pending_asmreg = ASMREG_NONE;
         decl(&lsyms);   /* Set the base type of the variable */
+        /* register __a0 (SAS/C __asm); taken before decl1() parses any
+         * nested parameter list of a function-pointer parameter. */
+        preg = decl_pending_asmreg;
+        decl_pending_asmreg = ASMREG_NONE;
         decl1();
 
         if (head == NULL) {
@@ -1887,6 +2326,8 @@ declproto_one:
             head->val_flag = 0;
             head->size = 4;
         }
+        else if (head->type == bt_func || head->type == bt_ifunc)
+            head = param_fn_pointer(head);
 
         sp = (SYM *) xalloc(SZ_SYM);
         sp->name = declid;
@@ -1927,6 +2368,9 @@ declproto_one:
         }
 
         sp2 = copysym(sp);
+        asmreg_note(sp, preg);
+        asmreg_note(sp2, preg);
+        preg = ASMREG_NONE;
 
         insert(sp, &lsyms); /* Insert into the local symbols */
         insert(sp2, table); /* Insert into the function list */

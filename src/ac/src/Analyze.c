@@ -50,12 +50,19 @@
 
 extern struct amode push[], pop[];
 extern struct amode *gen_expr(), *makedreg(), *makeareg(), *make_mask();
+extern struct amode *make_frame_ref();
 
 #ifdef  GENERATE_DBX
 extern char    *dbx_addreg();
 
 #endif
 extern char    *xalloc();
+
+extern int      lvo_a6_saved;
+extern char    *pragma_base_of();
+static int      scan_libcall;
+extern int      fn_saveds_near();   /* GenStmt.c: -data=near __saveds */
+extern void     gen_load_a4();
 
 static struct cse *olist;   /* list of optimizable expressions */
 
@@ -121,6 +128,13 @@ copynode(struct enode *node)
     return temp;
 }
 
+/*
+ * Weight of one use: 1 outside loops, times 8 per enclosing loop (scan),
+ * so a variable used in an inner loop wins a register over one used a few
+ * times in straight-line code.
+ */
+static int      scan_weight = 1;
+
 struct cse     *
 enternode(struct enode *node, int duse)
 
@@ -135,16 +149,17 @@ enternode(struct enode *node, int duse)
     if ((csp = searchnode(node)) == NULL) { /* add to tree */
         csp = (struct cse *) xalloc(sizeof(struct cse));
         csp->next = olist;
-        csp->uses = 1;
-        csp->duses = (duse != 0);
+        csp->uses = scan_weight;
+        csp->duses = (duse != 0) ? scan_weight : 0;
         csp->exp = copynode(node);
         csp->voidf = FALSE;
+        csp->dataop = FALSE;
         olist = csp;
         return csp;
     }
-    ++(csp->uses);
+    csp->uses += scan_weight;
     if (duse)
-        ++(csp->duses);
+        csp->duses += scan_weight;
     return csp;
 }
 
@@ -169,6 +184,21 @@ voidauto(struct enode *node)
         csp = csp->next;
     }
     return NULL;
+}
+
+/* an index scaled by a constant (i * 4, i << 2), or a constant */
+static int
+scaled_or_icon(struct enode *ep)
+{
+    if (ep == NULL)
+        return 0;
+    if (ep->nodetype == en_icon)
+        return 1;
+    if ((ep->nodetype == en_mul || ep->nodetype == en_umul
+         || ep->nodetype == en_lsh)
+        && ep->v.p[1] != NULL && ep->v.p[1]->nodetype == en_icon)
+        return 1;
+    return 0;
 }
 
 void
@@ -242,6 +272,13 @@ scanexpr(struct enode *node, int duse)
     case en_cdl:
     case en_cdf:
 
+    case en_cbll:
+    case en_cwll:
+    case en_clll:
+    case en_cull:
+    case en_llcl:
+    case en_llcul:
+
     case en_uminus:
     case en_compl:
     case en_not:
@@ -255,14 +292,69 @@ scanexpr(struct enode *node, int duse)
     case en_fadecs:
     case en_faincd:
     case en_fadecd:
+        /*
+         * *p++: the pointer under a dereference is an address, so it
+         * wants an A-register ((An)+), as *p does.  Passing 0 here put
+         * LHA's match pointers in D4/D5 (move.l Dn,A0 / addq / move.b
+         * per byte).
+         */
+        scanexpr(node->v.p[0], duse);
+        scanexpr(node->v.p[1], 0);
+        break;
+
+    case en_add:
+    case en_sub:
+        /*
+         * *(p + i * 4): p is an address.  Pass the dereference to the
+         * side opposite a scaled index or constant, so a pointer that is
+         * only indexed (Proc_8's arrays) gets an A-register and (An,Dn)
+         * addressing instead of move.l D6,A0 / add.l D0,A0 per access.
+         */
+        if (duse) {
+            if (scaled_or_icon(node->v.p[1])) {
+                scanexpr(node->v.p[0], 1);
+                scanexpr(node->v.p[1], 0);
+                break;
+            }
+            if (node->nodetype == en_add && scaled_or_icon(node->v.p[0])) {
+                scanexpr(node->v.p[0], 0);
+                scanexpr(node->v.p[1], 1);
+                break;
+            }
+            /*
+             * *(p + i) with an unscaled (char) index: p[i] keeps the
+             * pointer on the left (Expr.c swaps i[p]), so a long ref
+             * there is the address (Func_2's strings: move.l D7,A0 per
+             * byte before).
+             */
+            if (node->nodetype == en_add
+                && (node->v.p[0]->nodetype == en_l_ref
+                    || node->v.p[0]->nodetype == en_ul_ref)
+                && node->v.p[1]->nodetype != en_mul
+                && node->v.p[1]->nodetype != en_umul
+                && node->v.p[1]->nodetype != en_lsh) {
+                scanexpr(node->v.p[0], 1);
+                scanexpr(node->v.p[1], 0);
+                break;
+            }
+        }
         scanexpr(node->v.p[0], 0);
         scanexpr(node->v.p[1], 0);
         break;
 
+    /* 64-bit arithmetic: operands may hold CSE'd 32-bit subexpressions. */
+    case en_lladd:
+    case en_ulladd:
+    case en_llsub:
+    case en_ullsub:
+    case en_llmul:
+    case en_ullmul:
+    case en_lldiv:
+    case en_ulldiv:
+    case en_llmod:
+    case en_ullmod:
     case en_asadd:
     case en_assub:
-    case en_add:
-    case en_sub:
     case en_mul:
     case en_umul:
     case en_div:
@@ -301,29 +393,37 @@ scanexpr(struct enode *node, int duse)
     case en_void:
     case en_assign:
         /*
-         * r = 90 must kill CSE of auto r.  Without this, D6 still
-         * held the sky value after the first mountain pixel and
-         * (4,12) stored 90+d instead of recomputed sky (byte 1164).
+         * An assigned local stays a register candidate: repexpr turns
+         * every reference, the store included, into the register.  Slots
+         * also reached another way are voided by ra_void_aliases.
          */
-        if (node->nodetype == en_assign && node->v.p[0] != NULL)
-            switch (node->v.p[0]->nodetype) {
-            case en_b_ref:
-            case en_ub_ref:
-            case en_w_ref:
-            case en_uw_ref:
-            case en_l_ref:
-            case en_ul_ref:
-                if (node->v.p[0]->v.p[0] != NULL
-                    && node->v.p[0]->v.p[0]->nodetype == en_autocon)
-                    voidauto(node->v.p[0]->v.p[0]);
-                break;
-            default:
-                break;
-            }
         scanexpr(node->v.p[0], 0);
         scanexpr(node->v.p[1], 0);
+        switch (node->nodetype) {
+        case en_asmul:
+        case en_asdiv:
+        case en_asmod:
+        case en_asumul:
+        case en_asudiv:
+        case en_asumod:
+        case en_aslsh:
+        case en_asrsh:
+        case en_asand:
+        case en_asor:
+        case en_aseor:
+            /* the operation needs a data register as its destination */
+            if ((csp = searchnode(node->v.p[0])) != NULL)
+                csp->dataop = TRUE;
+            break;
+        default:
+            break;
+        }
         break;
     case en_fcall:
+        /* a #pragma library call loads A6: allocate saves it once */
+        if (node->v.p[0]->nodetype == en_nacon
+            && pragma_base_of(node->v.p[0]->v.sp) != NULL)
+            scan_libcall += scan_weight;    /* weighted like uses */
         if (node->v.p[0]->nodetype == en_nacon
             && call_basename(node->v.p[0]->v.sp) != node->v.p[0]->v.sp) {
             scanexpr(node->v.p[1], 0);
@@ -349,6 +449,11 @@ scanexpr(struct enode *node, int duse)
     case en_d_ref:
     case en_f_ref:
     case en_m_ref:
+        /*
+         * A struct copy or float access to a local takes the slot's
+         * address: voids a scalar member or union member at that offset.
+         */
+        scanexpr(node->v.p[0], 1);
         break;
     }
 }
@@ -361,6 +466,8 @@ scan(struct snode *block)
  * a block of statements.
  */
 {
+    int             w;
+
     while (block != NULL) {
         switch (block->stype) {
         case st_return:
@@ -370,18 +477,26 @@ scan(struct snode *block)
             break;
         case st_while:
         case st_do:
+            w = scan_weight;
+            if (scan_weight < 512)
+                scan_weight *= 8;
             opt4(&block->exp);
             scanexpr(block->exp, 0);
             scan(block->s1);
+            scan_weight = w;
             break;
         case st_for:
             opt4(&block->label);
             scanexpr((struct enode *)block->label, 0);
+            w = scan_weight;
+            if (scan_weight < 512)
+                scan_weight *= 8;
             opt4(&block->exp);
             scanexpr(block->exp, 0);
             scan(block->s1);
             opt4(&block->s2);
             scanexpr((struct enode *)block->s2, 0);
+            scan_weight = w;
             break;
         case st_if:
             opt4(&block->exp);
@@ -448,6 +563,59 @@ desire(struct cse *csp)
     return csp->uses;
 }
 
+/* bytes of a local the expression reads, or 0 if it is no local scalar */
+static int
+local_ref_bytes(ep)
+    struct enode   *ep;
+{
+    int             b;
+
+    if (ep == NULL)
+        return 0;
+    switch (ep->nodetype) {
+    case en_b_ref: case en_ub_ref:
+        b = 1;
+        break;
+    case en_w_ref: case en_uw_ref:
+        b = 2;
+        break;
+    case en_l_ref: case en_ul_ref:
+        b = 4;
+        break;
+    default:
+        return 0;
+    }
+    if (ep->v.p[0] == NULL || ep->v.p[0]->nodetype != en_autocon
+        || ep->v.p[0]->v.i >= 0)
+        return 0;
+    return b;
+}
+
+/*
+ * The locals given registers cover the frame (padding aside) and none
+ * stays in memory: a size estimate only, codegen decides the frame.
+ */
+static int
+frame_all_regs()
+{
+    struct cse     *csp;
+    long            bytes;
+    int             b;
+
+    if (lc_auto <= 0)
+        return 0;
+    bytes = 0;
+    for (csp = olist; csp != NULL; csp = csp->next) {
+        b = local_ref_bytes(csp->exp);
+        if (b == 0)
+            continue;
+        if (csp->reg == -1)
+            return 0;
+        bytes += b;
+    }
+    return bytes >= (long) lc_auto - 3;
+}
+
 int
 bsort(struct cse **list)
 
@@ -470,6 +638,159 @@ bsort(struct cse **list)
     return rc;
 }
 
+/*
+ * Register parameters (__regargs, or an __asm function without a stub):
+ * if ep is the frame lvalue of one of fn's register parameters, return
+ * the register it arrives in (0-7 D0-D7, 8-14 A0-A6), else -1.  Func.c
+ * gives those parameters negative frame slots.
+ */
+static int
+ra_param_slot(fn, ep)
+    SYM            *fn;
+    struct enode   *ep;
+{
+    SYM            *sp;
+    int             r;
+
+    if (fn == NULL || fn->tp == NULL || ep == NULL || !lvalue(ep)
+        || ep->v.p[0] == NULL || ep->v.p[0]->nodetype != en_autocon)
+        return -1;
+    for (sp = fn->tp->lst.head; sp != NULL; sp = sp->next) {
+        r = fn_param_reg(fn, sp);
+        if (r >= 0 && sp->value.i == ep->v.p[0]->v.i)
+            return r;
+    }
+    return -1;
+}
+
+static struct amode *
+ra_in_reg(r)
+    int             r;
+{
+    if (r < 8)
+        return makedreg((enum e_am) r);
+    return makeareg((enum e_am) (r - 8));
+}
+
+/*
+ * Entry code for a register-parameter function, emitted after the movem
+ * save and before any preload (preloads use the D0/D1/A0/A1
+ * temporaries): a parameter the allocator cached goes straight from its
+ * argument register to that register; the others are stored to their
+ * frame slot (what gen_regargs_spill does when not optimizing).  No
+ * other candidate is given an argument register (ra_pick), so the
+ * moves cannot overwrite an argument not yet read.
+ */
+static void
+ra_entry_moves(fn)
+    SYM            *fn;
+{
+    SYM            *sp;
+    struct cse     *csp;
+    int             r;
+
+    for (sp = fn->tp->lst.head; sp != NULL; sp = sp->next) {
+        r = fn_param_reg(fn, sp);
+        if (r < 0)
+            continue;
+        for (csp = olist; csp != NULL; csp = csp->next)
+            if (csp->reg != -1 && ra_param_slot(fn, csp->exp) == r)
+                break;
+        if (csp != NULL) {
+            if (csp->reg != r)
+                gen_code(op_move, 4, ra_in_reg(r), ra_in_reg(csp->reg));
+        }
+        else
+            gen_code(op_move, 4, ra_in_reg(r),
+                     make_frame_ref((long) ra_slot_base(sp)));
+    }
+}
+
+extern int      inl_slot_expr();
+
+/*
+ * Can csp have register reg?  An ordinary candidate needs it to itself.
+ * An inliner temporary (inl_expr != 0) lives only inside one top-level
+ * expression, so it may share reg with temporaries of other expressions.
+ */
+static long     ra_in_mask;     /* argument registers of ra_fn */
+static SYM     *ra_fn_cur;
+
+static int
+ra_reg_ok(csp, reg)
+    struct cse     *csp;
+    int             reg;
+{
+    struct cse     *o;
+
+    /* an argument register belongs to its own parameter until read */
+    if ((ra_in_mask >> reg) & 1L)
+        if (ra_param_slot(ra_fn_cur, csp->exp) != reg)
+            return 0;
+
+    for (o = olist; o != NULL; o = o->next) {
+        if (o == csp || o->reg != reg)
+            continue;
+        if (csp->inl_expr == 0 || o->inl_expr == 0
+            || o->inl_expr == csp->inl_expr)
+            return 0;
+    }
+    return 1;
+}
+
+/* the first register of lo..hi (and A6 if a6) that csp may have, or -1 */
+static int
+ra_pick(csp, lo, hi, a6)
+    struct cse     *csp;
+    int             lo, hi, a6;
+{
+    int             r;
+
+    for (r = lo; r <= hi; r++)
+        if (ra_reg_ok(csp, r))
+            return r;
+    /* A5 when the frame is addressed from A7 (GenStmt frame_pseudo) */
+    if (hi == 11 && frame_pseudo && ra_reg_ok(csp, 13))
+        return 13;
+    if (a6 && ra_reg_ok(csp, 14))
+        return 14;
+    return -1;
+}
+
+/*
+ * A local slot referenced as two types (a union, a struct whose first
+ * member is also copied whole) or as a bitfield cannot live in one
+ * register: void every candidate at that offset.
+ */
+static void
+ra_void_aliases(void)
+{
+    struct cse     *a, *b;
+    struct enode   *ea, *eb;
+
+    for (a = olist; a != NULL; a = a->next) {
+        ea = a->exp;
+        if (!lvalue(ea) || ea->v.p[0] == NULL
+            || ea->v.p[0]->nodetype != en_autocon)
+            continue;
+        if (ea->size > 255) {
+            a->voidf = TRUE;
+            continue;
+        }
+        for (b = olist; b != NULL; b = b->next) {
+            eb = b->exp;
+            if (b == a || !lvalue(eb) || eb->v.p[0] == NULL
+                || eb->v.p[0]->nodetype != en_autocon
+                || eb->v.p[0]->v.i != ea->v.p[0]->v.i)
+                continue;
+            if (eb->nodetype != ea->nodetype || eb->size != ea->size) {
+                a->voidf = TRUE;
+                b->voidf = TRUE;
+            }
+        }
+    }
+}
+
 void
 allocate(void)
 
@@ -480,38 +801,52 @@ allocate(void)
 {
     struct cse     *csp;
     struct enode   *exptr;
-    int             datareg, addreg, mask;
+    int             mask, a6_free;
     struct amode   *ap, *ap2;
+    SYM            *ra_fn;
 
-    datareg = 3;
+    ra_fn = (lastfunc != NULL && fn_has_regparms(lastfunc)) ? lastfunc : NULL;
+    ra_fn_cur = ra_fn;
+    ra_in_mask = fn_param_mask(ra_fn);
     /*
-     * A2..A3 only.  A4 is the Amiga/cclib near-data base (LinkerDB); CSE
-     * must not clobber it or argv/path strings turn to garbage at runtime
-     * (seen as "can't open input ahafadaba...").  A5 is the frame pointer.
+     * Registers: D2-D7 (D2 is callee-saved under the Amiga ABI like
+     * D3-D7; the temporaries are D0/D1 only), A2/A3 and A6 (ra_pick).
+     * A4 is the Amiga/cclib near-data base (LinkerDB); CSE must not
+     * clobber it or argv/path strings turn to garbage at runtime (seen as
+     * "can't open input ahafadaba...").  A5 is the frame pointer.
      */
-    addreg = 10;
+    a6_free = Options.Frame != 6;
     mask = 0;
+    ra_void_aliases();
+    for (csp = olist; csp != NULL; csp = csp->next) {
+        csp->reg = -1;
+        csp->inl_expr = 0;
+        if (csp->exp->nodetype == en_l_ref || csp->exp->nodetype == en_ul_ref)
+            if (csp->exp->v.p[0] != NULL
+                && csp->exp->v.p[0]->nodetype == en_autocon
+                && csp->exp->v.p[0]->v.i < 0)
+                csp->inl_expr = inl_slot_expr(csp->exp->v.p[0]->v.i);
+    }
     while (bsort(&olist));  /* sort the expression list */
     for (csp = olist; csp != NULL; csp = csp->next) {
         int             isparam;
 
-        csp->reg = -1;
         /*
-         * Parameters live at positive 8(A5)/12(A5).  Caching them in D3-D7
-         * for the whole function let a later sizeof/div dest reuse that
-         * register, so argc became NBENCHES and the caller walked off argv.
-         * Reload from the frame instead.
+         * Stack parameters (positive 8(A5)/12(A5)) are register candidates
+         * like locals and are loaded once at entry.  (They were kept in
+         * memory after argc came back as NBENCHES; the cause was
+         * temporaries freed out of order around a register operand, e.g.
+         * gen_xbin, and in-place extends of register variables.)
          */
         isparam = 0;
-        if (lvalue(csp->exp)
-            && csp->exp->v.p[0] != NULL
-            && csp->exp->v.p[0]->nodetype == en_autocon
-            && csp->exp->v.p[0]->v.i > 0)
-            isparam = 1;
         /*
          * Do not CSE en_nacon into A2/A3.  That became `lea _printf,A2`
          * / `jsr (A2)` (and &_bench_dbg).  cclib printf smashes A2; the
          * next jsr (A2) hangs after the header line.
+         */
+        /*
+         * A char/short register parameter is moved whole into its
+         * register, which keeps the width (repexpr), like a long one.
          */
         if (desire(csp) >= 3 && !isparam
             && csp->exp->nodetype != en_nacon) {
@@ -521,24 +856,120 @@ allocate(void)
              * Symbol addresses stay unallocated (reload the label).
              * Integer constants are never put in A-regs.
              */
-            if (csp->duses > 0 && addreg < 12)
-                csp->reg = addreg++;
-            else if (lvalue(csp->exp) && datareg < 8)
-                csp->reg = datareg++;
+            /*
+             * A6 too: library calls movem A2-A6 round the jsr
+             * (Builtins.c gen_pragma_lvo), so a register variable there
+             * survives LVO calls.  Not when A6 is the frame.
+             */
+            int             pr, a6_ok;
+
+            /*
+             * A6 in a function with #pragma library calls is saved and
+             * restored round each call (4 bytes): worth it only for a
+             * value used more than twice as often as the calls.
+             */
+            a6_ok = a6_free
+                && csp->uses + csp->duses > 2 * scan_libcall;
+            /* a parameter in D2-D7/A2/A3/A6 stays where it arrives */
+            pr = ra_fn != NULL ? ra_param_slot(ra_fn, csp->exp) : -1;
+            if (((pr >= 2 && pr <= 7 && lvalue(csp->exp))
+                 || pr == 10 || pr == 11 || (pr == 14 && a6_ok))
+                && ra_reg_ok(csp, pr))
+                csp->reg = pr;
+            if (csp->reg == -1 && csp->duses > 0)
+                csp->reg = ra_pick(csp, 10, 11, a6_ok);
+            if (csp->reg == -1 && lvalue(csp->exp))
+                csp->reg = ra_pick(csp, 2, 7, 0);
+            if (csp->reg == -1 && csp->duses == 0 && lvalue(csp->exp)
+                && !csp->dataop
+                && (csp->exp->nodetype == en_l_ref
+                    || csp->exp->nodetype == en_ul_ref)) {
+                /*
+                 * D2-D7 taken: a long that is only moved, added, compared
+                 * or read (loop bounds, offsets) does well in A2/A3/A6.
+                 * Codegen copies it to a data register for anything else.
+                 */
+                csp->reg = ra_pick(csp, 10, 11, a6_ok);
+            }
             /* else leave csp->reg == -1 */
         }
         if (csp->reg != -1)
             mask = mask | (1 << csp->reg);
     }
 
+    /*
+     * Size: a register costs a load (stack parameters and computed
+     * values) and its share of the movem save/restore (8 bytes for the
+     * first), and saves about 2 bytes a use against d16(A5).  Outside
+     * loops (uses < 8: scan_weight is 8 per loop level), a parameter or
+     * value used once or twice stays in memory, and if what is left
+     * saves less than the movem costs, nothing gets a register.
+     * SAS/C ht_wire_to_status(rc): no movem of D2 for two reads of rc.
+     */
+    {
+        int             hot, benefit, load;
+
+        hot = 0;
+        benefit = 0;
+        for (csp = olist; csp != NULL; csp = csp->next) {
+            if (csp->reg == -1)
+                continue;
+            if (csp->uses >= 8 || (ra_fn != NULL
+                                   && ra_param_slot(ra_fn, csp->exp) >= 0)) {
+                hot = 1;
+                continue;
+            }
+            load = !lvalue(csp->exp)
+                || (csp->exp->v.p[0] != NULL
+                    && csp->exp->v.p[0]->nodetype == en_autocon
+                    && csp->exp->v.p[0]->v.i > 0);
+            /* a pointer left in memory is reloaded into An at each use */
+            if (load && csp->uses <= 2 && csp->duses == 0) {
+                csp->reg = -1;
+                continue;
+            }
+            benefit += 2 * csp->uses + 2 * csp->duses - (load ? 4 : 0);
+        }
+        /*
+         * If the chosen registers hold every local, the frame goes
+         * (link/unlk, 6 bytes; PeepGen drops an unused frame).
+         */
+        if (!hot && benefit > 0 && benefit < 8 && frame_all_regs())
+            benefit += 6;
+        if (!hot && benefit < 8)
+            for (csp = olist; csp != NULL; csp = csp->next)
+                csp->reg = -1;
+        mask = 0;
+        for (csp = olist; csp != NULL; csp = csp->next)
+            if (csp->reg != -1)
+                mask |= 1 << csp->reg;
+    }
+
+    /*
+     * A function that makes #pragma library calls saves A6 here once
+     * (free when there is a movem already) instead of round every call.
+     */
+    if (scan_libcall && !(mask & (1 << 14)) && Options.Frame != 6) {
+        mask |= 1 << 14;
+        lvo_a6_saved = 1;
+    }
+    if (fn_saveds_near())
+        mask |= 1 << 12;    /* -data=near __saveds: A4 = _LinkerDB */
     if (mask != 0)
         gen_code(op_movem, 4, make_mask(mask), push);
+    if (fn_saveds_near())
+        gen_load_a4();
 
     save_mask = mask;
+
+    if (ra_fn != NULL)
+        ra_entry_moves(ra_fn);
 
     for (csp = olist; csp != NULL; csp = csp->next) {
         if (csp->reg != -1) {   /* see if preload needed */
             exptr = csp->exp;
+            if (ra_fn != NULL && ra_param_slot(ra_fn, exptr) >= 0)
+                continue;       /* loaded by ra_entry_moves */
             if (!lvalue(exptr) || (exptr->v.p[0]->v.i > 0)) {
                 initstack();
                 ap = gen_expr(exptr, F_ALL, 4);
@@ -592,6 +1023,30 @@ repexpr(struct enode *node)
     case en_d_ref:
         if ((csp = searchnode(node)) != NULL) {
             if (csp->reg > 0) {
+                /*
+                 * Keep a char/short variable's width: codegen stores it
+                 * with move.b/.w and extends it for wider reads.
+                 */
+                switch (node->nodetype) {
+                case en_b_ref:
+                    node->size = 1;
+                    node->signedflag = 1;
+                    break;
+                case en_ub_ref:
+                    node->size = 1;
+                    node->signedflag = 0;
+                    break;
+                case en_w_ref:
+                    node->size = 2;
+                    node->signedflag = 1;
+                    break;
+                case en_uw_ref:
+                    node->size = 2;
+                    node->signedflag = 0;
+                    break;
+                default:
+                    break;
+                }
                 node->nodetype = en_tempref;
                 node->v.i = csp->reg;
             }
@@ -618,6 +1073,13 @@ repexpr(struct enode *node)
     case en_cdl:
     case en_cdf:
 
+    case en_cbll:
+    case en_cwll:
+    case en_clll:
+    case en_cull:
+    case en_llcl:
+    case en_llcul:
+
     case en_uminus:
     case en_not:
     case en_compl:
@@ -640,6 +1102,17 @@ repexpr(struct enode *node)
         repexpr(node->v.p[0]);
         break;
 
+    /* 64-bit arithmetic: operands may hold CSE'd 32-bit subexpressions. */
+    case en_lladd:
+    case en_ulladd:
+    case en_llsub:
+    case en_ullsub:
+    case en_llmul:
+    case en_ullmul:
+    case en_lldiv:
+    case en_ulldiv:
+    case en_llmod:
+    case en_ullmod:
     case en_add:
     case en_sub:
     case en_mul:
@@ -763,6 +1236,8 @@ opt1(struct snode *block)
  * 
  */
 {
+    lvo_a6_saved = 0;
+    scan_libcall = 0;
     if (Options.Optimize) {
         olist = NULL;
         scan(block);    /* collect expressions */

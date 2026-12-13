@@ -46,6 +46,11 @@ extern struct OptTab {
     int         OutputFormat;  /* 0=GCC, 1=SASC, 2=Classic */
     int         WarningsAsErrors;
     int         ShowColumn;
+    int         Parms;          /* PARMS_STACK / REGISTER / BOTH */
+    int         Cpu020;         /* CPU number: 68020+ = muls.l/divs.l code */
+    int         CodeFar;        /* SAS/C code=far: jsr, not bsr, in-file */
+    int         MathCall;       /* MATH_AUTO / MATH_STUB / MATH_INLINE */
+    int         DataNear;       /* SAS/C data=near: globals as sym(A4) */
 }       Options;
 
 /*
@@ -67,9 +72,26 @@ extern struct OptTab {
 #define OPT_OFF_OutputFormat     48
 #define OPT_OFF_WarningsAsErrors 52
 #define OPT_OFF_ShowColumn       56
+#define OPT_OFF_Parms            60
+#define OPT_OFF_Cpu020           64
+#define OPT_OFF_CodeFar          68
+#define OPT_OFF_MathCall         72
+#define OPT_OFF_DataNear         76
+
+/*
+ * IEEE soft-float operations (GenFloat): call the .FD / .FS helpers in
+ * crt/ac_ieee.lib, or call mathieeedoubbas/singbas in place (movem,
+ * movea base,A6, jsr -LVO(A6)).  Auto inlines when optimising.
+ */
+#define MATH_AUTO       0
+#define MATH_STUB       1
+#define MATH_INLINE     2
+#define IEEE_A0         0       /* gen_ieee_call: right operand at (A0) */
+#define IEEE_REG        1       /* operands in D0[/D1] */
 #define OPT_REF(off) (*(int *) ((char *) &Options + (off)))
 
 extern void default_options(void);
+extern int  icon_const_value();
 extern void dodecl(int defclass);
 extern int  blockdeclbegin(void);
 extern int  fordeclbegin(void);
@@ -86,11 +108,13 @@ extern int  nextlabel;
 extern int  lastch;
 extern char lastid[MAX_IDP1];
 extern char laststr[MAX_STLP1];
+extern int  laststr_len;
 extern char    *curfile;
+extern long getsym_calls;
 extern int lastst;   /* token type; int not enum - SAS/C emits 16-bit enum (DC.w) */
 extern struct slit *strtab;
 
-extern TABLE    gsyms, lsyms;
+extern TABLE    gsyms, lsyms, labsyms;
 extern SYM     *lastfunc;
 extern SYM     *lasthead;
 
@@ -126,8 +150,18 @@ extern TABLE    cmd_local;
 
 extern int      save_mask;  /* register save mask */
 extern int      omit_frame; /* 1 = no link/unlk; params addressed from A7 */
+extern int      frame_pseudo;
+extern int      volatile_fn;
+extern int      volatile_seen;  /* PeepGen keeps no memory value in a register */   /* 1 = A5 is a register variable candidate */
 extern int      PdcFlags;
-
+extern int      inline_retlab;
+extern struct ac_inline ac_inlines[AC_MAX_INLINE];
+extern int      ac_ninline;
+extern void     inline_offer();
+extern void     inline_expand();
+extern struct snode *inline_copy_for_call();
+extern struct amode *try_inline_call();
+extern struct amode *try_expand_memop();
 /* Frame pointer helpers for frameless leaves (GenCode.c). */
 extern int      frame_areg(void);
 extern long     frame_disp(long off);
@@ -137,6 +171,43 @@ extern struct amode *make_frame_ref(long off);
 
 /* Lexer input line reader (not POSIX getline from stdio.h). */
 extern int      ac_getline(int listflag);
+extern void     pp_tail_getline(int listflag);
+
+/* -g line debug (OutCode.c) */
+extern void     dline_reset(void);
 
 /* Default -I paths for Amiga self-host (compinc/ before include/). */
 extern void     install_bootstrap_includes(void);
+
+/* Strip __LIBCALL_ / __builtin_ / ... so pragma LVO matches the C name. */
+extern char    *call_basename();
+
+/* SAS/C parameters=register / both (RegArgs.c). */
+extern int      proto_ellipsis;
+extern int      parse_parms_option();
+extern int      strip_parms_options();
+extern int      parse_cpu_option();
+extern int      strip_cpu_options();
+extern int      fn_is_main_name();
+extern int      fn_type_regargs();
+extern int      fn_uses_regargs();
+extern int      fn_asm_direct();
+extern int      fn_auto_ra();
+extern int      fn_ptr_prefix();
+extern int      out_call_target;
+extern int      fn_has_regparms();
+extern int      fn_param_reg();
+extern long     fn_param_mask();
+extern int      fn_uses_both();
+extern int      ra_kind();
+extern int      ra_stack_slot();
+extern int      ra_assign();
+extern int      ra_for_param();
+extern int      ra_slot_base();
+extern int      ra_pop_from_type();
+extern int      ra_count_from_type();
+extern TYP      *fn_type_peel();
+extern char     asm_name_prefix();
+extern void     gen_func_lab();
+extern void     gen_regargs_stub();
+extern void     gen_regargs_spill();

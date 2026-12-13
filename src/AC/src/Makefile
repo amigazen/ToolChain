@@ -1,17 +1,17 @@
-# AC 4.0 - Amiga self-host build (GNU Make 3.81+ / 4.x)
+# AC 4.1 - Amiga self-host build (GNU Make 3.81+ / 4.x)
 #
 # Run from THIS directory (github/TCC/src/ac/src):
 #
 #   smake -f smakefile all     build bootstrap ./ac with SAS/C
 #
-# Gen-1 (SAS/C ac compiles sources — use until ac-self codegen is trusted):
+# Gen-1 (SAS/C ac compiles sources -- use until ac-self codegen is trusted):
 #
 #   make bootstrap-ac          ac -> bootstrap/ac/*.s
 #   make assemble-ac           a68k -> bootstrap/ac/*.o
 #   make link-ac               Blink -> ac-self
 #   make selfhost-ac           bootstrap-ac + assemble-ac + link-ac
 #
-# Gen-2 (ac-self compiles sources — regression test / next self-host step):
+# Gen-2 (ac-self compiles sources -- regression test / next self-host step):
 #
 #   Sync updated .c files to Amiga, then:
 #
@@ -54,17 +54,23 @@
 #   ../../../SDK/C/A68k        assembler (AC .s)
 #   ../../../SDK/C/Blink       linker (AC CRT: no LinkerDB / near data)
 #   ../../../SDK/lib/amiga.lib Amiga stubs
-#   ../../../SDK/lib/math.lib  AC float helpers (.FDadd etc.)
+#   crt/ac_ieee.lib            AC float helpers (.FDadd etc.), <math.h> and
+#                              the memcpy/strcpy/... helpers (ac_string.s),
+#                              searched first; opens the IEEE libraries
+#   ../../../SDK/lib/math.lib  extras only (acosh, rint, ...)
 #
 # Capture linker diagnostics:  make link-ac >build.log
 
 ACC         = ac
 ACSELF_CC   = ac-self
-# Local AC headers first; NDK (-Iinclude:) last so stdlib.h is not the
-# NDK/SAS one.  install_bootstrap_includes() uses the same order.
+# Search order (install_bootstrap_includes in PreProc.c): cclib headers,
+# compinc/, include/, then these -I dirs, and include: (NDK + SAS/C C
+# headers) always last -- even though it is listed here -- so stdio.h and
+# ctype.h are never the SAS/C ones.
 ACFLAGS     = -Iinclude -Iinclude:
 # Bootstrap compiles: -q suppresses per-function local-table dumps.
-BOOTFLAGS   = $(ACFLAGS) -q
+# -code=far (SAS/C code=far): GenCode's code is over 32K, past bsr.w range.
+BOOTFLAGS   = $(ACFLAGS) -q -code=far
 
 OUTDIR_AC   = bootstrap/ac
 OUTDIR_SELF = bootstrap/self
@@ -88,10 +94,13 @@ CCLIB_ROOT  = ///SDK/cclib.library
 CCLIB_BIN   = $(CCLIB_ROOT)/SDK/Libs/cclib.library
 
 A68K        = $(SDKC)/A68k
-LINKER      ?= $(SDKC)/Blink
+LINKER      ?= $(SDKC)/Alink
 
 # AC-native CRT (cclib SetupSTDIO contract). ac_start.o must be first.
-# ac_math0.o supplies _math=0; float apps omit it and define _math=1.
+# crt/ac_ieee.lib: IEEE soft-float glue, <math.h>, and the string and
+# block-move helpers AC calls (ac_string.s), so every program links it.  Its library
+# bases open on first use, so no program needs _math (ac_math0.o is
+# kept only for old with-files that still name it).
 CRT_DIR     = crt
 CRT_START   = $(CRT_DIR)/ac_start.o
 CRT_MATH0   = $(CRT_DIR)/ac_math0.o
@@ -99,8 +108,20 @@ CRT_OBJS_BASE = \
 	$(CRT_START) \
 	$(CRT_DIR)/ac_crt.o \
 	$(CRT_DIR)/ac_lvos.o \
-	$(CRT_DIR)/ac_fdopen.o
-CRT_OBJS    = $(CRT_OBJS_BASE) $(CRT_MATH0)
+	$(CRT_DIR)/ac_lmath.o \
+	$(CRT_DIR)/ac_llmath.o \
+	$(CRT_DIR)/ac_fdopen.o \
+	$(CRT_DIR)/ac_fdtopen.o
+CRT_IEEE    = $(CRT_DIR)/ac_ieee.lib
+IEEE_OBJS   = \
+	$(CRT_DIR)/ac_ieeedb.o \
+	$(CRT_DIR)/ac_ieeesb.o \
+	$(CRT_DIR)/ac_ieeedt.o \
+	$(CRT_DIR)/ac_ieeefd.o \
+	$(CRT_DIR)/ac_ieeec.o \
+	$(CRT_DIR)/ac_string.o \
+	$(CRT_DIR)/ac_cswitch.o
+CRT_OBJS    = $(CRT_OBJS_BASE) $(CRT_IEEE)
 
 LIBS        = $(SDKLIB)/amiga.lib $(SDKLIB)/math.lib
 
@@ -131,6 +152,7 @@ CSOURCES = \
 	PreComp.c \
 	PreProc.c \
 	PpToken.c \
+	RegArgs.c \
 	Register.c \
 	SearchKW.c \
 	Stmt.c \
@@ -166,6 +188,7 @@ LINKMODULES = \
 	GetSym \
 	Symbol \
 	Builtins \
+	RegArgs \
 	CGlbDef \
 	GetOpt \
 	feof
@@ -228,7 +251,7 @@ help:
 	@echo "  If AmigaDOS date stamps leave stale .o (same-day .s/.o):"
 	@echo "    make force-assemble-ac / force-assemble-self   wipe *.o then assemble"
 	@echo ""
-	@echo "  Smoke test (existing ac-self2 only — does not rebuild the compiler):"
+	@echo "  Smoke test (existing ac-self2 only -- does not rebuild the compiler):"
 	@echo "    make hello-dos           build $(HELLO_BIN); log: $(HELLO_CLOG)"
 	@echo "    make install-cc          copy $(BIN_SELF) -> cc (gcc-style CLI)"
 	@echo "    Verbose: -a annotate asm, -l listing; -q quiet (no -v flag)"
@@ -274,19 +297,22 @@ force-selfhost-ac:
 	$(MAKE) selfhost-ac
 
 # Gen-1: recompile if .c or ./ac is newer (SAS/C bootstrap binary changed).
+# Assemble in the same rule: deleting the .o here and relying on the
+# %.o: %.s rule fails on Amiga make (cached/date-only stamps skip A68k,
+# then the link cannot find the objects).
 $(OUTDIR_AC)/%.s: %.c ./ac
 	-makedir $(OUTDIR_AC)
-	-delete $(OUTDIR_AC)/$*.o QUIET
 	$(ACC) $(BOOTFLAGS) -c -o $@ $<
+	$(A68K) -o$(OUTDIR_AC)/$*.o $@
 
 # Gen-2: recompile only if .c is newer.  Do NOT depend on $(BIN_AC) as a
-# normal prerequisite — make would refresh ac-self (gen-1) when stale, then
+# normal prerequisite -- make would refresh ac-self (gen-1) when stale, then
 # treat the new ac-self as newer than every .s and rebuild all of gen-2.
 # After intentional ac-self codegen fixes: make force-bootstrap-self
 $(OUTDIR_SELF)/%.s: %.c
 	-makedir $(OUTDIR_SELF)
-	-delete $(OUTDIR_SELF)/$*.o QUIET
 	$(ACSELF_CC) $(BOOTFLAGS) -c -o $@ $<
+	$(A68K) -o$(OUTDIR_SELF)/$*.o $@
 
 # Optional full re-assemble when AmigaDOS date-only stamps make .o look
 # newer than a same-day regenerated .s.  NOT part of normal assemble-*.
@@ -333,8 +359,45 @@ $(CRT_DIR)/ac_start.o: $(CRT_DIR)/ac_start.s
 $(CRT_DIR)/ac_lvos.o: $(CRT_DIR)/ac_lvos.s
 	$(A68K) -o$@ $(CRT_DIR)/ac_lvos.s
 
+$(CRT_DIR)/ac_lmath.o: $(CRT_DIR)/ac_lmath.s
+	$(A68K) -o$@ $(CRT_DIR)/ac_lmath.s
+
+$(CRT_DIR)/ac_llmath.o: $(CRT_DIR)/ac_llmath.s
+	$(A68K) -o$@ $(CRT_DIR)/ac_llmath.s
+
 $(CRT_DIR)/ac_fdopen.o: $(CRT_DIR)/ac_fdopen.s
 	$(A68K) -o$@ $(CRT_DIR)/ac_fdopen.s
+
+$(CRT_DIR)/ac_fdtopen.o: $(CRT_DIR)/ac_fdtopen.s
+	$(A68K) -o$@ $(CRT_DIR)/ac_fdtopen.s
+
+$(CRT_DIR)/ac_ieeedb.o: $(CRT_DIR)/ac_ieeedb.s
+	$(A68K) -o$@ $(CRT_DIR)/ac_ieeedb.s
+
+$(CRT_DIR)/ac_ieeesb.o: $(CRT_DIR)/ac_ieeesb.s
+	$(A68K) -o$@ $(CRT_DIR)/ac_ieeesb.s
+
+$(CRT_DIR)/ac_ieeedt.o: $(CRT_DIR)/ac_ieeedt.s
+	$(A68K) -o$@ $(CRT_DIR)/ac_ieeedt.s
+
+$(CRT_DIR)/ac_ieeefd.o: $(CRT_DIR)/ac_ieeefd.s
+	$(A68K) -o$@ $(CRT_DIR)/ac_ieeefd.s
+
+# memcpy / memmove / memset / strcpy / strcmp / strlen helpers that AC
+# calls instead of the C library (Builtins.c try_expand_memop).
+$(CRT_DIR)/ac_string.o: $(CRT_DIR)/ac_string.s
+	$(A68K) -o$@ $(CRT_DIR)/ac_string.s
+
+$(CRT_DIR)/ac_cswitch.o: $(CRT_DIR)/ac_cswitch.s
+	$(A68K) -o$@ $(CRT_DIR)/ac_cswitch.s
+
+$(CRT_DIR)/ac_ieeec.o: $(CRT_DIR)/ac_ieeec.c ./ac
+	$(ACC) $(ACFLAGS) -c -o $(CRT_DIR)/ac_ieeec.s $(CRT_DIR)/ac_ieeec.c
+	$(A68K) -o$@ $(CRT_DIR)/ac_ieeec.s
+
+# A library is the units joined; Blink and alink search it unit by unit.
+$(CRT_IEEE): $(IEEE_OBJS)
+	join $(IEEE_OBJS) as $@
 
 $(CRT_DIR)/ac_math0.o: $(CRT_DIR)/ac_math0.c ./ac
 	$(ACC) $(ACFLAGS) -c -o $(CRT_DIR)/ac_math0.s $(CRT_DIR)/ac_math0.c
@@ -353,36 +416,38 @@ $(CRT_DIR)/ac_crt.o: $(CRT_DIR)/ac_crt.c ./ac
 $(LINKWITH_AC): $(CRT_OBJS) $(OBJECTS_AC)
 	-delete $(LINKWITH_AC) QUIET
 	-delete $(LINKLOG_AC) QUIET
-	@echo from $(CRT_START) + >$(LINKWITH_AC)
-	@echo $(CRT_DIR)/ac_crt.o $(CRT_DIR)/ac_lvos.o $(CRT_DIR)/ac_fdopen.o $(CRT_MATH0) + >>$(LINKWITH_AC)
+	@echo from $(CRT_START)+ >$(LINKWITH_AC)
+	@echo $(CRT_DIR)/ac_crt.o $(CRT_DIR)/ac_lvos.o $(CRT_DIR)/ac_lmath.o $(CRT_DIR)/ac_llmath.o $(CRT_DIR)/ac_fdopen.o $(CRT_DIR)/ac_fdtopen.o+ >>$(LINKWITH_AC)
 	@echo $(wordlist 1,8,$(OBJECTS_AC))+ >>$(LINKWITH_AC)
 	@echo $(wordlist 9,16,$(OBJECTS_AC))+ >>$(LINKWITH_AC)
 	@echo $(wordlist 17,24,$(OBJECTS_AC))+ >>$(LINKWITH_AC)
 	@echo $(wordlist 25,999,$(OBJECTS_AC)) >>$(LINKWITH_AC)
-	@echo library $(word 1,$(LIBS)) + $(word 2,$(LIBS)) >>$(LINKWITH_AC)
+	@echo library $(CRT_IEEE)+$(word 1,$(LIBS))+$(word 2,$(LIBS)) >>$(LINKWITH_AC)
 	@echo "to $(BIN_AC)" >>$(LINKWITH_AC)
 	@echo ver $(LINKLOG_AC) >>$(LINKWITH_AC)
 
 $(LINKWITH_SELF): $(CRT_OBJS) $(OBJECTS_SELF)
 	-delete $(LINKWITH_SELF) QUIET
 	-delete $(LINKLOG_SELF) QUIET
-	@echo from $(CRT_START) + >$(LINKWITH_SELF)
-	@echo $(CRT_DIR)/ac_crt.o $(CRT_DIR)/ac_lvos.o $(CRT_DIR)/ac_fdopen.o $(CRT_MATH0) + >>$(LINKWITH_SELF)
+	@echo from $(CRT_START)+ >$(LINKWITH_SELF)
+	@echo $(CRT_DIR)/ac_crt.o $(CRT_DIR)/ac_lvos.o $(CRT_DIR)/ac_lmath.o $(CRT_DIR)/ac_llmath.o $(CRT_DIR)/ac_fdopen.o $(CRT_DIR)/ac_fdtopen.o+ >>$(LINKWITH_SELF)
 	@echo $(wordlist 1,8,$(OBJECTS_SELF))+ >>$(LINKWITH_SELF)
 	@echo $(wordlist 9,16,$(OBJECTS_SELF))+ >>$(LINKWITH_SELF)
 	@echo $(wordlist 17,24,$(OBJECTS_SELF))+ >>$(LINKWITH_SELF)
 	@echo $(wordlist 25,999,$(OBJECTS_SELF)) >>$(LINKWITH_SELF)
-	@echo library $(word 1,$(LIBS)) + $(word 2,$(LIBS)) >>$(LINKWITH_SELF)
+	@echo library $(CRT_IEEE)+$(word 1,$(LIBS))+$(word 2,$(LIBS)) >>$(LINKWITH_SELF)
 	@echo "to $(BIN_SELF)" >>$(LINKWITH_SELF)
 	@echo ver $(LINKLOG_SELF) >>$(LINKWITH_SELF)
 
 $(BIN_AC): $(LINKWITH_AC)
 	$(LINKER) with $(LINKWITH_AC)
+	Protect $(BIN_AC) +e QUIET
 	@echo "--- link log ($(BIN_AC)) ---"
 	- type $(LINKLOG_AC)
 
 $(BIN_SELF): $(LINKWITH_SELF)
 	$(LINKER) with $(LINKWITH_SELF)
+	Protect $(BIN_SELF) +e QUIET
 	@echo "--- link log ($(BIN_SELF)) ---"
 	- type $(LINKLOG_SELF)
 
@@ -418,7 +483,7 @@ install-cc: $(BIN_SELF)
 	copy $(BIN_SELF) cc
 	@echo "--- installed cc (copy of $(BIN_SELF)); try: cc -c -o t.s file.c ---"
 
-# No dependency on $(BIN_SELF) link recipes — invoke the binary by name only.
+# No dependency on $(BIN_SELF) link recipes -- invoke the binary by name only.
 # Do not redirect compiler stdout into the log (Amiga shell >> can confuse stdio).
 # Compile+assemble together (same make-cache trap as crt/ac_crt.o).
 $(HELLO_O): $(HELLO_SRC)
@@ -434,8 +499,8 @@ $(HELLO_WITH): $(CRT_OBJS) $(HELLO_O)
 	-delete $(HELLO_WITH) QUIET
 	-delete $(HELLO_LOG) QUIET
 	@echo from $(CRT_START) + >$(HELLO_WITH)
-	@echo $(CRT_DIR)/ac_crt.o $(CRT_DIR)/ac_lvos.o $(CRT_DIR)/ac_fdopen.o $(CRT_MATH0) $(HELLO_O) >>$(HELLO_WITH)
-	@echo library $(word 1,$(LIBS)) >>$(HELLO_WITH)
+	@echo $(CRT_DIR)/ac_crt.o $(CRT_DIR)/ac_lvos.o $(CRT_DIR)/ac_lmath.o $(CRT_DIR)/ac_llmath.o $(CRT_DIR)/ac_fdopen.o $(CRT_DIR)/ac_fdtopen.o $(HELLO_O) >>$(HELLO_WITH)
+	@echo library $(CRT_IEEE) + $(word 1,$(LIBS)) >>$(HELLO_WITH)
 	@echo "to $(HELLO_BIN)" >>$(HELLO_WITH)
 	@echo ver $(HELLO_LOG) >>$(HELLO_WITH)
 
@@ -464,6 +529,8 @@ DEMO_COMPILE = \
 	test_bss_arrays \
 	test_ac_debug_brace \
 	test_param_addr \
+	test_live_param \
+	test_lmath_helper \
 	test_fp_assign \
 	test_large_frame \
 	test_line_comments \
@@ -489,9 +556,13 @@ DEMO_COMPILE = \
 	test_sasc_compiler_specific \
 	test_calling_conventions \
 	test_sasc_pragmas \
+	test_libcall_calls \
+	test_typedef_array \
+	test_sasc_bench_compat \
 	test_memory_sections \
 	test_interrupt \
 	test_c23_types \
+	test_posix_types \
 	test_saveds
 
 # Runnable DejaGnu suite.
@@ -547,36 +618,36 @@ $(DEMO_OUT_SELF)/$(DEMO_SUITE).o: $(DEMO_OUT_SELF)/$(DEMO_SUITE).s
 $(DEMO_OUT_SELF2)/$(DEMO_SUITE).o: $(DEMO_OUT_SELF2)/$(DEMO_SUITE).s
 	$(A68K) -o$@ $<
 
-$(DEMO_OUT_AC)/$(DEMO_SUITE): $(DEMO_OUT_AC)/$(DEMO_SUITE).o $(CRT_OBJS_BASE)
+$(DEMO_OUT_AC)/$(DEMO_SUITE): $(DEMO_OUT_AC)/$(DEMO_SUITE).o $(CRT_OBJS_BASE) $(CRT_IEEE)
 	-delete $@.with QUIET
 	-delete $@.blink.log QUIET
 	@echo from $(CRT_START) + >$@.with
-	@echo $(CRT_DIR)/ac_crt.o $(CRT_DIR)/ac_lvos.o $(CRT_DIR)/ac_fdopen.o $< >>$@.with
-	@echo library $(word 1,$(LIBS)) + $(word 2,$(LIBS)) >>$@.with
+	@echo $(CRT_DIR)/ac_crt.o $(CRT_DIR)/ac_lvos.o $(CRT_DIR)/ac_lmath.o $(CRT_DIR)/ac_llmath.o $(CRT_DIR)/ac_fdopen.o $(CRT_DIR)/ac_fdtopen.o $< >>$@.with
+	@echo library $(CRT_IEEE) + $(word 1,$(LIBS)) + $(word 2,$(LIBS)) >>$@.with
 	@echo "to $@" >>$@.with
 	@echo ver $@.blink.log >>$@.with
 	$(LINKER) with $@.with
 	@echo "--- link log ($@) ---"
 	- type $@.blink.log
 
-$(DEMO_OUT_SELF)/$(DEMO_SUITE): $(DEMO_OUT_SELF)/$(DEMO_SUITE).o $(CRT_OBJS_BASE)
+$(DEMO_OUT_SELF)/$(DEMO_SUITE): $(DEMO_OUT_SELF)/$(DEMO_SUITE).o $(CRT_OBJS_BASE) $(CRT_IEEE)
 	-delete $@.with QUIET
 	-delete $@.blink.log QUIET
 	@echo from $(CRT_START) + >$@.with
-	@echo $(CRT_DIR)/ac_crt.o $(CRT_DIR)/ac_lvos.o $(CRT_DIR)/ac_fdopen.o $< >>$@.with
-	@echo library $(word 1,$(LIBS)) + $(word 2,$(LIBS)) >>$@.with
+	@echo $(CRT_DIR)/ac_crt.o $(CRT_DIR)/ac_lvos.o $(CRT_DIR)/ac_lmath.o $(CRT_DIR)/ac_llmath.o $(CRT_DIR)/ac_fdopen.o $(CRT_DIR)/ac_fdtopen.o $< >>$@.with
+	@echo library $(CRT_IEEE) + $(word 1,$(LIBS)) + $(word 2,$(LIBS)) >>$@.with
 	@echo "to $@" >>$@.with
 	@echo ver $@.blink.log >>$@.with
 	$(LINKER) with $@.with
 	@echo "--- link log ($@) ---"
 	- type $@.blink.log
 
-$(DEMO_OUT_SELF2)/$(DEMO_SUITE): $(DEMO_OUT_SELF2)/$(DEMO_SUITE).o $(CRT_OBJS_BASE)
+$(DEMO_OUT_SELF2)/$(DEMO_SUITE): $(DEMO_OUT_SELF2)/$(DEMO_SUITE).o $(CRT_OBJS_BASE) $(CRT_IEEE)
 	-delete $@.with QUIET
 	-delete $@.blink.log QUIET
 	@echo from $(CRT_START) + >$@.with
-	@echo $(CRT_DIR)/ac_crt.o $(CRT_DIR)/ac_lvos.o $(CRT_DIR)/ac_fdopen.o $< >>$@.with
-	@echo library $(word 1,$(LIBS)) + $(word 2,$(LIBS)) >>$@.with
+	@echo $(CRT_DIR)/ac_crt.o $(CRT_DIR)/ac_lvos.o $(CRT_DIR)/ac_lmath.o $(CRT_DIR)/ac_llmath.o $(CRT_DIR)/ac_fdopen.o $(CRT_DIR)/ac_fdtopen.o $< >>$@.with
+	@echo library $(CRT_IEEE) + $(word 1,$(LIBS)) + $(word 2,$(LIBS)) >>$@.with
 	@echo "to $@" >>$@.with
 	@echo ver $@.blink.log >>$@.with
 	$(LINKER) with $@.with
@@ -644,7 +715,7 @@ demo-cli-body:
 	$(CLI_CC) -q -c -o $(CLI_DIR)/probe_u.s -DCLI_MUST_BE_SET=42 -DCLI_MUST_BE_UNDEF=1 -UCLI_MUST_BE_UNDEF -I$(CLI_INCDIR) $(CLI_PROBE)
 	@echo "  -a -b -g -l -r -S (on cli_probe)"
 	$(CLI_CC) -q -c -a -b -g -l -r -S -o $(CLI_DIR)/probe_flags.s -DCLI_MUST_BE_SET=42 -I$(CLI_INCDIR) $(CLI_PROBE)
-	@echo "  -n (optimize off; uses cli_min — #if compares break under -n)"
+	@echo "  -n (optimize off; uses cli_min -- #if compares break under -n)"
 	$(CLI_CC) -q -c -n -o $(CLI_DIR)/min_n.s $(CLI_MIN)
 	@echo "  -f gcc|sasc|pdc and -f 5"
 	$(CLI_CC) -q -c -f gcc -o $(CLI_DIR)/probe_fgcc.s -DCLI_MUST_BE_SET=42 -I$(CLI_INCDIR) $(CLI_PROBE)
@@ -742,8 +813,16 @@ clean-cclib-crt:
 	-delete $(CRT_DIR)/ac_crt.o QUIET
 	-delete $(CRT_DIR)/ac_crt.s QUIET
 	-delete $(CRT_DIR)/ac_lvos.o QUIET
+	-delete $(CRT_DIR)/ac_lmath.o QUIET
+	-delete $(CRT_DIR)/ac_llmath.o QUIET
 	-delete $(CRT_DIR)/ac_fdopen.o QUIET
+	-delete $(CRT_DIR)/ac_fdtopen.o QUIET
 	-delete $(CRT_DIR)/ac_math0.o QUIET
 	-delete $(CRT_DIR)/ac_math0.s QUIET
+	-delete $(CRT_DIR)/ac_ieee#?.o QUIET
+	-delete $(CRT_DIR)/ac_string.o QUIET
+	-delete $(CRT_DIR)/ac_cswitch.o QUIET
+	-delete $(CRT_DIR)/ac_ieeec.s QUIET
+	-delete $(CRT_DIR)/ac_ieee.lib QUIET
 
 clean: clean-ac clean-self clean-hello-dos clean-cclib-crt clean-demo

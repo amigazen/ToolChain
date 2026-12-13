@@ -32,9 +32,9 @@
  */
 
 #ifdef AZTEC_C
-#define VERSION "AC Compiler version 4.0 (21/9/25)"
+#define VERSION "AC Compiler version 4.1 (4/12/26)"
 #else
-#define VERSION "AC version 4.0 ("__DATE__")"
-static const char *version_tag = "$VER: AC 4.0 ("__DATE__")";
+#define VERSION "AC version 4.1 ("__DATE__")"
+static const char *version_tag = "$VER: AC 4.1 ("__DATE__")";
 static const char *stack_cookie = "$STACK: 65536";
 #endif

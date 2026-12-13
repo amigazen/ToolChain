@@ -222,6 +222,132 @@ conv_unsigned( node, cmd )
 }
 
 /*
+ * Widen a 32-bit-or-narrower integer (or pointer) node to 64 bits.
+ * Narrow types first become a 32-bit long (en_cbl / en_cwl), then
+ * en_clll sign-extends or en_cull zero-extends into the high longword.
+ * 64-bit, float and double sources are left alone.
+ */
+void
+widen_ll(node, tp)
+    struct enode  **node;
+    TYP            *tp;
+{
+    if (node == NULL || *node == NULL || tp == NULL)
+        return;
+    switch (tp->type) {
+    case bt_char:
+        conv_signed(node, en_cbl);
+        conv_signed(node, en_clll);
+        break;
+    case bt_uchar:
+    case bt_bool:
+        conv_unsigned(node, en_cbl);
+        conv_unsigned(node, en_cull);
+        break;
+    case bt_short:
+        conv_signed(node, en_cwl);
+        conv_signed(node, en_clll);
+        break;
+    case bt_ushort:
+        conv_unsigned(node, en_cwl);
+        conv_unsigned(node, en_cull);
+        break;
+    case bt_long:
+    case bt_enum:
+        conv_signed(node, en_clll);
+        break;
+    case bt_unsigned:
+    case bt_ulong:
+    case bt_pointer:
+        conv_unsigned(node, en_cull);
+        break;
+    }
+}
+
+/*
+ * An explicit cast to char, unsigned char, short or unsigned short from an
+ * integer of another width or signedness.  The value must be converted
+ * where the cast is, because later widening looks at the node, not the
+ * type: (unsigned long)(unsigned char)c sign-extended the signed char load
+ * and (unsigned char)i kept all 32 bits of i.  The result is an en_cbl /
+ * en_cwl that leaves the converted value as a 32-bit long with the cast's
+ * signedness.  Constants are folded.  Returns 0 if tp2 is not an integer.
+ */
+static int
+cast_narrow(node, tp1, tp2)
+    struct enode  **node;
+    TYP            *tp1, *tp2;
+{
+    int             to_size, to_signed, from_size, from_signed;
+    long            v;
+
+    if (node == NULL || *node == NULL)
+        return 0;
+    to_size = (tp1->type == bt_char || tp1->type == bt_uchar) ? 1 : 2;
+    to_signed = (tp1->type == bt_char || tp1->type == bt_short);
+    switch (tp2->type) {
+    case bt_char:
+    case bt_bool:
+        from_size = 1;
+        from_signed = 1;
+        break;
+    case bt_uchar:
+        from_size = 1;
+        from_signed = 0;
+        break;
+    case bt_short:
+        from_size = 2;
+        from_signed = 1;
+        break;
+    case bt_ushort:
+        from_size = 2;
+        from_signed = 0;
+        break;
+    case bt_enum:
+    case bt_long:
+        from_size = 4;
+        from_signed = 1;
+        break;
+    case bt_unsigned:
+    case bt_pointer:
+        from_size = 4;
+        from_signed = 0;
+        break;
+    case bt_longlong:
+    case bt_ulonglong:
+        from_size = 8;
+        from_signed = 0;
+        break;
+    default:
+        return 0;
+    }
+    /*
+     * Widening keeps the value unless a signed value becomes unsigned
+     * ((unsigned short)(signed char)-4 is 65532); the same type needs
+     * nothing.
+     */
+    if ((from_size < to_size && (to_signed || !from_signed))
+        || (from_size == to_size && from_signed == to_signed))
+        return 1;
+    if ((*node)->nodetype == en_icon && from_size != 8) {
+        v = (*node)->v.i;
+        if (to_size == 1)
+            v = to_signed ? (long) ((v & 0xFFL) ^ 0x80L) - 0x80L : (v & 0xFFL);
+        else
+            v = to_signed ? (long) ((v & 0xFFFFL) ^ 0x8000L) - 0x8000L : (v & 0xFFFFL);
+        *node = makenode(en_icon, v, NULL);
+        return 1;
+    }
+    if (from_size == 8)
+        *node = makenode(en_llcl, *node, NULL);
+    if (to_signed)
+        conv_signed(node, to_size == 1 ? en_cbl : en_cwl);
+    else
+        conv_unsigned(node, to_size == 1 ? en_cbl : en_cwl);
+    return 1;
+}
+
+/*
  * asforcefit will coerce the nodes passed into compatable types and return
  * the type of the resulting expression.
  * 
@@ -239,10 +365,29 @@ asforcefit(node1, tp1, node2, tp2)
     if (tp1 == NULL || tp2 == NULL)
         return (tp1 != NULL) ? tp1 : tp2;
 
+    /*
+     * Cast of a function designator: it decays to a pointer (C89 3.2.2.1),
+     * whose value the en_nacon node already is, so (ULONG) func and
+     * (APTR) func just take the target type - library function tables,
+     * ROMTags and jump tables do this.
+     */
+    if (node1 == NULL && (tp2->type == bt_func || tp2->type == bt_ifunc)
+        && (tp1->type == bt_pointer || tp1->type == bt_long
+            || tp1->type == bt_unsigned)
+        && type_size(tp1) == 4)
+        return tp1;
+
+    /* node1 is NULL only for a cast (Expr.c); assignments store narrow. */
+    if (node1 == NULL
+        && (tp1->type == bt_char || tp1->type == bt_uchar
+            || tp1->type == bt_short || tp1->type == bt_ushort)
+        && cast_narrow(node2, tp1, tp2))
+        return tp1;
+
     switch (tp1->type) {
     case bt_bool:
         /* Any scalar assigns to bool (C99/C23 conversion to 0/1 at runtime). */
-        if (isscalar(tp2) || tp2->type == bt_bool)
+        if (isscalar(tp2) || tp2->type == bt_bool || tp2->type == bt_enum)
             return tp1;
         break;
     case bt_char:
@@ -349,7 +494,7 @@ asforcefit(node1, tp1, node2, tp2)
         case bt_ifunc:
         case bt_func:
             /*
-             * (void)times — void is a 4-byte long here; a function
+             * (void)times -- void is a 4-byte long here; a function
              * designator decays to a pointer and the cast discards it.
              */
             return( tp1 );
@@ -384,7 +529,7 @@ asforcefit(node1, tp1, node2, tp2)
         }
         break;
     case bt_pointer:
-        if (isscalar(tp2) || tp2->type == bt_pointer)
+        if (isscalar(tp2) || tp2->type == bt_pointer || tp2->type == bt_enum)
             return tp1;
         if (tp2->type == bt_ifunc || tp2->type == bt_func)
             return tp1;
@@ -403,16 +548,18 @@ asforcefit(node1, tp1, node2, tp2)
             conv_unsigned(node2, en_cfl);
             return tp1;
         }
-        if (isscalar(tp2) || tp2->type == bt_pointer)
+        /* enum is a 4-byte int here: (unsigned)e, unsigned u = e. */
+        if (isscalar(tp2) || tp2->type == bt_pointer || tp2->type == bt_enum)
             return tp1;
         break;
     case bt_longlong:
-        if (isscalar(tp2) || tp2->type == bt_longlong || tp2->type == bt_ulonglong)
-            return tp1;
-        break;
     case bt_ulonglong:
-        if (isscalar(tp2) || tp2->type == bt_longlong || tp2->type == bt_ulonglong)
+        if (tp2->type == bt_longlong || tp2->type == bt_ulonglong)
             return tp1;
+        if (isscalar(tp2) || tp2->type == bt_pointer || tp2->type == bt_enum) {
+            widen_ll(node2, tp2);
+            return tp1;
+        }
         break;
     case bt_union:
     case bt_struct:
@@ -440,7 +587,7 @@ asforcefit(node1, tp1, node2, tp2)
             conv_signed( node2, en_cld );
             return (tp1);
         case bt_unsigned:
-            /* (double)ULONG — .Fl2d is signed; values >= 2^31 wrap. */
+            /* (double)ULONG -- .Fl2d is signed; values >= 2^31 wrap. */
             conv_unsigned( node2, en_cld );
             return (tp1);
         case bt_char:
@@ -457,6 +604,44 @@ asforcefit(node1, tp1, node2, tp2)
     }
     error(ERR_MISMATCH, NULL);
     return tp1;
+}
+
+/*
+ * Convert one operand of a mixed arithmetic expression to double (size 8)
+ * or float (size 4).  Without this, double * int read the int's memory as
+ * a double.  long long operands are left alone (no .Fll2d helper yet).
+ */
+static void
+to_real(node, tp, size)
+    struct enode  **node;
+    TYP            *tp;
+    int             size;
+{
+    if (tp == NULL)
+        return;
+    switch (tp->type) {
+    case bt_double:
+        if (size == 4)
+            conv_signed(node, en_cdf);
+        break;
+    case bt_float:
+        if (size == 8)
+            conv_signed(node, en_cfd);
+        break;
+    case bt_char:
+    case bt_short:
+    case bt_long:
+    case bt_enum:
+    case bt_bool:
+        conv_signed(node, size == 8 ? en_cld : en_clf);
+        break;
+    case bt_uchar:
+    case bt_ushort:
+    case bt_unsigned:
+    case bt_ulong:
+        conv_unsigned(node, size == 8 ? en_cld : en_clf);
+        break;
+    }
 }
 
 /*
@@ -516,14 +701,27 @@ forcefit(node1, tp1, node2, tp2)
      */
     if (tp1 == NULL || tp2 == NULL)
         return (tp1 != NULL) ? tp1 : tp2;
-    if (tp1->type == bt_double || tp2->type == bt_double)
+    if (tp1->type == bt_double || tp2->type == bt_double) {
+        to_real(node1, tp1, 8);
+        to_real(node2, tp2, 8);
         return &stddouble;
-    if (tp1->type == bt_float || tp2->type == bt_float)
+    }
+    if (tp1->type == bt_float || tp2->type == bt_float) {
+        to_real(node1, tp1, 4);
+        to_real(node2, tp2, 4);
         return &stdfloat;
-    if (tp1->type == bt_longlong || tp2->type == bt_longlong)
+    }
+    if (tp1->type == bt_longlong || tp1->type == bt_ulonglong
+        || tp2->type == bt_longlong || tp2->type == bt_ulonglong) {
+        /* C99 6.3.1.8: widen the 32-bit side; unsigned if either is. */
+        if (tp1->type != bt_longlong && tp1->type != bt_ulonglong)
+            widen_ll(node1, tp1);
+        if (tp2->type != bt_longlong && tp2->type != bt_ulonglong)
+            widen_ll(node2, tp2);
+        if (tp1->type == bt_ulonglong || tp2->type == bt_ulonglong)
+            return &stdulonglong;
         return &stdlonglong;
-    if (tp1->type == bt_ulonglong || tp2->type == bt_ulonglong)
-        return &stdulonglong;
+    }
     if (tp1->type == bt_unsigned || tp2->type == bt_unsigned ||
         tp1->type == bt_ulong || tp2->type == bt_ulong)
         return &stdunsigned;

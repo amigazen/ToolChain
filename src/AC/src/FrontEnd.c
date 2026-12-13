@@ -13,9 +13,8 @@
 
 int             frontend_mode = FE_AC;
 
-extern char     prepbuffer[];
-extern char    *incldir[10];
-extern int      inclnum;
+extern char    *prepbuffer;
+extern int      add_incldir();
 extern char    *litlate();
 extern void     add_option(TABLE *tbl, char *cmd);
 extern TABLE    cmd_defsyms;
@@ -117,7 +116,10 @@ char           *arg;
         c = prepbuffer[i];
     if (c != ':' && c != '/')
         strcat(prepbuffer, "/");
-    incldir[inclnum++] = litlate(prepbuffer);
+    if (!add_incldir(litlate(prepbuffer))) {
+        fprintf(AC_DIAG_STREAM, "%s: too many -I directories (max 32), ignoring %s\n",
+                progname ? progname : "ac", arg);
+    }
     --global_flag;
 }
 
@@ -139,8 +141,11 @@ usage_cc(void)
             "  -w                   Ignore (accepted)\n"
             "  -ansi                ISO C90 (accepted)\n"
             "  -std=c89|-std=c90    ISO C language (accepted)\n"
+            "  -rr / -parms=register  SAS/C register arguments (@name)\n"
+            "  -rb / -parms=both      Register body plus stack stub\n"
+            "  -rs / -parms=stack     Stack arguments (default)\n"
             "  -S                   Ignored (not gcc -S)\n"
             "  -help, --help        Display this information\n",
             progname != 0 ? progname : "cc");
-    exit(1);
+    exit(AC_FAIL);
 }

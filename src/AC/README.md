@@ -89,6 +89,10 @@ Usage: AC [options] file...
     -math=inline      Call the IEEE maths libraries in place (default
                       when optimizing)
     -math=stub        Call the smaller .FD/.FS helpers instead
+    -defer=KB         Compiler memory for holding functions back until
+                      the end of the file, so that functions defined
+                      later can be inlined into them (default 128;
+                      more for big files on big-memory machines; 0 off)
     -W error|no-error Treat warnings as errors, or not
     -W column|no-column
                       Show column numbers in messages, or not

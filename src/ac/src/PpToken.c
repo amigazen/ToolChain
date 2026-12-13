@@ -530,6 +530,40 @@ pp_stringize(arg)
 }
 
 char *
+pp_join_string_lits(a, b)
+    char           *a;
+    char           *b;
+{
+    char           *buf;
+    char           *p;
+    char           *s;
+    int             na;
+    int             nb;
+
+    /* #formal " lit" -> one string so the parser sees a single sconst. */
+    if (a == NULL || a[0] == '\0')
+        return b;
+    if (b == NULL || b[0] == '\0')
+        return a;
+    na = (int) strlen(a);
+    nb = (int) strlen(b);
+    if (na >= 2 && a[0] == '"' && a[na - 1] == '"')
+        na--;
+    if (nb >= 2 && b[0] == '"' && b[nb - 1] == '"') {
+        b++;
+        nb--;
+    }
+    buf = (char *) xalloc(na + nb + 1);
+    p = buf;
+    for (s = a; na > 0; na--)
+        *p++ = *s++;
+    for (s = b; nb > 0; nb--)
+        *p++ = *s++;
+    *p = '\0';
+    return buf;
+}
+
+char *
 pp_paste_text(left, right)
     char           *left;
     char           *right;

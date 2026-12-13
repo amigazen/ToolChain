@@ -14,6 +14,7 @@
 #include    "FrontEnd.h"
 
 extern char     outfile[AC_PATHMAX];
+extern void     set_path();
 extern char    *progname;
 extern void     usage();
 
@@ -34,7 +35,7 @@ char           *opt;
 {
     fprintf(AC_DIAG_STREAM, "%s: error: unrecognized command line option '%s'\n",
             progname != 0 ? progname : "cc", opt);
-    exit(1);
+    exit(AC_FAIL);
 }
 
 static void
@@ -44,7 +45,7 @@ char           *opt;
     fprintf(AC_DIAG_STREAM,
             "%s: error: missing argument to '%s'\n",
             progname != 0 ? progname : "cc", opt);
-    exit(1);
+    exit(AC_FAIL);
 }
 
 /*
@@ -152,7 +153,7 @@ char          **argv;
                     cc_missing_arg("-o");
                 arg = argv[i];
             }
-            strcpy(outfile, arg);
+            set_path(outfile, arg);
             i++;
             continue;
         }

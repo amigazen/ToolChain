@@ -52,14 +52,27 @@ enum e_op {
     op_not, op_or, op_ori, op_pea, op_reset, op_rol, op_ror, op_roxl,
     op_roxr, op_rte, op_rtr, op_rts, op_sbcd, op_scc, op_scs, op_seq,
     op_sf, op_sge, op_sgt, op_shi, op_sle, op_sls, op_slt, op_smi,
-    op_sne, op_spl, op_st, op_stabn, op_stabs, op_stop, op_sub, op_suba,
+    op_sne, op_spl, op_st, op_stabn, op_stabs, op_dline, op_stop, op_sub, op_suba,
     op_subi, op_subq, op_subx, op_svc, op_svs, op_swap, op_tas, op_trap,
-    op_trapv, op_tst, op_unlk
+    op_trapv, op_tst, op_unlk,
+    /* Append only.  68020+: divsl.l/divul.l <ea>,Dr:Dq (32/32, remainder) */
+    op_divsl, op_divul,
+    /* 68020+: mulsl.l/mulul.l <ea>,Dh:Dl (32x32 -> 64), printed muls/mulu */
+    op_mulsl, op_mulul,
+    /* 68020+: extb.l Dn (byte to long) */
+    op_extb
 };
+
+/*
+ * Frame register placeholder (GenStmt frame_pseudo): printed as A16, which
+ * no assembler takes, if PeepGen ever left one.  8 and 9 mean PC.
+ */
+#define AREG_FRAME      16
 
 enum e_am {
     am_dreg, am_areg, am_ind, am_ainc, am_adec, am_indx, am_indx2,
-    am_xpc, am_direct, am_immed, am_mask, am_none, am_indx3, am_freg
+    am_xpc, am_direct, am_immed, am_mask, am_none, am_indx3, am_freg,
+    am_pair     /* Dr:Dq for divsl.l/divul.l: preg = Dr, sreg = Dq */
 };
 
 struct libcall {
@@ -132,6 +145,7 @@ struct amode {
     enum e_am       sreg;
     char        tempflag;
     char        signedflag;
+    char        scale;  /* am_indx2/3: index * (1 << scale), 68020 */
     int         deep;   /* stack depth on allocation */
     struct enode   *offset;
 };

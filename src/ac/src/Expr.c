@@ -75,6 +75,7 @@ extern SYM     *search();
 extern char    *litlate();
 extern long     stringlit();
 extern long     stringconcat();
+extern long     stringlit_n(), stringconcat_n();
 extern long     floatlit();
 extern long     floatlits();
 extern int      dodefined();
@@ -88,6 +89,8 @@ TYP            *forcefit();
 TYP            *expression();   /* forward declaration */
 TYP            *exprnc();   /* forward declaration */
 TYP            *unary();    /* forward declaration */
+extern struct enode *compound_literal();
+extern void     static_ref();
 
 /*
  * Byte stride for pointer arithmetic.  Never trust raw tp->size: during
@@ -196,7 +199,7 @@ bf_rvalue(ep)
     return e;
 }
 
-static struct enode *
+struct enode *
 bf_assign(ep_lv, ep_rv)
     struct enode   *ep_lv;
     struct enode   *ep_rv;
@@ -352,6 +355,8 @@ deref(node, tp)
 #endif
         return (NULL);
     }
+    if (tp->qualifiers & QUAL_VOLATILE)
+        volatile_seen = volatile_fn = 1;
 
     switch (tp->type) {
     case bt_char:
@@ -436,8 +441,10 @@ nameref(node)
     struct enode  **node;
 {
     SYM            *sp;
+    SYM            *prefsp;
     TYP            *tp;
 
+    prefsp = NULL;
     sp = gsearch(lastid);
 
     if (sp == NULL) {
@@ -493,12 +500,22 @@ nameref(node)
         case sc_static:
             if (tp->type != bt_func && tp->type != bt_ifunc) 
                 *node = makenode(en_labcon, sp->value.i, NULL);
-            else 
+            else {
                 *node = makenode(en_nacon, sp->name, NULL);
+                static_ref(sp->name);   /* keep its body (Func.c) */
+            }
             (*node)->constflag = 1;
             break;
         case sc_external:
-            sp->value.i = 1;    /* Referenced    */
+            /*
+             * __builtin_abs() etc. are usually expanded inline, so they
+             * are marked used (XREF of the plain name) only when taken
+             * as an address here, or by gen_fcall when it emits a jsr.
+             */
+            if (call_basename(sp->name) == sp->name)
+                sp->value.i = 1;    /* Referenced    */
+            else
+                prefsp = sp;
             /* FALL-THROUGH */
         case sc_global:
             *node = makenode(en_nacon, sp->name, NULL);
@@ -517,8 +534,69 @@ nameref(node)
         if (tp->val_flag == 0)
             tp = deref(node, tp);
         getsym();
+        if (prefsp != NULL && lastst != openpa)
+            prefsp->value.i = 1;
     }
     return tp;
+}
+
+extern void     widen_ll();
+int             isscalar();
+
+static int
+is_ll_type(tp)
+    TYP            *tp;
+{
+    return tp != NULL
+        && (tp->type == bt_longlong || tp->type == bt_ulonglong);
+}
+
+/*
+ * Calls through a function pointer: codegen has no symbol to look the
+ * callee type up by (named calls use gsearch), so record it here.  The
+ * en_info node's v.p[1] hint chain has one node per argument and is only
+ * walked by gen_parms(), in step with the argument list; a mark node
+ * after the last hint carries the function type in v.tp.
+ */
+void
+call_note_type(info, ftp)
+    struct enode   *info;
+    TYP            *ftp;
+{
+    struct enode   *mark, *hint;
+
+    if (info == NULL || info->nodetype != en_info || ftp == NULL)
+        return;
+    mark = makenode(en_void, 0L, NULL);
+    mark->v.tp = ftp;
+    hint = info->v.p[1];
+    if (hint == NULL) {
+        info->v.p[1] = mark;
+        return;
+    }
+    while (hint->v.p[1] != NULL)
+        hint = hint->v.p[1];
+    hint->v.p[1] = mark;
+}
+
+/* The type call_note_type() recorded, or NULL. */
+TYP            *
+call_noted_type(info)
+    struct enode   *info;
+{
+    struct enode   *arg, *hint;
+
+    if (info == NULL || info->nodetype != en_info)
+        return NULL;
+    arg = info->v.p[0];
+    hint = info->v.p[1];
+    while (arg != NULL && hint != NULL) {
+        arg = arg->v.p[1];
+        hint = hint->v.p[1];
+    }
+    if (arg != NULL || hint == NULL)
+        return NULL;
+    return hint->v.tp;
 }
 
 struct enode   *
@@ -543,19 +621,40 @@ parmlist(sp)
 
     parmsize = 0;
 
-    if (sp != NULL && sp->tp != NULL)
+    /*
+     * An old-style (K&R) definition is not a prototype (C89 6.3.2.2):
+     * arguments get the default promotions only, never a type check.
+     */
+    if (sp != NULL && sp->tp != NULL && !sp->tp->kr_func)
         sp1 = sp->tp->lst.head;
 
     while (lastst != closepa) {
         tp1 = exprnc(&ep2); /* evaluate a parameter                         */
 
-        if (sp1 != NULL)/* Get the prototype description        */
-            tp2 = sp1->tp;
+        /* Prototype description; none past the last named parameter. */
+        tp2 = (sp1 != NULL) ? sp1->tp : NULL;
 
         if (tp1 != NULL) {
             /* Apply array decay for function parameters */
             tp1 = array_decay(tp1, &ep2);
             
+            /*
+             * A prototype converts the argument to the parameter type
+             * (C89 6.3.2.2).  64-bit parameters need it most: an int
+             * argument pushed 4 bytes where the callee reads 8.
+             */
+            if (tp2 != NULL && is_ll_type(tp2) && !is_ll_type(tp1)
+                && (isscalar(tp1) || tp1->type == bt_pointer)
+                && tp1->type != bt_float && tp1->type != bt_double) {
+                widen_ll(&ep2, tp1);
+                tp1 = tp2;
+            }
+            else if (tp2 != NULL && is_ll_type(tp1) && !is_ll_type(tp2)
+                     && (isscalar(tp2) || tp2->type == bt_pointer)
+                     && tp2->type != bt_float && tp2->type != bt_double) {
+                ep2 = makenode(en_llcl, ep2, NULL);
+                tp1 = tp2;
+            }
             if (tp2 != NULL) {
                 if (!types_compatible(tp1, tp2))
                     error(ERR_PROTO, NULL);
@@ -570,7 +669,20 @@ it to sp1->tp.
              * size 4 while the callee reads 8 - IEEE float bits in the
              * high word of a double decode as 2^15 / 2^17 (32768 / 131072).
              */
-            if (tp1->type == bt_float) {
+            if (tp1->type == bt_struct || tp1->type == bt_union) {
+                /*
+                 * Passed by value: a struct expression is its address,
+                 * so mark it en_m_ref for push_param to copy the bytes
+                 * (it pushed the address; the callee reads the copy).
+                 */
+                int             n;
+
+                n = type_size(tp1);
+                if (ep2->nodetype != en_m_ref)
+                    ep2 = makenode(en_m_ref, ep2,
+                                   makenode(en_icon, (long) n, NULL));
+                parmsize += (n <= 2) ? 4 : ((n + 3) & ~3);
+            } else if (tp1->type == bt_float) {
                 ep2 = makenode(en_cfd, ep2, NULL);
                 parmsize += 8;
             } else if (tp1->type == bt_double) {
@@ -596,7 +708,7 @@ it to sp1->tp.
                     parmsize += 4;
                     break;
                 default:
-                    parmsize += 4;
+                    parmsize += is_ll_type(tp1) ? 8 : 4;
                     break;
                 }
             }
@@ -624,6 +736,45 @@ it to sp1->tp.
     return ep1;
 }
 
+/*
+ * SAS/C resolves the library base named in a #pragma libcall as an
+ * ordinary identifier, so a local or parameter of that name is used in
+ * place of the global (struct Library *SocketBase = conn->base; recv(..)
+ * in code that serves several tasks).  Pass the local's value as a hidden
+ * argument pushed before the others, and mark the call for Builtins.c
+ * lvo_emit, which loads A6 from that slot.
+ */
+extern char    *pragma_base_of();
+
+static void
+call_local_pragma_base(call)
+    struct enode   *call;
+{
+    char           *bname;
+    SYM            *bsp;
+    struct enode   *info;
+    struct enode   *bnode;
+
+    if (call == NULL || call->v.p[0] == NULL
+        || call->v.p[0]->nodetype != en_nacon)
+        return;
+    info = call->v.p[1];
+    if (info == NULL || info->nodetype != en_info)
+        return;
+    bname = pragma_base_of(call->v.p[0]->v.sp);
+    if (bname == NULL)
+        return;
+    bsp = gsearch(bname);
+    if (bsp == NULL || bsp->storage_class != sc_auto || bsp->tp == NULL
+        || bsp->tp->type != bt_pointer || bsp->tp->val_flag != 0)
+        return;
+    bnode = makenode(en_autocon, icon_unpoison(bsp->value.i), NULL);
+    (void) deref(&bnode, bsp->tp);
+    info->v.p[0] = makenode(en_void, (long) bnode, info->v.p[0]);
+    info->v.p[1] = makenode(bnode->nodetype, NULL, info->v.p[1]);
+    info->constflag = 2;
+}
+
 int
 castbegin(st)
 
@@ -647,6 +798,9 @@ castbegin(st)
         st == kw_uint32 || st == kw_int64 || st == kw_uint64 ||
         st == kw_intptr || st == kw_uintptr ||
         st == kw_intmax || st == kw_uintmax ||
+        st == kw_off_t || st == kw_ssize_t ||
+        st == kw_mode_t || st == kw_time_t ||
+        st == kw_size_t ||
         st == kw_const || st == kw_volatile ||
         st == kw_restrict || st == kw_inline || st == kw_noreturn ||
         st == kw_register || st == kw_asm;
@@ -666,7 +820,7 @@ primary(node)
     int             index;
     struct enode   *pnode, *qnode, *rnode;
     SYM            *sp, *sp2;
-    TYP            *tptr, *tp, *tp2;
+    TYP            *tptr, *tp, *tp2, *ctp;
 
     switch (lastst) {
     case id:
@@ -736,12 +890,12 @@ primary(node)
             struct slit    *lp;
             int             len;
 
-            index = (int) stringlit(laststr);
+            index = (int) stringlit_n(laststr, laststr_len);
             pnode = makenode(en_labcon, (long) index, NULL);
             pnode->constflag = 1;
             getsym();
             while (lastst == sconst) {
-                stringconcat(index, laststr);
+                stringconcat_n(index, laststr, laststr_len);
                 getsym();
             }
             len = 1;
@@ -792,6 +946,13 @@ primary(node)
             decl1();
             tptr = head;
             needpunc(closepa);
+            if (lastst == begin) {
+                /* C99 compound literal (T){ ... }: a postfix-expression */
+                pnode = compound_literal(tptr);
+                if (pnode == NULL)
+                    tptr = NULL;
+                break;
+            }
             if ((tp = unary(&pnode)) != NULL)
                 tptr = asforcefit(NULL, tptr, &pnode, tp);
             else {
@@ -877,6 +1038,8 @@ primary(node)
              */
         case dot:
             getsym();   /* past -> or . */
+            if (tptr != NULL && (tptr->qualifiers & QUAL_VOLATILE))
+                volatile_seen = volatile_fn = 1;
             if (lastst != id)
                 error(ERR_IDEXPECT, NULL);
             else {
@@ -917,7 +1080,9 @@ primary(node)
              * C89: fp(args) is valid when fp has type pointer-to-function
              * (same as (*fp)(args)).  nameref already loaded the pointer
              * value for auto/global fp; only peel the type here.
+             * ctp keeps the pointer: int (* __regargs fp)() marks it.
              */
+            ctp = tptr;
             if (tptr->type == bt_pointer && tptr->btp != NULL
                 && (tptr->btp->type == bt_func
                     || tptr->btp->type == bt_ifunc))
@@ -939,6 +1104,10 @@ primary(node)
             }
 
             pnode = makenode(en_fcall, pnode, parmlist(sp));
+            if (pnode->v.p[0]->nodetype != en_nacon)
+                call_note_type(pnode->v.p[1], ctp);
+            else
+                call_local_pragma_base(pnode);
             pnode->size = type_size(tptr);
             needpunc(closepa);
             break;
@@ -989,6 +1158,22 @@ lvalue(node)
         return lvalue(node->v.p[0]);
     }
     return FALSE;
+}
+
+/*
+ * Integer promotion of the operand of unary - and ~: char, short and
+ * _Bool become int (C89 3.3.3.3).  -(unsigned char)b is negative; with
+ * the operand's type kept, storing it into a long zero-extended a byte.
+ */
+static TYP     *
+unary_promote(tp)
+    TYP            *tp;
+{
+    if (tp != NULL && (tp->type == bt_char || tp->type == bt_uchar
+        || tp->type == bt_short || tp->type == bt_ushort
+        || tp->type == bt_bool))
+        return &stdint;
+    return tp;
 }
 
 TYP            *
@@ -1078,6 +1263,7 @@ unary(node)
             break;
         default:
             ep1 = makenode(en_uminus, ep1, NULL);
+            tp = unary_promote(tp);
             break;
         }
         ep1->constflag = ep1->v.p[0]->constflag;
@@ -1091,6 +1277,7 @@ unary(node)
         }
         ep1 = makenode(en_not, ep1, NULL);
         ep1->constflag = ep1->v.p[0]->constflag;
+        tp = &stdint;           /* !x is int whatever x is (C89 3.3.3.3) */
         break;
     case sym_compl:
         getsym();
@@ -1101,6 +1288,7 @@ unary(node)
         }
         ep1 = makenode(en_compl, ep1, NULL);
         ep1->constflag = ep1->v.p[0]->constflag;
+        tp = unary_promote(tp);
         break;
     case star:
         getsym();
@@ -1123,7 +1311,14 @@ unary(node)
             error(ERR_IDEXPECT, NULL);
             return NULL;
         }
-        if (lvalue(ep1))
+        /*
+         * A struct/union/array/function expression (val_flag) already
+         * denotes its address: '*p' of such a type leaves the load of p
+         * (unary star does not deref it), so &*p must keep that load --
+         * stripping it gave &p (Mbed TLS ecp.c MOD_MUL: ecp_modp(&(*X))).
+         * Only an explicit en_m_ref copy node is an address wrapper.
+         */
+        if (lvalue(ep1) && (tp->val_flag == 0 || ep1->nodetype == en_m_ref))
             ep1 = ep1->v.p[0];
         tp1 = (TYP *) xalloc(SZ_TYP);
         tp1->size = 4;
@@ -1537,7 +1732,24 @@ shiftop(node)
         if (tp2 == NULL)
             error(ERR_IDEXPECT, NULL);
         else {
-            tp1 = forcefit(&ep1, tp1, &ep2, tp2);
+            /*
+             * C99 6.5.7: each operand is promoted on its own; the result
+             * has the left operand's type.  A long long count is cut to
+             * 32 bits, and a long long left operand keeps its type.
+             */
+            if (is_ll_type(tp2)) {
+                ep2 = makenode(en_llcl, ep2, NULL);
+                tp2 = &stdint;
+            }
+            if (!is_ll_type(tp1)) {
+                /*
+                 * forcefit only checks the operands here: its usual
+                 * arithmetic conversion made b << (unsigned) n unsigned,
+                 * so b << n <= 65536 compared unsigned.
+                 */
+                (void) forcefit(&ep1, tp1, &ep2, tp2);
+                tp1 = unary_promote(tp1);
+            }
             ep1 = makenode(oper ? en_lsh : en_rsh, ep1, ep2);
             /*
              * SAS/C F.3.5: signed >> is arithmetic.  Unsigned >> must be
@@ -1570,6 +1782,7 @@ relation(node)
     struct enode   *ep1, *ep2;
     TYP            *tp1, *tp2;
     enum e_node     nt;
+    int             both_unarrow;
 
     tp1 = shiftop(&ep1);
     if (tp1 == NULL)
@@ -1577,49 +1790,22 @@ relation(node)
     for (;;) {
         switch (lastst) {
 
+        /*
+         * Signed here; the operand types after the usual arithmetic
+         * conversions decide below.  Taking tp1 before them compared
+         * unsigned char < long unsigned (u < -5 was true).
+         */
         case lt:
-            switch (tp1->type) {
-            case bt_unsigned:
-            case bt_uchar:
-            case bt_ushort:
-                nt = en_ult;
-                break;
-            default:
-                nt = en_lt;
-            }
+            nt = en_lt;
             break;
         case gt:
-            switch (tp1->type) {
-            case bt_unsigned:
-            case bt_uchar:
-            case bt_ushort:
-                nt = en_ugt;
-                break;
-            default:
-                nt = en_gt;
-            }
+            nt = en_gt;
             break;
         case leq:
-            switch (tp1->type) {
-            case bt_unsigned:
-            case bt_uchar:
-            case bt_ushort:
-                nt = en_ule;
-                break;
-            default:
-                nt = en_le;
-            }
+            nt = en_le;
             break;
         case geq:
-            switch (tp1->type) {
-            case bt_unsigned:
-            case bt_uchar:
-            case bt_ushort:
-                nt = en_uge;
-                break;
-            default:
-                nt = en_ge;
-            }
+            nt = en_ge;
             break;
         default:
             goto fini;
@@ -1629,12 +1815,36 @@ relation(node)
         if (tp2 == NULL)
             error(ERR_IDEXPECT, NULL);
         else {
+            /* both unsigned char / short: both >= 0, unsigned is exact */
+            both_unarrow = (tp1->type == bt_uchar || tp1->type == bt_ushort)
+                && (tp2->type == bt_uchar || tp2->type == bt_ushort);
             tp1 = forcefit(&ep1, tp1, &ep2, tp2);
+            /*
+             * The usual arithmetic conversions decide signedness:
+             * int < unsigned, unsigned long and unsigned long long
+             * compare unsigned, as do pointers (addresses).
+             */
+            /*
+             * uchar / ushort: both sides stayed that narrow unsigned
+             * type (each is >= 0), so unsigned is right and also fits a
+             * cmp.b / cmp.w.
+             */
+            if (tp1->type == bt_unsigned || tp1->type == bt_ulong
+                || tp1->type == bt_ulonglong || tp1->type == bt_pointer
+                || tp1->type == bt_uchar || tp1->type == bt_ushort
+                || both_unarrow) {
+                switch (nt) {
+                case en_lt: nt = en_ult; break;
+                case en_gt: nt = en_ugt; break;
+                case en_le: nt = en_ule; break;
+                case en_ge: nt = en_uge; break;
+                default: break;
+                }
+            }
             ep1 = makenode(nt, ep1, ep2);
             ep1->constflag = ep1->v.p[0]->constflag &&
                 ep1->v.p[1]->constflag;
-            if (tp1->type == bt_double || tp1->type == bt_float)
-                tp1 = &stdint;
+            tp1 = &stdint;      /* a comparison is an int */
         }
     }
 fini:
@@ -1738,6 +1948,8 @@ enum e_sym      sy;
         else {
             if ( sy != land && sy != lor )
                 tp1 = forcefit(&ep1, tp1, &ep2, tp2);
+            else
+                tp1 = &stdint;
             ep1 = makenode(nt, ep1, ep2);
             ep1->constflag = ep1->v.p[0]->constflag &&
                 ep1->v.p[1]->constflag;
@@ -1969,6 +2181,8 @@ asnop(node)
             case bt_unsigned:
             case bt_uchar:
             case bt_ushort:
+            case bt_ulong:
+            case bt_ulonglong:
                 op = en_asumul;
                 break;
             default:
@@ -1989,6 +2203,8 @@ asnop(node)
             case bt_unsigned:
             case bt_uchar:
             case bt_ushort:
+            case bt_ulong:
+            case bt_ulonglong:
                 op = en_asudiv;
                 break;
             default:
@@ -2009,6 +2225,8 @@ asnop(node)
             case bt_unsigned:
             case bt_uchar:
             case bt_ushort:
+            case bt_ulong:
+            case bt_ulonglong:
                 op = en_asumod;
                 break;
             default:

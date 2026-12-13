@@ -17,10 +17,10 @@
  *   -?  (try by hand: ac -?)
  *
  * Front-end basename:
- *   ac / ac-self / ac-self2  — PDC getopt (this checklist)
- *   cc                       — POSIX/gcc options (-O optimize, -o outfile, …)
+ *   ac / ac-self / ac-self2  -- PDC getopt (this checklist)
+ *   cc                       -- POSIX/gcc options (-O optimize, -o outfile, ...)
  *                              make install-cc  (copy ac-self2 -> cc)
- *   sc                       — future SAS/C ReadArgs (not implemented)
+ *   sc                       -- future SAS/C ReadArgs (not implemented)
  *
  * Known gaps / best-effort:
  *   -E does not yet mean preprocess-only output

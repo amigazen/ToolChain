@@ -50,14 +50,15 @@
 extern char    *itoa();
 extern SYM     *search();
 extern char    *prepdefine();
+extern int      pragma_alias();
 extern char    *litlate();
 extern char    *fgets();
 
 extern TABLE             tagtable;
 extern unsigned char    *lptr;           /* shared with preproc */
-extern FILE             *inclfile[10];   /* shared with preproc */
-extern int               inclline[10];
-extern char             *inclname[10];
+extern FILE             *inclfile[];   /* shared with preproc */
+extern int               inclline[];
+extern char             *inclname[];
 
 extern int      incldepth;  /* shared with preproc */
 extern int      inpreproc;  /* shared with preproc */
@@ -83,6 +84,14 @@ static int      numerrs;
  * One-token pushback for sizeof() disambiguation (type vs unary expr).
  * Stores the current token; the next getsym() restores it.
  */
+/* real literal digits: see rd_value() */
+static int      rd_on;          /* getbase records decimal digits */
+static int      rd_ndig;        /* significant digits kept */
+static long     rd_exp;         /* decimal exponent of rd_hi:rd_lo */
+static unsigned long rd_hi, rd_lo;
+static int      rd_dropnz;      /* a nonzero digit was dropped */
+static void     rd_digit();
+
 static int      unget_valid = 0;
 static int      unget_st;
 static long     unget_ival;
@@ -92,6 +101,7 @@ static int      unget_rval_float_suffix;
 static double   unget_rval;
 static char     unget_lastid[MAX_IDP1];
 static char     unget_laststr[MAX_STLP1];
+static int      unget_laststr_len;
 
 void
 ungetsym()
@@ -105,11 +115,12 @@ ungetsym()
     unget_rval_float_suffix = rval_float_suffix;
     unget_rval = rval;
     strcpy(unget_lastid, lastid);
-    strcpy(unget_laststr, laststr);
+    memcpy(unget_laststr, laststr, (size_t) laststr_len + 1);
+    unget_laststr_len = laststr_len;
     unget_valid = 1;
 }
 
-char            in_line[1024];
+char           *in_line;       /* MAX_LINE bytes, pp_alloc_buffers() */
 int             in_line_used;
 int             in_comment = FALSE;
 /*
@@ -206,7 +217,7 @@ install_defines()
     setdefine("__FUNC__", __funcbuf);
     setdefine("__STDC__", " 1 ");
     /*
-     * C99 subset is intentional (long long, inline, //, mixed decls, …).
+     * C99 subset is intentional (long long, inline, //, mixed decls, ...).
      * No L suffix: some #if paths historically left L as a stray id token.
      */
     setdefine("__STDC_VERSION__", " 199901 ");
@@ -221,6 +232,22 @@ install_defines()
     setdefine("amiga", " 1 ");
     setdefine("__AMIGA__", " 1 ");
     setdefine("__amigaos__", " 1 ");
+    setdefine("_AMIGA", " 1 ");
+    setdefine("_M68000", " 1 ");
+    /* SAS/C CPU= macros (manual table 8.3): each implies those below it */
+    {
+        int             cpu;
+
+        cpu = OPT_REF(OPT_OFF_Cpu020);
+        if (cpu >= 68010)
+            setdefine("_M68010", " 1 ");
+        if (cpu >= 68020)
+            setdefine("_M68020", " 1 ");
+        if (cpu >= 68030)
+            setdefine("_M68030", " 1 ");
+        if (cpu >= 68040)
+            setdefine("_M68040", " 1 ");
+    }
     setdefine("__SASC", " 1 ");
     setdefine("_SASC", " 1 ");
     setdefine("__SASC__", " 1 ");
@@ -232,7 +259,7 @@ install_defines()
     setdefine("__USE_SYSBASE", " 1 ");
     /* SAS/C: BENCH_COMPILER uses STR(__VERSION__) "." STR(__REVISION__) */
     setdefine("__VERSION__", " 4 ");
-    setdefine("__REVISION__", " 0 ");
+    setdefine("__REVISION__", " 1 ");
 
 
     if (Options.Builtin) {
@@ -330,6 +357,7 @@ initsym()
     defsyms.head = defsyms.tail = NULL;
     tagtable.head = tagtable.tail = NULL;
     lsyms.head = lsyms.tail = NULL;
+    labsyms.head = labsyms.tail = NULL;
     gsyms.head = gsyms.tail = NULL;
     cmd_local.head = cmd_local.tail = NULL;
 
@@ -345,6 +373,139 @@ initsym()
     libpragma = NULL;
 }
 
+/*
+ * A directive line can open a block comment that ends on a later line:
+ *     #endif  /- first line
+ *              * second line -/
+ * Directive handlers discard the rest of their line, so the lexer never
+ * sees the opening slash-star.  ac_getline() checks each directive line
+ * when moving past it and, if a comment is left open, blanks the
+ * following lines up to and including the closing star-slash.
+ */
+int             pp_line_directive = FALSE;  /* dodefine clears it */
+static int      pp_cont_comment = FALSE;
+
+static int
+comment_after(p, open)
+    char           *p;
+    int             open;
+{
+    int             q;
+
+    q = 0;
+    for (; *p != '\0'; p++) {
+        if (open) {
+            if (p[0] == '*' && p[1] == '/') {
+                open = FALSE;
+                p++;
+            }
+        }
+        else if (q != 0) {
+            if (*p == '\\' && p[1] != '\0')
+                p++;
+            else if (*p == q)
+                q = 0;
+        }
+        else if (*p == '"' || *p == '\'')
+            q = *p;
+        else if (p[0] == '/' && p[1] == '/')
+            break;
+        else if (p[0] == '/' && p[1] == '*') {
+            open = TRUE;
+            p++;
+        }
+    }
+    return open;
+}
+
+/*
+ * C89 2.1.1.2 phase 2: a backslash at the end of a line joins it to the
+ * next.  Returns the number of extra physical lines read; ac_getline adds
+ * them to the line count before the following line, so diagnostics give
+ * the logical line's first line.
+ */
+static int      splice_lines = 0;
+
+static int
+splice_line()
+{
+    int             n, k, len;
+
+    n = 0;
+    for (;;) {
+        len = (int) strlen(in_line);
+        if (len >= 2 && in_line[len - 2] == '\\' && in_line[len - 1] == '\n')
+            k = len - 2;
+        else if (len >= 3 && in_line[len - 3] == '\\' && in_line[len - 2] == '\r'
+                 && in_line[len - 1] == '\n')
+            k = len - 3;
+        else
+            break;
+        if (k >= MAX_LINE - 8)
+            break;              /* no room: leave the backslash */
+        if (fgets(in_line + k, MAX_LINE - 1 - k, input) == NULL) {
+            in_line[k] = '\n';
+            in_line[k + 1] = '\0';
+            break;
+        }
+        n++;
+    }
+    return n;
+}
+
+static int
+line_opens_comment(p)
+    char           *p;
+{
+    return comment_after(p, FALSE);
+}
+
+/*
+ * Block comments in lines skipped by #if 0 and friends: a line starting
+ * with # inside such a comment is not a directive.
+ */
+static int      skip_comment = FALSE;
+
+/* Blank in_line up to the end of a continued comment; TRUE if it ended. */
+static int
+skip_cont_comment()
+{
+    char           *p;
+
+    for (p = in_line; *p != '\0'; p++)
+        if (p[0] == '*' && p[1] == '/') {
+            p += 2;
+            memset(in_line, ' ', (size_t) (p - in_line));
+            return TRUE;
+        }
+    strcpy(in_line, "\n");
+    return FALSE;
+}
+
+/* the result of the latest ac_getline(): 1 at end of input */
+static int      getline_rv = 0;
+
+extern void     preprocess();
+
+/*
+ * A directive handler ends by asking for the next line.  It used to call
+ * ac_getline() itself, so every directive line nested another
+ * ac_getline -> preprocess -> handler frame: a long run of #define/#if
+ * lines (mbed TLS config headers) overflowed the SAS/C stack check.
+ * Handlers now call pp_tail_getline(), which records the request here
+ * (0 none, 1 listflag FALSE, 2 listflag TRUE) and ac_getline() reads the
+ * next line in its own loop.  Calls that need the next line's text at
+ * once (continuations) still call ac_getline().
+ */
+int             pp_next_line = 0;
+
+void
+pp_tail_getline(listflag)
+    int             listflag;
+{
+    pp_next_line = listflag ? 2 : 1;
+}
+
 int
 ac_getline(listflag)
     int             listflag;
@@ -352,7 +513,12 @@ ac_getline(listflag)
     int             err, i;
     char            rv, *s, *data;
 
-    do {
+    for (;;) {
+        if (pp_line_directive) {
+            pp_line_directive = FALSE;
+            if (line_opens_comment(in_line))
+                pp_cont_comment = TRUE;
+        }
         if (Options.List && listflag && lineno > 0) {
             fprintf(list, "%-6d\t%s", lineno, in_line);
         }
@@ -403,22 +569,31 @@ ac_getline(listflag)
         ++lineno;
         current_column = 1;  /* Reset column position at start of new line */
 
-        data = fgets(in_line, sizeof(in_line) - 1, input);
+        lineno += splice_lines;
+        dbxlnum += splice_lines;
+        splice_lines = 0;
+        data = fgets(in_line, MAX_LINE - 1, input);
+        if (data != NULL)
+            splice_lines = splice_line();
 
         in_line_used = 0;
+        if (data != NULL && pp_cont_comment && skip_cont_comment())
+            pp_cont_comment = FALSE;
         rv = feof(input);
         if (data == NULL && rv && incldepth > 0) {
             fclose(input);
             input = inclfile[--incldepth];
             lineno = dbxlnum = inclline[incldepth];
+            splice_lines = 0;
             curfile = inclname[incldepth];
             padstr( __filebuf, curfile );
             strcpy( __linebuf, itoa(dbxlnum));
-            return ac_getline(0);
+            listflag = 0;           /* go on in the includer */
+            continue;
         }
 
         if (data == NULL && rv)
-            return 1;
+            return getline_rv = 1;
 
         ++dbxlnum;
         strcpy(__linebuf, itoa(dbxlnum));
@@ -441,13 +616,39 @@ ac_getline(listflag)
             p = lptr;
             while (*p == ' ' || *p == '\t')
                 p++;
+            if (prestat == ps_ignore) {
+                i = skip_comment;
+                skip_comment = comment_after(in_line, skip_comment);
+                if (i)
+                    continue;       /* line starts inside a comment */
+                if (*p == '#')
+                    skip_comment = FALSE;   /* pp_cont_comment's job */
+            } else
+                skip_comment = FALSE;
             if (*p == '#' && !in_comment) {
                 lptr = p;
-                return preprocess();
+                pp_line_directive = TRUE;
+                /*
+                 * preprocess() is void: its handlers end by reading the
+                 * next line with ac_getline(), whose result (1 = end of
+                 * input) is in getline_rv.  "return preprocess();" took
+                 * whatever D0 held - often nonzero under SAS/C, and getch()
+                 * then ended the compile after a directive: no .s written.
+                 */
+                getline_rv = 0;
+                pp_next_line = 0;
+                preprocess();
+                if (pp_next_line == 0)
+                    return getline_rv;
+                listflag = pp_next_line - 1;
+                pp_next_line = 0;
+                continue;
             }
         }
-    } while (prestat == ps_ignore);
-    return 0;
+        if (prestat != ps_ignore)
+            break;
+    }
+    return getline_rv = 0;
 }
 
 /*
@@ -528,6 +729,33 @@ error(n, msg)
     int             n;
     char           *msg;
 {
+    static int      prev_line;
+    static int      prev_col;
+    static int      repeats;
+
+    /*
+     * Recovery that does not consume lastst reprints the same place
+     * forever (lha_glue STUB macros: Punctuation / Expression expected
+     * on one column).  Same line+column a few times means we are stuck.
+     */
+    if (lineno == prev_line && current_column == prev_col) {
+        repeats++;
+        if (repeats >= 6) {
+            fatal = TRUE;
+            lastst = eof;
+            fprintf(AC_DIAG_STREAM,
+                    "%s:%d:%d: error: repeated error, aborting\n",
+                    curfile != NULL ? curfile : "", lineno,
+                    current_column);
+            ++total_errors;
+            return;
+        }
+    } else {
+        repeats = 0;
+        prev_line = lineno;
+        prev_col = current_column;
+    }
+
     if (numerrs < MAX_ERRORS) {
         errno[numerrs] = n;
         errxx[numerrs] = msg;
@@ -545,6 +773,21 @@ warning(n, msg)
 {
     /* Print warning immediately using the new format */
     warning_at_line(n, msg, NULL, 0, 0);
+}
+
+static void
+diag_puts_msg(n, msg)
+    int             n;
+    char           *msg;
+{
+    /* needpunc() and others pass NULL; Amiga %s of NULL is "***NULL POINTER***". */
+    if (msg != NULL && msg[0] != '\0') {
+        fprintf(AC_DIAG_STREAM, "%s", msg);
+        if (n <= MAXERR)
+            fprintf(AC_DIAG_STREAM, " (%s)", errmsg[n]);
+    } else if (n <= MAXERR) {
+        fprintf(AC_DIAG_STREAM, "%s", errmsg[n]);
+    }
 }
 
 void
@@ -569,13 +812,11 @@ error_at_line(n, msg, filename, line, column)
     switch (fmt) {
     case 0: /* GCC format */
         if (Options.ShowColumn) {
-            fprintf(AC_DIAG_STREAM, "%s:%d:%d: error: %s", filename, line, column, msg);
+            fprintf(AC_DIAG_STREAM, "%s:%d:%d: error: ", filename, line, column);
         } else {
-            fprintf(AC_DIAG_STREAM, "%s:%d: error: %s", filename, line, msg);
+            fprintf(AC_DIAG_STREAM, "%s:%d: error: ", filename, line);
         }
-        if (n <= MAXERR) {
-            fprintf(AC_DIAG_STREAM, " (%s)", errmsg[n]);
-        }
+        diag_puts_msg(n, msg);
         fprintf(AC_DIAG_STREAM, "\n");
         break;
     case 1: /* SASC format */
@@ -583,18 +824,14 @@ error_at_line(n, msg, filename, line, column)
         if (Options.ShowColumn) {
             fprintf(AC_DIAG_STREAM, ",%d", column);
         }
-        fprintf(AC_DIAG_STREAM, ") : error: %s", msg);
-        if (n <= MAXERR) {
-            fprintf(AC_DIAG_STREAM, " (%s)", errmsg[n]);
-        }
+        fprintf(AC_DIAG_STREAM, ") : error: ");
+        diag_puts_msg(n, msg);
         fprintf(AC_DIAG_STREAM, "\n");
         break;
     case 2: /* PDC format */
     default:
-        fprintf(AC_DIAG_STREAM, "Error in %s:%d: %s", filename, line, msg);
-        if (n <= MAXERR) {
-            fprintf(AC_DIAG_STREAM, " (%s)", errmsg[n]);
-        }
+        fprintf(AC_DIAG_STREAM, "Error in %s:%d: ", filename, line);
+        diag_puts_msg(n, msg);
         fprintf(AC_DIAG_STREAM, "\n");
         break;
     }
@@ -621,13 +858,11 @@ warning_at_line(n, msg, filename, line, column)
     switch (fmt) {
     case 0: /* GCC format */
         if (Options.ShowColumn) {
-            fprintf(AC_DIAG_STREAM, "%s:%d:%d: warning: %s", filename, line, column, msg);
+            fprintf(AC_DIAG_STREAM, "%s:%d:%d: warning: ", filename, line, column);
         } else {
-            fprintf(AC_DIAG_STREAM, "%s:%d: warning: %s", filename, line, msg);
+            fprintf(AC_DIAG_STREAM, "%s:%d: warning: ", filename, line);
         }
-        if (n <= MAXERR) {
-            fprintf(AC_DIAG_STREAM, " (%s)", errmsg[n]);
-        }
+        diag_puts_msg(n, msg);
         fprintf(AC_DIAG_STREAM, "\n");
         break;
     case 1: /* SASC format */
@@ -635,18 +870,14 @@ warning_at_line(n, msg, filename, line, column)
         if (Options.ShowColumn) {
             fprintf(AC_DIAG_STREAM, ",%d", column);
         }
-        fprintf(AC_DIAG_STREAM, ") : warning: %s", msg);
-        if (n <= MAXERR) {
-            fprintf(AC_DIAG_STREAM, " (%s)", errmsg[n]);
-        }
+        fprintf(AC_DIAG_STREAM, ") : warning: ");
+        diag_puts_msg(n, msg);
         fprintf(AC_DIAG_STREAM, "\n");
         break;
     case 2: /* PDC format */
     default:
-        fprintf(AC_DIAG_STREAM, "Warning in %s:%d: %s", filename, line, msg);
-        if (n <= MAXERR) {
-            fprintf(AC_DIAG_STREAM, " (%s)", errmsg[n]);
-        }
+        fprintf(AC_DIAG_STREAM, "Warning in %s:%d: ", filename, line);
+        diag_puts_msg(n, msg);
         fprintf(AC_DIAG_STREAM, "\n");
         break;
     }
@@ -836,6 +1067,8 @@ getbase(b)
             continue;
         }
         if ((j = radix36(lastch)) < b) {
+            if (rd_on)
+                rd_digit((int) j, 0);
             /*
              * (hi:lo) = (hi:lo) * base + digit  via 16-bit partial products.
              */
@@ -864,82 +1097,233 @@ getbase(b)
 }
 
 /*
- * getfrac - get fraction part of a floating number.
- *
- * Digits and the 10^n scale are gathered as integers so this function's
- * own source has no floating literals (1.0 / 10.0).  Compiling GetSym.c
- * with ac-self used to re-enter getfrac while lexing those literals and
- * die mid-_getfrac; casts only need .Fl2d/.FDdiv/.FDadd at runtime.
+ * Real literals.  The significant decimal digits are gathered exactly,
+ * up to 19 of them, as a 64-bit integer (rd_hi:rd_lo) with a decimal
+ * exponent; rd_value() turns that into one double and scales it by
+ * exact powers of ten (10^0..10^22 are exact doubles).  That is correctly
+ * rounded for up to 15 digits and |exponent| <= 22, and within an ulp
+ * otherwise.  No floating literals here: ac-self compiles this file, and
+ * a literal would re-enter this code while lexing it.
  */
 
-void
-getfrac()
+static void
+rd_reset()
 {
-    long            digs;
-    long            scale;
-    int             n, maxn;
+    rd_on = 1;
+    rd_ndig = 0;
+    rd_exp = 0;
+    rd_hi = 0;
+    rd_lo = 0;
+    rd_dropnz = 0;
+}
 
-    digs = 0;
-    n = 0;
-    maxn = 9;       /* fit in signed 32-bit with room */
-    while (lastch >= '0' && lastch <= '9') {
-        if (n < maxn)
-            digs = digs * 10 + (lastch - '0');
-        n++;
-        getch();
-    }
-    if (n == 0)
+/* one digit of the integer part (frac 0) or of the fraction (frac 1) */
+static void
+rd_digit(d, frac)
+    int             d, frac;
+{
+    unsigned long   p0, p1, c;
+
+    if (rd_ndig == 0 && d == 0) {       /* leading zero */
+        if (frac)
+            --rd_exp;
         return;
-    if (n > maxn)
-        n = maxn;
-    scale = 1;
-    while (n-- > 0)
-        scale = scale * 10;
-    rval = rval + ((double) digs) / ((double) scale);
+    }
+    if (rd_ndig >= 19) {                /* beyond 64 bits: dropped */
+        if (d != 0)
+            rd_dropnz = 1;
+        if (!frac)
+            ++rd_exp;
+        return;
+    }
+    /* (hi:lo) = (hi:lo) * 10 + d, 16 bits at a time */
+    p0 = (rd_lo & 0xffffUL) * 10UL + (unsigned long) d;
+    p1 = ((rd_lo >> 16) & 0xffffUL) * 10UL + (p0 >> 16);
+    rd_lo = ((p1 & 0xffffUL) << 16) | (p0 & 0xffffUL);
+    c = p1 >> 16;
+    rd_hi = (rd_hi * 10UL + c) & 0xffffffffUL;
+    ++rd_ndig;
+    if (frac)
+        --rd_exp;
 }
 
 /*
- * getexp - get exponent part of floating number.
- *
- * Same rule as getfrac: no floating literals in this source.  Exponent
- * magnitude is capped at 310; scale with square-and-multiply on doubles
- * built only from integer casts.
+ * Exact conversion: a big integer B (16-bit limbs, least significant
+ * first) with value B * 2^rd_bexp, plus a sticky bit for any nonzero
+ * remainder, rounded once to the nearest double (ties to even).
  */
+#define RD_LIMBS    100
+static unsigned long rd_bn[RD_LIMBS];
+static int      rd_nl;          /* limbs in use */
+static long     rd_bexp;
+static int      rd_sticky;
 
+static void
+bn_muladd(m, a)
+    unsigned long   m, a;
+{
+    int             i;
+    unsigned long   c;
+
+    c = a;
+    for (i = 0; i < rd_nl; i++) {
+        c += rd_bn[i] * m;
+        rd_bn[i] = c & 0xffffUL;
+        c >>= 16;
+    }
+    while (c != 0 && rd_nl < RD_LIMBS) {
+        rd_bn[rd_nl++] = c & 0xffffUL;
+        c >>= 16;
+    }
+}
+
+static void
+bn_div10()
+{
+    int             i;
+    unsigned long   r;
+
+    r = 0;
+    for (i = rd_nl - 1; i >= 0; i--) {
+        r = (r << 16) | rd_bn[i];
+        rd_bn[i] = r / 10UL;
+        r = r % 10UL;
+    }
+    while (rd_nl > 0 && rd_bn[rd_nl - 1] == 0)
+        --rd_nl;
+    if (r != 0)
+        rd_sticky = 1;
+}
+
+static int
+bn_bit(i)
+    long            i;
+{
+    if (i < 0 || i >= (long) rd_nl * 16)
+        return 0;
+    return (int) ((rd_bn[i >> 4] >> (i & 15)) & 1UL);
+}
+
+extern void     words_dbl();    /* OutCode.c */
+
+static double
+rd_value(e10)
+    long            e10;
+{
+    double          d;
+    unsigned int    w[2];
+    unsigned long   mhi, mlo, be;
+    long            e, k, t, sh, i;
+    int             half, rest;
+
+    rd_on = 0;
+    w[0] = 0;
+    w[1] = 0;
+    e = rd_exp + e10;
+    if (rd_ndig == 0 || e < -400)
+        goto done;                      /* zero */
+    if (e > 400) {
+        w[0] = 0x7ff00000UL;            /* infinity */
+        goto done;
+    }
+    /* B = mantissa (64 bits) */
+    rd_nl = 4;
+    rd_bn[0] = rd_lo & 0xffffUL;
+    rd_bn[1] = (rd_lo >> 16) & 0xffffUL;
+    rd_bn[2] = rd_hi & 0xffffUL;
+    rd_bn[3] = (rd_hi >> 16) & 0xffffUL;
+    rd_bexp = 0;
+    rd_sticky = rd_dropnz;
+    if (e >= 0) {
+        for (i = 0; i < e; i++)
+            bn_muladd(10UL, 0UL);
+    }
+    else {
+        /* B * 2^k / 10^-e keeps 64+ quotient bits: log2(10) < 10/3 */
+        k = ((-e) * 10) / 3 + 70;
+        for (i = 0; i < k / 16; i++)
+            bn_muladd(65536UL, 0UL);
+        for (i = 0; i < k % 16; i++)
+            bn_muladd(2UL, 0UL);
+        rd_bexp = -k;
+        for (i = 0; i < -e; i++)
+            bn_div10();
+    }
+    for (t = (long) rd_nl * 16 - 1; t >= 0 && !bn_bit(t); t--)
+        ;
+    if (t < 0)
+        goto done;
+    /* drop sh bits: keep 53, or fewer for a denormal (2^-1074 units) */
+    sh = t - 52;
+    if (sh < -1074 - rd_bexp)
+        sh = -1074 - rd_bexp;
+    mhi = 0;
+    mlo = 0;
+    for (i = 52; i >= 0; i--) {
+        if (i >= 32)
+            mhi = (mhi << 1) | (unsigned long) bn_bit(i + sh);
+        else
+            mlo = ((mlo << 1) | (unsigned long) bn_bit(i + sh)) & 0xffffffffUL;
+    }
+    if (sh > 0) {
+        half = bn_bit(sh - 1);
+        rest = rd_sticky;
+        for (i = 0; i < sh - 1 && !rest; i++)
+            rest = bn_bit(i);
+        if (half && (rest || (mlo & 1UL))) {
+            mlo = (mlo + 1UL) & 0xffffffffUL;
+            if (mlo == 0 && ++mhi == 0x200000UL) {      /* 2^53 */
+                mhi = 0x100000UL;
+                ++sh;
+            }
+        }
+    }
+    if (mhi >= 0x100000UL) {            /* normal: m * 2^(sh+bexp) */
+        be = (unsigned long) (sh + rd_bexp + 52 + 1023);
+        if (sh + rd_bexp + 52 + 1023 >= 2047) {
+            w[0] = 0x7ff00000UL;
+            goto done;
+        }
+        w[0] = (unsigned int) ((be << 20) | (mhi & 0xfffffUL));
+    }
+    else
+        w[0] = (unsigned int) mhi;      /* denormal */
+    w[1] = (unsigned int) mlo;
+done:
+    words_dbl(w, &d);
+    return d;
+}
+
+/* fraction digits after the '.' */
+void
+getfrac()
+{
+    while (lastch >= '0' && lastch <= '9') {
+        rd_digit(lastch - '0', 1);
+        getch();
+    }
+}
+
+/* exponent after e/E; sets rval from the digits gathered so far */
 void
 getexp()
 {
     int             neg;
     long            e;
-    double          base, acc;
 
-    if (lastst != rconst)
-        rval = (double) ival;
     neg = 0;
     if (lastch == '+' || lastch == '-') {
         neg = (lastch == '-');
         getch();
     }
+    rd_on = 0;
     getbase(10);
-
-    if (ival > 310)
+    e = ival;
+    if (ival_hi != 0 || e < 0 || e > 9999) {
         error(ERR_FPCON, NULL);
-    else {
-        e = ival;
-        if (e < 0)
-            e = -e;
-        base = (double) 10;
-        if (neg)
-            base = ((double) 1) / base;
-        acc = (double) 1;
-        while (e > 0) {
-            if (e & 1)
-                acc = acc * base;
-            base = base * base;
-            e >>= 1;
-        }
-        rval = rval * acc;
+        e = 0;
     }
+    rval = rd_value(neg ? -e : e);
     lastst = rconst;
 }
 
@@ -974,6 +1358,7 @@ getnumber()
 {
     ival_hi = 0;
     rval_float_suffix = 0;
+    rd_reset();
     if (lastch != '0')
         getbase(10);
     else {
@@ -992,10 +1377,11 @@ getnumber()
             getbase(8);
     }
 
+    rd_on = 0;
     if (lastch == '.') {
         getch();
-        rval = ival;    /* float the integer part */
         getfrac();  /* add the fractional part */
+        rval = rd_value(0L);
         lastst = rconst;
     }
     if (lastch == 'e' || lastch == 'E') {
@@ -1044,9 +1430,10 @@ getnumber()
 void
 getdotnumber()
 {
-    /* No "0.0" literal - see getfrac comment (ac-self compiling GetSym). */
-    rval = (double) 0;
+    rd_reset();
+    rd_on = 0;
     getfrac();      /* add the fractional part */
+    rval = rd_value(0L);
     lastst = rconst;
 
     if (lastch == 'e' || lastch == 'E') {
@@ -1106,6 +1493,7 @@ getsym()
     unsigned char  *loc;
     SYM            *sp;
 
+    ++getsym_calls;
     if (unget_valid) {
         lastst = unget_st;
         ival = unget_ival;
@@ -1114,7 +1502,8 @@ getsym()
         rval_float_suffix = unget_rval_float_suffix;
         rval = unget_rval;
         strcpy(lastid, unget_lastid);
-        strcpy(laststr, unget_laststr);
+        memcpy(laststr, unget_laststr, (size_t) unget_laststr_len + 1);
+        laststr_len = unget_laststr_len;
         unget_valid = 0;
         return;
     }
@@ -1135,6 +1524,7 @@ restart:            /* we come back here after comments */
             laststr[i] = j;
         }
         laststr[i] = 0;
+        laststr_len = i;
         if (lastch == '\n')
             getch();
         else
@@ -1151,6 +1541,9 @@ restart:            /* we come back here after comments */
     else if (lastch >= '0' && lastch <= '9')
         getnumber();
     else if (isidch(lastch)) {
+        int             prevst;
+
+        prevst = lastst;
         getid();
         /*
          * In #if/#elif, `defined` is an operator, never a macro name.
@@ -1164,7 +1557,14 @@ restart:            /* we come back here after comments */
             lastst = kw_defined;
             return;
         }
-        if (!inpreproc && (sp = search(lastid, defsyms.head)) != NULL) {
+        /*
+         * #pragma libcall DOSBase DateStamp ... makes DateStamp a macro
+         * for __LIBCALL_DateStamp, but only the function: struct DateStamp
+         * is a tag (its own name space) and must stay as written.
+         */
+        if (!inpreproc && (sp = search(lastid, defsyms.head)) != NULL
+            && !((prevst == kw_struct || prevst == kw_union
+                  || prevst == kw_enum) && pragma_alias(sp))) {
             loc = (unsigned char *) prepdefine(sp);
             if (loc != NULL) {
                 if (lstackptr >= LINDEPTH) {
@@ -1369,6 +1769,7 @@ restart:            /* we come back here after comments */
                     laststr[i++] = j;
             }
             laststr[i] = 0;
+            laststr_len = i;
             lastst = sconst;
             if (lastch != '\"')
                 error(ERR_SYNTAX, NULL);
@@ -1474,6 +1875,13 @@ restart:            /* we come back here after comments */
             getch();
             lastst = hook;
             break;
+        case '#':
+            /* Leftover # after a failed stringize; consume so we do not spin. */
+            getch();
+            error(ERR_PUNCT, "unexpected #");
+            if (fatal)
+                return;
+            goto restart;
         case '\\':
             /*
              * Line splice.  Under oneline (#if), getch returns -1 at the

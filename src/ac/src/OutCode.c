@@ -38,6 +38,7 @@
 
 extern char    *litlate();
 extern char    *xalloc();
+extern SYM     *gsearch();
 
 void    put_mask(), nl(), cseg();
 
@@ -46,7 +47,7 @@ enum e_gt {
 };
 
 enum e_sg {
-    noseg, codeseg, dataseg, bssseg
+    noseg, codeseg, dataseg, bssseg, fdataseg, fbssseg
 };
 
 union double_int {
@@ -129,6 +130,11 @@ struct oplst    opl[] = {
     {"dc", op_dc},
     {"divs", op_divs},
     {"divu", op_divu},
+    {"divsl", op_divsl},
+    {"divul", op_divul},
+    {"muls", op_mulsl},
+    {"extb", op_extb},
+    {"mulu", op_mulul},
     {"eor", op_eor},
     {"eori", op_eori},
     {"exg", op_exg},
@@ -189,6 +195,7 @@ struct oplst    opl[] = {
     {"st", op_st},
     {"stabn", op_stabn},
     {"stabs", op_stabs},
+    {"DEBUGLINE", op_dline},
     {"stop", op_stop},
     {"sub", op_sub},
     {"sub", op_suba},
@@ -244,6 +251,56 @@ itoa(x)
     return (ptr);
 }
 
+/*
+ * The IEEE words of a double, high (sign and exponent) word first,
+ * whatever the host's byte order: AC also runs on little-endian hosts.
+ * Integer only, so no soft-float runs during the compile.
+ */
+static int
+host_le()
+{
+    unsigned int    one;
+
+    one = 1;
+    return *(unsigned char *) &one == 1;
+}
+
+void
+dbl_words(dp, w)
+    double         *dp;
+    unsigned int   *w;
+{
+    unsigned int   *s;
+
+    s = (unsigned int *) (void *) dp;
+    if (host_le()) {
+        w[0] = s[1];
+        w[1] = s[0];
+    }
+    else {
+        w[0] = s[0];
+        w[1] = s[1];
+    }
+}
+
+void
+words_dbl(w, dp)
+    unsigned int   *w;
+    double         *dp;
+{
+    unsigned int   *s;
+
+    s = (unsigned int *) (void *) dp;
+    if (host_le()) {
+        s[1] = w[0];
+        s[0] = w[1];
+    }
+    else {
+        s[0] = w[0];
+        s[1] = w[1];
+    }
+}
+
 void
 putsingle(d)
     double          d;
@@ -258,10 +315,10 @@ void
 putdouble(d)
     double          d;
 {
-    union double_int temp;
+    unsigned int    w[2];
 
-    temp.dval = d;
-    fprintf( output, "%d,%d", temp.ival[0], temp.ival[1] );
+    dbl_words(&d, w);
+    fprintf( output, "%d,%d", (int) w[0], (int) w[1] );
 }
 
 void
@@ -365,9 +422,125 @@ putop(op, len)
 }
 
 /*
+ * The target's long is 32 bits: print constants as the Amiga-hosted
+ * compiler does (low 32 bits, signed) when the host long is wider.
+ */
+static long
+icon_wrap32(v)
+    long v;
+{
+    unsigned long   u;
+
+    u = (unsigned long) v & 0xFFFFFFFFUL;
+    if (u & 0x80000000UL)
+        return -(long) (~u & 0xFFFFFFFFUL) - 1L;
+    return (long) u;
+}
+
+/*
+ * -data=near (SAS/C DATA=NEAR): global and static variables live in the
+ * __MERGED section and are addressed as sym(A4), where A4 holds
+ * _LinkerDB.  Codegen keeps them as absolute operands (am_direct); only
+ * the output turns those into sym(A4), which is valid wherever abs.l is
+ * and 2 bytes and a relocation shorter.  __far and __chip variables
+ * stay absolute in their own section; so does anything this file cannot
+ * see the declaration of (absolute addressing is always correct).
+ */
+static unsigned char *near_labs = NULL;    /* static variables' labels */
+static long     near_labs_max = 0;
+
+int
+near_far_type(tp)
+    TYP            *tp;
+{
+    if (tp == NULL)
+        return 0;
+    if (tp->mem_section == MEM_FAR || tp->mem_section == MEM_CHIP)
+        return 1;
+    if (tp->btp != NULL && tp->type == bt_pointer && tp->val_flag
+        && (tp->btp->mem_section == MEM_FAR || tp->btp->mem_section == MEM_CHIP))
+        return 1;           /* __far int a[4] */
+    return 0;
+}
+
+/* sp's storage goes in the __MERGED section and is addressed sym(A4) */
+int
+near_data_sym(sp)
+    SYM            *sp;
+{
+    if (!OPT_REF(OPT_OFF_DataNear) || sp == NULL || sp->tp == NULL)
+        return 0;
+    if (sp->tp->type == bt_func || sp->tp->type == bt_ifunc)
+        return 0;
+    if (sp->storage_type == sc_library)
+        return 0;
+    if (sp->storage_class != sc_global && sp->storage_class != sc_external
+        && sp->storage_class != sc_static)
+        return 0;
+    return !near_far_type(sp->tp);
+}
+
+/* a static variable's label is in __MERGED */
+void
+near_label(lab)
+    long            lab;
+{
+    long            n;
+    unsigned char  *p;
+
+    if (lab < 0)
+        return;
+    if (lab >= near_labs_max) {
+        n = near_labs_max ? near_labs_max : 1024;
+        while (n <= lab)
+            n *= 2;
+        p = (unsigned char *) malloc((size_t) n);
+        if (p == NULL)
+            return;
+        memset(p, 0, (size_t) n);
+        if (near_labs != NULL) {
+            memcpy(p, near_labs, (size_t) near_labs_max);
+            free(near_labs);
+        }
+        near_labs = p;
+        near_labs_max = n;
+    }
+    near_labs[lab] = 1;
+}
+
+static int
+near_offset(ep)
+    struct enode   *ep;
+{
+    SYM            *sp;
+
+    if (ep == NULL)
+        return 0;
+    switch (ep->nodetype) {
+    case en_nacon:
+        sp = gsearch((char *) ep->v.p[0]);
+        return sp != NULL && near_data_sym(sp);
+    case en_labcon:
+        return ep->v.i >= 0 && ep->v.i < near_labs_max
+            && near_labs[ep->v.i] != 0;
+    case en_add:
+        if (ep->v.p[1] != NULL && ep->v.p[1]->nodetype == en_icon)
+            return near_offset(ep->v.p[0]);
+        if (ep->v.p[0] != NULL && ep->v.p[0]->nodetype == en_icon)
+            return near_offset(ep->v.p[1]);
+        return 0;
+    case en_sub:
+        if (ep->v.p[1] != NULL && ep->v.p[1]->nodetype == en_icon)
+            return near_offset(ep->v.p[0]);
+        return 0;
+    default:
+        return 0;
+    }
+}
+
+/*
  * put a constant to the output file.
  */
-
 void
 putconst(offset)
     struct enode   *offset;
@@ -390,7 +563,7 @@ putconst(offset)
         break;
     case en_icon:
         /* Full 32-bit immediates; ICON16L is only for frame displacements. */
-        fprintf(output, "%ld", (long) offset->v.i);
+        fprintf(output, "%ld", icon_wrap32((long) offset->v.i));
         break;
     case en_fcon:
         putdouble(offset->v.f);
@@ -453,6 +626,8 @@ putamode(ap)
         break;
     case am_direct:
         putconst(ap->offset);
+        if (OPT_REF(OPT_OFF_DataNear) && near_offset(ap->offset))
+            fprintf( output, "(A4)");
         break;
     case am_areg:
         fprintf( output, areg_format, ap->preg);
@@ -474,7 +649,11 @@ putamode(ap)
         break;
     case am_indx:
         putconst(ap->offset);
-        fprintf( output, "(A%d)", ap->preg);
+        if ((int) ap->preg >= 8 && (int) ap->preg != AREG_FRAME)
+            /* literal pool: Ln(PC) */
+            fprintf( output, "(PC)");
+        else
+            fprintf( output, "(A%d)", ap->preg);
         break;
     case am_xpc:
         putconst(ap->offset);
@@ -482,14 +661,27 @@ putamode(ap)
         break;
     case am_indx2:
         putconst(ap->offset);
-        fprintf( output, "(A%d,D%d.l)", ap->preg, ap->sreg);
+        if ((int) ap->preg >= 8)      /* PC base; 9: word index */
+            fprintf( output, "(PC,D%d.%c", ap->sreg,
+                     (int) ap->preg == 9 ? 'w' : 'l');
+        else
+            fprintf( output, "(A%d,D%d.l", ap->preg, ap->sreg);
+        if (ap->scale)
+            fprintf( output, "*%d", 1 << ap->scale);
+        fputc(')', output);
         break;
     case am_indx3:
         putconst(ap->offset);
-        fprintf( output, "(A%d,A%d.l)", ap->preg, ap->sreg );
+        fprintf( output, "(A%d,A%d.l", ap->preg, ap->sreg );
+        if (ap->scale)
+            fprintf( output, "*%d", 1 << ap->scale);
+        fputc(')', output);
         break;
     case am_mask:
         put_mask((long) (ap->offset));
+        break;
+    case am_pair:
+        fprintf( output, "D%d:D%d", ap->preg, ap->sreg );
         break;
     default:
 #if AC_DEBUG
@@ -498,6 +690,20 @@ putamode(ap)
         fprintf( output, "<DIAG -- illegal address mode.>" );
         break;
     }
+}
+
+/* -g: file named by the last DEBUGFILE written */
+static char    *dline_file = NULL;
+
+/*
+ * Start of a function: its text may go to the static-function scratch
+ * file (Func.c defer_*) and be copied out later or dropped, so name the
+ * file again rather than rely on what was written last.
+ */
+void
+dline_reset()
+{
+    dline_file = NULL;
 }
 
 void
@@ -513,12 +719,24 @@ put_code(op, len, aps, apd)
     char           *comment;
     struct dnode   *dp;
     char            lench;
-
     switch (op) {
     case op_comment:
         comment = aps->offset->v.sp;
         nl();
         fprintf( output, ";;;\t%s\n", comment );
+        return;
+    case op_dline:
+        /*
+         * -g: source line of the code that follows.  A68k turns these
+         * into SAS/C "LINE" HUNK_DEBUG blocks (one per source file).
+         */
+        comment = apd != NULL && apd->offset != NULL ? apd->offset->v.sp : NULL;
+        if (comment != NULL
+            && (dline_file == NULL || strcmp(dline_file, comment) != 0)) {
+            dline_file = comment;
+            fprintf( output, "\tDEBUGFILE\t\"%s\"\n", comment );
+        }
+        fprintf( output, "\tDEBUGLINE\t%ld\n", aps->offset->v.i );
         return;
     case op_asm:
         comment = aps->offset->v.sp;
@@ -584,10 +802,14 @@ put_code(op, len, aps, apd)
 
     if (aps != NULL) {
         fprintf( output, "\t" );
+        /* a call names @f of a register-argument static, &f its _f stub */
+        out_call_target = (op == op_bsr || op == op_jsr || op == op_bra
+                           || op == op_jmp);
         if (op == op_cmp || op == op_cmpi)
             putamode(apd);
         else
             putamode(aps);
+        out_call_target = 0;
         if (apd != NULL) {
             fprintf( output, "," );
             if (op == op_cmp || op == op_cmpi)
@@ -835,7 +1057,7 @@ genref(sp, offset)
         }
         else {
             fprintf( output, ",%c%s",
-                     fn_uses_regargs(sp) ? '@' : '_', nm );
+                     fn_ptr_prefix(sp), nm );
             if (offset != 0) {
                 fprintf( output, "%c%d", sign, offset );
             }
@@ -852,7 +1074,7 @@ genref(sp, offset)
         }
         else {
             fprintf( output, "\tDC.l\t%c%s",
-                     fn_uses_regargs(sp) ? '@' : '_', nm );
+                     fn_ptr_prefix(sp), nm );
             if (offset != 0) {
                 fprintf( output, "%c%d", sign, offset );
             }
@@ -926,12 +1148,12 @@ gen_labref(n, offset)
  */
 
 long
-stringconcat(index, s)
+stringconcat_n(index, s, length)
     int             index;
     char           *s;
+    int             length;
 {
     char           *buf;
-    int             length;
     struct slit    *lp;
 
     if (s == NULL) {
@@ -946,18 +1168,26 @@ stringconcat(index, s)
             break;
 
     if (lp != NULL) {
-        length = strlen(s);
         ++global_flag;  /* Allocate from the global space   */
         buf = (char *) xalloc(lp->len + length + 1);
         memcpy(buf, lp->str, lp->len);
         lp->str = buf;
         buf += lp->len;
-        memcpy(buf, s, length + 1);
+        memcpy(buf, s, (size_t) length);
+        buf[length] = '\0';
         lp->len += length;
         --global_flag;
         return (index);
     }
     return (0);
+}
+
+long
+stringconcat(index, s)
+    int             index;
+    char           *s;
+{
+    return stringconcat_n(index, s, (s != NULL) ? (int) strlen(s) : 0);
 }
 
 /*
@@ -968,8 +1198,9 @@ stringconcat(index, s)
  */
 
 long
-stringlit(s)
+stringlit_n(s, length)
     char           *s;
+    int             length;
 {
     struct slit    *lp;
 
@@ -982,13 +1213,24 @@ stringlit(s)
     ++global_flag;      /* always allocate from global space. */
     lp = (struct slit *) xalloc(sizeof(struct slit));
     lp->label = nextlabel++;
-    lp->str = litlate(s);
-    lp->len = strlen(s);
+    /* length bytes, not litlate(): "\0" escapes are part of the literal */
+    lp->str = (char *) xalloc(length + 1);
+    memcpy(lp->str, s, (size_t) length);
+    lp->str[length] = '\0';
+    lp->len = length;
     lp->type = sconst;
+    lp->owned = 0;
     lp->next = strtab;
     strtab = lp;
     --global_flag;
     return lp->label;
+}
+
+long
+stringlit(s)
+    char           *s;
+{
+    return stringlit_n(s, (s != NULL) ? (int) strlen(s) : 0);
 }
 
 /*
@@ -1013,6 +1255,7 @@ floatlit(d)
     lp->len = sizeof(double);
     lp->next = strtab;
     lp->type = rconst;
+    lp->owned = 0;
     strtab = lp;
     --global_flag;
     dptr = (double *) lp->str;
@@ -1021,8 +1264,9 @@ floatlit(d)
 }
 
 /*
- * ieee_d2f_bits - same chopping as math.lib .Fd2s, integer-only.
- * Used so f/F literals never call soft-float during the compile.
+ * ieee_d2f_bits - double (hi, lo words) to IEEE single bits, rounded to
+ * nearest even like crt .Fd2s; below FLT_MIN flushes to a signed zero.
+ * Integer only, so f/F literals never call soft-float during the compile.
  */
 static unsigned long
 ieee_d2f_bits(hi, lo)
@@ -1032,25 +1276,29 @@ ieee_d2f_bits(hi, lo)
     unsigned long   sign;
     unsigned long   exp;
     unsigned long   mant;
+    unsigned long   rest;
 
     sign = hi & 0x80000000UL;
     exp = (hi >> 20) & 0x7FFUL;
-    /*
-     * 23-bit field: top 20 of the double fraction, plus the high 3 bits
-     * of the low word (see double.asm .Fd2s DoMant).
-     */
-    mant = ((hi & 0xFFFFFUL) << 3) | (lo >> 29);
-
-    if (exp > 1151UL) {
-        /* Overflow -> infinity (exponent 255, zero fraction). */
+    if (exp == 0x7FFUL) {               /* infinity or NaN */
+        if ((hi & 0xFFFFFUL) | lo)
+            return sign | 0x7FC00000UL;
         return sign | 0x7F800000UL;
     }
-    if (exp < 896UL) {
-        /* Underflow -> signed zero. */
-        return sign;
+    /* top 23 of the 52 fraction bits; rest = the 29 bits dropped */
+    mant = ((hi & 0xFFFFFUL) << 3) | ((lo >> 29) & 7UL);
+    rest = lo & 0x1FFFFFFFUL;
+    if (rest > 0x10000000UL || (rest == 0x10000000UL && (mant & 1UL))) {
+        if (++mant == 0x800000UL) {
+            mant = 0;
+            ++exp;
+        }
     }
-    exp = exp - 896UL;  /* excess-1023 -> excess-127 */
-    return sign | (exp << 23) | (mant & 0x7FFFFFUL);
+    if (exp > 1150UL)
+        return sign | 0x7F800000UL;     /* overflow: infinity */
+    if (exp < 897UL)
+        return sign;                    /* underflow: signed zero */
+    return sign | ((exp - 896UL) << 23) | mant;
 }
 
 /*
@@ -1065,15 +1313,13 @@ long
 floatlits(d)
     double          d;
 {
-    double          tmp;
-    unsigned long  *wp;
+    unsigned int    w[2];
     unsigned long   fbits;
-    long           *ip;
+    unsigned int   *ip;
     struct slit    *lp;
 
-    tmp = d;
-    wp = (unsigned long *) &tmp;
-    fbits = ieee_d2f_bits(wp[0], wp[1]);
+    dbl_words(&d, w);
+    fbits = ieee_d2f_bits((unsigned long) w[0], (unsigned long) w[1]);
 
     ++global_flag;
     lp = (struct slit *) xalloc(sizeof(struct slit));
@@ -1082,10 +1328,11 @@ floatlits(d)
     lp->len = sizeof(float);
     lp->next = strtab;
     lp->type = rconst;
+    lp->owned = 0;
     strtab = lp;
     --global_flag;
-    ip = (long *) lp->str;
-    *ip = (long) fbits;
+    ip = (unsigned int *) lp->str;
+    *ip = (unsigned int) fbits;
     return lp->label;
 }
 
@@ -1144,6 +1391,73 @@ remlit(num)
     return (NULL);
 }
 
+/* the literal pool entry for an internal label, or NULL */
+struct slit    *
+pool_entry(lab)
+    long            lab;
+{
+    struct slit    *lp;
+
+    for (lp = strtab; lp != NULL; lp = lp->next)
+        if (lp->label == lab)
+            return lp;
+    return NULL;
+}
+
+/* bytes a pool entry takes in CODE, alignment included */
+long
+pool_bytes(lp)
+    struct slit    *lp;
+{
+    if (lp->type == rconst)
+        return lp->len + 2;     /* CNOP 0,4 */
+    return (lp->len + 2) & ~1L;
+}
+
+/* one pool entry, in CODE */
+static void
+dump_one(lp)
+    struct slit    *lp;
+{
+    char           *cp;
+    int             i, count;
+
+    cseg();
+    nl();
+    /*
+     * Doubles need at least 2-byte alignment for move.l on 68000;
+     * CNOP 0,4 keeps abs.l loads of rconst labels safe.
+     */
+    if (lp->type == rconst) {
+        unsigned int    w[2];
+
+        /* host-format double or float bits: emit big-endian words */
+        fprintf(output, "\tCNOP\t0,4\n");
+        put_label( lp->label );
+        if (lp->len == 8) {
+            dbl_words((double *) (void *) lp->str, w);
+            fprintf(output, "\tDC.l\t%d,%d\n", (int) w[0], (int) w[1]);
+        }
+        else
+            fprintf(output, "\tDC.l\t%d\n",
+                    *(int *) (void *) lp->str);
+        return;
+    }
+    put_label( lp->label );
+    cp = lp->str;
+    count = lp->len;
+    for (i = 0; i < lp->len; i++) {
+        genbyte(*cp++);
+    }
+    if (lp->type == sconst) {
+        ++count;
+        genbyte(0);
+    }
+    if ((count & 1) != 0) {
+        genbyte(0);
+    }
+}
+
 /*
  * Dumps the string literal pool.
  */
@@ -1151,38 +1465,43 @@ remlit(num)
 void
 dumplits()
 {
-    char           *cp;
-    int             i, count;
     int             n;
 
     n = 0;
     while (strtab != NULL) {
         if (++n > 100000)
             break;
-        cseg();
-        nl();
-        /*
-         * Doubles need at least 2-byte alignment for move.l on 68000;
-         * CNOP 0,4 keeps abs.l loads of rconst labels safe.
-         */
-        if (strtab->type == rconst)
-            fprintf(output, "\tCNOP\t0,4\n");
-        put_label( strtab->label );
-        cp = strtab->str;
-        count = strtab->len;
-        for (i = 0; i < strtab->len; i++) {
-            genbyte(*cp++);
-        }
-        if (strtab->type == sconst) {
-            ++count;
-            genbyte(0);
-        }
-        if ((count & 1) != 0) {
-            genbyte(0);
-        }
+        dump_one(strtab);
         strtab = strtab->next;
     }
     nl();
+}
+
+/*
+ * The entries the function just written uses (PeepGen marked them
+ * owned), right after its code: within reach of Ln(PC), and gone with
+ * an unused static function.
+ */
+void
+dump_owned_lits()
+{
+    struct slit   **pp, *lp;
+    int             any;
+
+    any = 0;
+    pp = &strtab;
+    while (*pp != NULL) {
+        lp = *pp;
+        if (lp->owned) {
+            *pp = lp->next;
+            dump_one(lp);
+            any = 1;
+        }
+        else
+            pp = &lp->next;
+    }
+    if (any)
+        nl();
 }
 
 /*
@@ -1206,6 +1525,32 @@ nl()
  *
  * Directs output to the code segment.
  */
+
+/* Section state for output redirected and later replayed (Func.c). */
+int
+seg_get()
+{
+    return (int) curseg;
+}
+
+void
+seg_set(s)
+    int             s;
+{
+    curseg = (enum e_sg) s;
+}
+
+int
+seg_none()
+{
+    return (int) noseg;
+}
+
+int
+seg_code()
+{
+    return (int) codeseg;
+}
 
 void
 cseg()
@@ -1238,6 +1583,27 @@ dseg()
  *
  * Directs output to the BSS (unitialized data) segment.
  */
+
+/* -data=near: __far / __chip variables, addressed absolutely */
+void
+fdseg()
+{
+    if (curseg != fdataseg) {
+        nl();
+        fprintf( output, "\tSECTION\tfar_data,DATA\n" );
+        curseg = fdataseg;
+    }
+}
+
+void
+fbseg()
+{
+    if (curseg != fbssseg) {
+        nl();
+        fprintf( output, "\tSECTION\tfar_bss,BSS\n" );
+        curseg = fbssseg;
+    }
+}
 
 void
 bseg()

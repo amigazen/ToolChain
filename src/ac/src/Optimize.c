@@ -40,25 +40,47 @@ extern struct enode *makenode();
 extern void    *remlit();
 extern void    *getlit();
 extern long     floatlit();
+extern void     dbl_words();
 
 void            fold_const();
+
+/*
+ * The target's long is 32 bits.  A 64-bit host (macOS) must fold and print
+ * constants as the Amiga-hosted compiler does: keep the low 32 bits, signed.
+ * Identity where long is already 32 bits.
+ */
+static long
+icon_wrap32(v)
+    long v;
+{
+    unsigned long   u;
+
+    u = (unsigned long) v & 0xFFFFFFFFUL;
+    if (u & 0x80000000UL)
+        return -(long) (~u & 0xFFFFFFFFUL) - 1L;
+    return (long) u;
+}
 
 static long
 icon_mul(a, b)
     long a, b;
 {
-    return u16_product(a, b);
+    /* Full 32-bit product.  u16_product(256, 1024) is 262144, but
+     * icon16() used to ICON16L that to 0 and accept the fold, so
+     * CORPUS_SIZE (256UL * 1024) became a 0-byte AllocVec.
+     */
+    return safe_lmul(a, b);
 }
 
 /*
  * opt0 icon folding must stay within 16-bit range.  Otherwise ac-self folds
  * 192*2048 into 393216 and emits invalid displacements (393218(A0), -65546(A5)).
+ * Test the real value: ICON16L first made 262144 look like 0 and "fit".
  */
 static int
 icon16(v)
     long v;
 {
-    v = ICON16L(v);
     return v >= -32768L && v <= 32767L;
 }
 
@@ -74,7 +96,30 @@ static int
 icon_fold_result(r)
     long r;
 {
-    return r >= -32768L && r <= 32767L;
+    /*
+     * Any 32-bit value: the address emitters check d16 range themselves
+     * (isshort / d16_ok / make_frame_ref), and callers wrap r to 32 bits
+     * so a 64-bit-long host folds what the Amiga does.  The 16-bit limit
+     * left 64L * 1024 as move.l #1024 / asl.l #6 at run time.
+     */
+    return r == icon_wrap32(r);
+}
+
+/*
+ * A long long icon (size 8) keeps its high half apart: its add/sub/mul/
+ * negate folds stay within 16 bits as before, where both halves agree.
+ */
+static int
+icon_fold_ok(ep, r)
+    struct enode   *ep;
+    long            r;
+{
+    if ((ep->v.p[0] != NULL && ep->v.p[0]->size == 8)
+        || (ep->v.p[1] != NULL && ep->v.p[1]->nodetype == en_icon
+            && ep->v.p[1]->size == 8)
+        || ep->size == 8)
+        return r >= -32768L && r <= 32767L;
+    return icon_fold_result(r);
 }
 
 /* Data/init constant fold: any 32-bit long result is fine. */
@@ -104,16 +149,55 @@ icons_fold_dooper(node)
     ep = *node;
     if (ep->v.p[0]->nodetype != en_icon || ep->v.p[1]->nodetype != en_icon)
         return;
+    if ((ep->v.p[0]->size == 8 || ep->v.p[1]->size == 8)
+        && (ep->nodetype == en_lsh || ep->nodetype == en_rsh
+            || ep->nodetype == en_and || ep->nodetype == en_or
+            || ep->nodetype == en_xor)) {
+        /*
+         * 64-bit operands (1ULL << 3, MBEDTLS_SSL_EXT_MASK(a) | ...):
+         * fold only when the value fits 0..2^31-1, so a 32-bit long host
+         * (SAS/C, self-host) computes the same thing, and keep size 8 so
+         * is_ll_expr still sees a long long (a size-4 icon arm of ?: went
+         * down the double path, .Fl2d, and stored garbage).
+         */
+        long            a0, a1;
+        int             k;
+
+        for (k = 0; k < 2; k++) {
+            struct enode   *op;
+
+            /* a size-8 icon keeps its high half in v.p[1] (llcon_hi) */
+            op = ep->v.p[k];
+            if (op->size == 8 && op->v.p[1] != NULL
+                && (op->v.p[1]->nodetype != en_icon || op->v.p[1]->v.i != 0))
+                return;
+        }
+        a0 = ep->v.p[0]->v.i;
+        a1 = ep->v.p[1]->v.i;
+        if (a0 < 0 || a1 < 0 || a0 > 0x7fffffffL || a1 > 0x7fffffffL)
+            return;
+        if ((ep->nodetype == en_lsh || ep->nodetype == en_rsh) && a1 > 30)
+            return;
+        if (ep->nodetype == en_lsh && (a0 >> (30 - (int) a1)) != 0)
+            return;
+        dooper(node);
+        if ((*node)->nodetype == en_icon) {
+            (*node)->size = 8;
+            (*node)->v.p[1] = NULL;     /* high half 0 */
+            (*node)->signedflag = 0;
+        }
+        return;
+    }
     dataok = 0;
     switch (ep->nodetype) {
     case en_add:
-        r = ICON16L(ep->v.p[0]->v.i) + ICON16L(ep->v.p[1]->v.i);
+        r = icon_wrap32(ep->v.p[0]->v.i + ep->v.p[1]->v.i);
         break;
     case en_sub:
-        r = ICON16L(ep->v.p[0]->v.i) - ICON16L(ep->v.p[1]->v.i);
+        r = icon_wrap32(ep->v.p[0]->v.i - ep->v.p[1]->v.i);
         break;
     case en_mul:
-        r = icon_mul(ep->v.p[0]->v.i, ep->v.p[1]->v.i);
+        r = icon_wrap32(icon_mul(ep->v.p[0]->v.i, ep->v.p[1]->v.i));
         break;
     case en_div:
         r = safe_ldiv(ep->v.p[0]->v.i, ep->v.p[1]->v.i);
@@ -126,9 +210,9 @@ icons_fold_dooper(node)
         dataok = 1;
         break;
     case en_rsh:
-        if (ep->signedflag == 0)
-            r = (long) ((unsigned long) ep->v.p[0]->v.i
-                >> (int) ep->v.p[1]->v.i);
+        if (ep->signedflag == 0)    /* 32-bit, not the host's 64-bit long */
+            r = icon_wrap32((long) (((unsigned long) ep->v.p[0]->v.i
+                & 0xFFFFFFFFUL) >> (int) ep->v.p[1]->v.i));
         else
             r = ep->v.p[0]->v.i >> ep->v.p[1]->v.i;
         dataok = 1;
@@ -152,7 +236,7 @@ icons_fold_dooper(node)
     if (dataok) {
         if (!icon_fold_data(r))
             return;
-    } else if (!icon_fold_result(r))
+    } else if (!icon_fold_ok(ep, r))
         return;
     dooper(node);
 }
@@ -161,28 +245,18 @@ static int
 icons_fold_add(a, b)
     long a, b;
 {
-    long r;
-
-    a = ICON16L(a);
-    b = ICON16L(b);
-    if (!icon16(a) || !icon16(b))
-        return 0;
-    r = a + b;
-    return icon16(r);
+    (void) a;
+    (void) b;
+    return 1;           /* dooper wraps the result to 32 bits */
 }
 
 static int
 icons_fold_sub(a, b)
     long a, b;
 {
-    long r;
-
-    a = ICON16L(a);
-    b = ICON16L(b);
-    if (!icon16(a) || !icon16(b))
-        return 0;
-    r = a - b;
-    return icon16(r);
+    (void) a;
+    (void) b;
+    return 1;           /* dooper wraps the result to 32 bits */
 }
 
 static int
@@ -191,12 +265,10 @@ icons_fold_mul(a, b)
 {
     long r;
 
-    a = ICON16L(a);
-    b = ICON16L(b);
-    if (!icon16(a) || !icon16(b))
-        return 0;
-    r = icon_mul(a, b);
-    return icon16(r);
+    (void) a;
+    (void) b;
+    (void) r;
+    return 1;           /* dooper wraps the result to 32 bits */
 }
 
 int
@@ -205,22 +277,22 @@ fetchdouble(node, result)
     double         *result;
 {
     double         *ptr;
-    long           *rp;
+    int            *rp;
 
     if (result == NULL)
         return (0);
 
     /* No "0.0" literal - two long stores (IEEE +0.0). */
-    rp = (long *) (void *) result;
+    rp = (int *) (void *) result;
     rp[0] = 0;
     rp[1] = 0;
 
     if (node->nodetype == en_d_ref) {
         if (node->v.p[0]->nodetype == en_labcon) {
             if ((ptr = (double *) getlit(node->v.p[0]->v.i)) != NULL) {
-                rp = (long *) (void *) result;
-                rp[0] = ((long *) (void *) ptr)[0];
-                rp[1] = ((long *) (void *) ptr)[1];
+                rp = (int *) (void *) result;
+                rp[0] = ((int *) (void *) ptr)[0];
+                rp[1] = ((int *) (void *) ptr)[1];
                 return (1);
             }
         }
@@ -232,23 +304,26 @@ fetchdouble(node, result)
  * IEEE bit tests for 0 / 1 identities in opt0 - avoids emitting soft-float
  * compares for `d == 0.0` / `d == 1.0` when folding trees.
  */
+/* 1 for +0.0, -1 for -0.0, else 0 */
 static int
-dbl_is_pm0(d)
+dbl_zero(d)
     double         *d;
 {
-    unsigned long  *u;
+    unsigned int    u[2];
 
-    u = (unsigned long *) (void *) d;
-    return ((u[0] & 0x7fffffffUL) == 0UL && u[1] == 0UL);
+    dbl_words(d, u);
+    if ((u[0] & 0x7fffffffUL) != 0UL || u[1] != 0UL)
+        return 0;
+    return (u[0] & 0x80000000UL) ? -1 : 1;
 }
 
 static int
 dbl_is_one(d)
     double         *d;
 {
-    unsigned long  *u;
+    unsigned int    u[2];
 
-    u = (unsigned long *) (void *) d;
+    dbl_words(d, u);
     return (u[0] == 0x3ff00000UL && u[1] == 0UL);
 }
 
@@ -270,8 +345,8 @@ dooper(node)
         {
             long r;
 
-            r = -ep->v.p[0]->v.i;
-            if (!icon_fold_result(r))
+            r = icon_wrap32(-ep->v.p[0]->v.i);
+            if (!icon_fold_ok(ep, r))
                 break;
             ep->nodetype = en_icon;
             ep->v.i = r;
@@ -296,8 +371,8 @@ dooper(node)
         {
             long r;
 
-            r = ep->v.p[0]->v.i + ep->v.p[1]->v.i;
-            if (!icon_fold_result(r))
+            r = icon_wrap32(ep->v.p[0]->v.i + ep->v.p[1]->v.i);
+            if (!icon_fold_ok(ep, r))
                 break;
             ep->nodetype = en_icon;
             ep->v.i = r;
@@ -307,8 +382,8 @@ dooper(node)
         {
             long r;
 
-            r = ep->v.p[0]->v.i - ep->v.p[1]->v.i;
-            if (!icon_fold_result(r))
+            r = icon_wrap32(ep->v.p[0]->v.i - ep->v.p[1]->v.i);
+            if (!icon_fold_ok(ep, r))
                 break;
             ep->nodetype = en_icon;
             ep->v.i = r;
@@ -318,8 +393,8 @@ dooper(node)
         {
             long r;
 
-            r = icon_mul(ep->v.p[0]->v.i, ep->v.p[1]->v.i);
-            if (!icon_fold_result(r))
+            r = icon_wrap32(icon_mul(ep->v.p[0]->v.i, ep->v.p[1]->v.i));
+            if (!icon_fold_ok(ep, r))
                 break;
             ep->nodetype = en_icon;
             ep->v.i = r;
@@ -404,24 +479,37 @@ dooper(node)
         ep->v.i = ep->v.p[0]->v.i || ep->v.p[1]->v.i;
         break;
     case en_lt:
-    case en_ult:
         ep->nodetype = en_icon;
         ep->v.i = ep->v.p[0]->v.i < ep->v.p[1]->v.i;
         break;
     case en_le:
-    case en_ule:
         ep->nodetype = en_icon;
         ep->v.i = ep->v.p[0]->v.i <= ep->v.p[1]->v.i;
         break;
     case en_gt:
-    case en_ugt:
         ep->nodetype = en_icon;
         ep->v.i = ep->v.p[0]->v.i > ep->v.p[1]->v.i;
         break;
     case en_ge:
-    case en_uge:
         ep->nodetype = en_icon;
         ep->v.i = ep->v.p[0]->v.i >= ep->v.p[1]->v.i;
+        break;
+    /* unsigned compares: 32-bit unsigned values (long is 64-bit on hosts) */
+    case en_ult:
+        ep->nodetype = en_icon;
+        ep->v.i = U32(ep->v.p[0]->v.i) < U32(ep->v.p[1]->v.i);
+        break;
+    case en_ule:
+        ep->nodetype = en_icon;
+        ep->v.i = U32(ep->v.p[0]->v.i) <= U32(ep->v.p[1]->v.i);
+        break;
+    case en_ugt:
+        ep->nodetype = en_icon;
+        ep->v.i = U32(ep->v.p[0]->v.i) > U32(ep->v.p[1]->v.i);
+        break;
+    case en_uge:
+        ep->nodetype = en_icon;
+        ep->v.i = U32(ep->v.p[0]->v.i) >= U32(ep->v.p[1]->v.i);
         break;
     case en_eq:
         ep->nodetype = en_icon;
@@ -467,6 +555,8 @@ dooper(node)
         *node = makenode(en_d_ref, ep, NULL);
         break;
     }
+    if ((*node)->nodetype == en_icon)
+        (*node)->v.i = icon_wrap32((*node)->v.i);
 }
 
 int
@@ -527,8 +617,8 @@ ref_double(node)
     if (ep->nodetype != en_fcon) {
         dptr = (double *) remlit(ep->v.p[0]->v.i);
         /* Copy IEEE bits - no soft-float load/store. */
-        ((long *) (void *) &ep->v.f)[0] = ((long *) (void *) dptr)[0];
-        ((long *) (void *) &ep->v.f)[1] = ((long *) (void *) dptr)[1];
+        ((int *) (void *) &ep->v.f)[0] = ((int *) (void *) dptr)[0];
+        ((int *) (void *) &ep->v.f)[1] = ((int *) (void *) dptr)[1];
         ep->nodetype = en_fcon;
     }
 }
@@ -558,14 +648,114 @@ ref2_double(node)
         ep = node->v.p[i];
         if (ep->nodetype != en_fcon) {
             if ((dptr = (double *) remlit(ep->v.p[0]->v.i)) != NULL) {
-                ((long *) (void *) &ep->v.f)[0] =
-                    ((long *) (void *) dptr)[0];
-                ((long *) (void *) &ep->v.f)[1] =
-                    ((long *) (void *) dptr)[1];
+                ((int *) (void *) &ep->v.f)[0] =
+                    ((int *) (void *) dptr)[0];
+                ((int *) (void *) &ep->v.f)[1] =
+                    ((int *) (void *) dptr)[1];
                 ep->nodetype = en_fcon;
             }
         }
     }
+}
+
+/* a genuine 16-bit constant: not a SAS/C sizeof-poisoned value */
+static int
+plain_icon16(ep, pv)
+    struct enode   *ep;
+    long           *pv;
+{
+    if (ep == NULL || ep->nodetype != en_icon || ep->size == 8)
+        return 0;
+    if (!icon16(ep->v.i) || ICON16L(ep->v.i) != ep->v.i)
+        return 0;
+    *pv = ep->v.i;
+    return 1;
+}
+
+/*
+ * (X + c1) + c2 and (X + c1) - c2 -> X + (c1 +/- c2), for X + c1 an en_add
+ * and every constant a plain 16-bit value.  p->a.b through a pointer was
+ * (p + 8) + 4: move.l A3,D0 / addq.l #8,D0 / move.l D0,A0 / 4(A0) where
+ * 12(A3) does.  Only 16-bit sums, so (d16,An) displacements stay legal.
+ */
+static void
+add_reassoc(node)
+    struct enode  **node;
+{
+    struct enode   *ep, *in;
+    long            c1, c2, r;
+
+    ep = *node;
+    if (!plain_icon16(ep->v.p[1], &c2))
+        return;
+    in = ep->v.p[0];
+    if (in == NULL || in->nodetype != en_add)
+        return;
+    if (!plain_icon16(in->v.p[1], &c1))
+        return;
+    r = ep->nodetype == en_sub ? c1 - c2 : c1 + c2;
+    if (!icon16(r))
+        return;
+    ep->nodetype = en_add;
+    ep->v.p[0] = in->v.p[0];
+    ep->v.p[1] = makenode(en_icon, r, NULL);
+    if (r == 0)
+        *node = ep->v.p[0];
+}
+
+/*
+ * a + (x + c) and (x + c) + a -> (a + x) + c: the constant goes outermost,
+ * where the address code makes it a displacement (dst + (base + 16) was
+ * moveq #16,D1 / add.l D1,D0 / add.l _dst,D0 / move.l D0,A0; now
+ * 16(A0,Dn) or lea).  32-bit add is associative mod 2^32.
+ */
+extern int      natural_size();
+
+static int
+size32(ep)
+    struct enode   *ep;
+{
+    return ep->size == 4 || ep->size == 0;
+}
+
+/* a 32-bit value, never one a narrow evaluation could wrap */
+static int
+nat32(ep)
+    struct enode   *ep;
+{
+    return ep != NULL && size32(ep) && natural_size(ep) == 4;
+}
+
+static void
+add_const_out(node)
+    struct enode  **node;
+{
+    struct enode   *ep, *in, *other;
+    long            c;
+
+    ep = *node;
+    /*
+     * Both adds 32-bit (size 4, or 0 before sizes are set) over 32-bit
+     * operands: a narrow add wraps at its own width.
+     */
+    if (ep->nodetype != en_add || !size32(ep))
+        return;
+    in = ep->v.p[1];
+    other = ep->v.p[0];
+    if (in == NULL || in->nodetype != en_add || !size32(in)
+        || !nat32(in->v.p[0]) || !plain_icon16(in->v.p[1], &c)) {
+        in = ep->v.p[0];
+        other = ep->v.p[1];
+        if (in == NULL || in->nodetype != en_add || !size32(in)
+            || !nat32(in->v.p[0]) || !plain_icon16(in->v.p[1], &c))
+            return;
+    }
+    if (other == NULL || other->nodetype == en_icon || !nat32(other))
+        return;
+    ep->v.p[0] = makenode(en_add, other, in->v.p[0]);
+    ep->v.p[0]->size = ep->size;
+    ep->v.p[0]->signedflag = ep->signedflag;
+    ep->v.p[1] = in->v.p[1];
 }
 
 void
@@ -673,7 +863,10 @@ opt0(node)
                 *node = ep->v.p[0];
                 return;
             }
+            add_reassoc(node);
         }
+        else
+            add_const_out(node);
         return;
     case en_mul:
         opt0(&(ep->v.p[0]));
@@ -698,6 +891,8 @@ opt0(node)
                 swap_nodes(ep);
                 ep->v.p[1]->v.i = sc;
                 ep->nodetype = en_lsh;
+                opt0(node);     /* the shift rules: (x + c) << k */
+                return;
             }
         }
         else if (ep->v.p[1]->nodetype == en_icon) {
@@ -714,6 +909,8 @@ opt0(node)
             if (sc != -1) {
                 ep->v.p[1]->v.i = sc;
                 ep->nodetype = en_lsh;
+                opt0(node);     /* the shift rules: (x + c) << k */
+                return;
             }
         }
         break;
@@ -736,12 +933,35 @@ opt0(node)
                 *node = ep->v.p[0];
                 return;
             }
-            if (! Options.MulDiv32) {
-                sc = pwrof2((int) val);
-                if (sc != -1) {
-                    ep->v.p[1]->v.i = sc;
-                    ep->nodetype = en_rsh;
-                }
+            /*
+             * Signed x / 2^k is not x >> k for negative x (C truncates
+             * toward zero): GenCode gen_const_div_ok emits the rounding
+             * fix-up.  en_udiv never reaches this case.
+             */
+        }
+        break;
+    case en_udiv:
+        /*
+         * Unsigned divide: SIZE_MAX / 8 (Mbed TLS) was left as move.l #-1
+         * then lsr.l #3 at run time.  Fold with 32-bit unsigned arithmetic;
+         * a quotient is not an address, so the full 32 bits are fine (as
+         * for shifts and bitwise ops).
+         */
+        opt0(&(ep->v.p[0]));
+        opt0(&(ep->v.p[1]));
+        if (ep->v.p[1]->nodetype == en_icon) {
+            unsigned long   a, b;
+
+            b = (unsigned long) ep->v.p[1]->v.i & 0xFFFFFFFFUL;
+            if (b == 1) {
+                *node = ep->v.p[0];
+                return;
+            }
+            if (b != 0 && ep->v.p[0]->nodetype == en_icon) {
+                a = (unsigned long) ep->v.p[0]->v.i & 0xFFFFFFFFUL;
+                ep->nodetype = en_icon;
+                ep->v.i = icon_wrap32((long) (a / b));
+                return;
             }
         }
         break;
@@ -754,7 +974,8 @@ opt0(node)
                 icons_fold_dooper(node);
                 return;
             }
-            if (! Options.MulDiv32) {
+            /* Only unsigned x % 2^k is x & (2^k - 1). */
+            if (! Options.MulDiv32 && ep->nodetype == en_umod) {
                 sc = pwrof2((int) (ep->v.p[1]->v.i));
                 if (sc != -1) {
                     ep->v.p[1]->v.i = mod_mask(sc);
@@ -772,6 +993,10 @@ opt0(node)
     case en_le:
     case en_gt:
     case en_ge:
+    case en_ult:            /* unsigned compares: PSA_HASH_LENGTH(alg) */
+    case en_ule:            /* under len > ... stayed a runtime ?: chain */
+    case en_ugt:
+    case en_uge:
     case en_eq:
     case en_ne:
     case en_land:
@@ -779,8 +1004,60 @@ opt0(node)
         opt0(&(ep->v.p[0]));
         opt0(&(ep->v.p[1]));
         if (ep->v.p[0]->nodetype == en_icon &&
-            ep->v.p[1]->nodetype == en_icon)
+            ep->v.p[1]->nodetype == en_icon) {
             icons_fold_dooper(node);
+            break;
+        }
+        /*
+         * (x + c) << k -> (x << k) + (c << k), so p[i + 2] indexes with a
+         * displacement (8(A0,D0.l)) instead of addq / asl / add.  Shifts
+         * left distribute over 32-bit addition mod 2^32.  Only for an
+         * 8-bit displacement (GenCode icon_d8): a larger one is better
+         * left as (x + c) indexed with a scale.
+         */
+        if (ep->nodetype == en_lsh && size32(ep)
+            && ep->v.p[1]->nodetype == en_icon
+            && ep->v.p[1]->v.i >= 0 && ep->v.p[1]->v.i <= 3
+            && ep->v.p[0]->nodetype == en_add && size32(ep->v.p[0])) {
+            long            c;
+            struct enode   *in;
+
+            in = ep->v.p[0];
+            if (plain_icon16(in->v.p[1], &c) && nat32(in->v.p[0])
+                && in->v.p[0]->nodetype != en_icon
+                && (c << (int) ep->v.p[1]->v.i) >= -128L
+                && (c << (int) ep->v.p[1]->v.i) <= 119L) {
+                struct enode   *sh;
+
+                sh = makenode(en_lsh, in->v.p[0], ep->v.p[1]);
+                sh->size = ep->size;
+                sh->signedflag = ep->signedflag;
+                ep->nodetype = en_add;
+                ep->v.p[0] = sh;
+                ep->v.p[1] = makenode(en_icon,
+                                      c << (int) ep->v.p[1]->v.i, NULL);
+                break;
+            }
+        }
+        /*
+         * x & 0xFFFFFFFF, x | 0, x ^ 0 are x: the uint32 masks in
+         * crypto code (ROTL, carries) were an and.l #-1 each.  Only
+         * when the operand already has the node's 32-bit size and
+         * signedness.
+         */
+        if (ep->v.p[1]->nodetype == en_icon && ep->size == 4 &&
+            ep->v.p[0]->size == 4 &&
+            ep->v.p[0]->signedflag == ep->signedflag) {
+            unsigned long   m;
+
+            m = (unsigned long) ep->v.p[1]->v.i & 0xFFFFFFFFUL;
+            if ((ep->nodetype == en_and && m == 0xFFFFFFFFUL) ||
+                ((ep->nodetype == en_or || ep->nodetype == en_xor) &&
+                 m == 0)) {
+                *node = ep->v.p[0];
+                return;
+            }
+        }
         break;
     case en_asand:
     case en_asor:
@@ -820,11 +1097,13 @@ opt0(node)
                 *node = ep->v.p[0];
                 return;
             }
-            if (! Options.MulDiv32) {
+            /* Only unsigned x /= 2^k is a (logical) x >>= k. */
+            if (! Options.MulDiv32 && ep->nodetype == en_asudiv) {
                 sc = pwrof2((int) val);
                 if (sc != -1) {
                     ep->v.p[1]->v.i = sc;
                     ep->nodetype = en_asrsh;
+                    ep->signedflag = 0;
                 }
             }
         }
@@ -834,7 +1113,7 @@ opt0(node)
         opt0(&(ep->v.p[0]));
         opt0(&(ep->v.p[1]));
         if (ep->v.p[1]->nodetype == en_icon) {
-            if (! Options.MulDiv32) {
+            if (! Options.MulDiv32 && ep->nodetype == en_asumod) {
                 val = ep->v.p[1]->v.i;
                 sc = pwrof2((int) val);
                 if (sc != -1) {
@@ -870,22 +1149,23 @@ opt0(node)
         if (ep->v.p[0]->nodetype == en_fcon)
             dooper(node);
         break;
+    /*
+     * Only the IEEE-exact identities fold: X + -0, -0 + X, X - +0,
+     * -0 - X (-> -X), X * 1, 1 * X and X / 1.  0 * X, 0 / X and X + +0
+     * do not hold for NaN, infinities or -0.
+     */
     case en_faddd:
         opt0(&(ep->v.p[0]));
         opt0(&(ep->v.p[1]));
-        if (fetchdouble(ep->v.p[0], &dval)) {
-            if (dbl_is_pm0(&dval)) {    /* 0 + X */
-                *node = ep->v.p[1];
-                (void) remlit(ep->v.p[0]->v.p[0]->v.i);
-                return;
-            }
+        if (fetchdouble(ep->v.p[0], &dval) && dbl_zero(&dval) < 0) {
+            *node = ep->v.p[1];         /* -0 + X */
+            (void) remlit(ep->v.p[0]->v.p[0]->v.i);
+            return;
         }
-        if (fetchdouble(ep->v.p[1], &dval)) {
-            if (dbl_is_pm0(&dval)) {    /* X + 0 */
-                *node = ep->v.p[0];
-                (void) remlit(ep->v.p[1]->v.p[0]->v.i);
-                return;
-            }
+        if (fetchdouble(ep->v.p[1], &dval) && dbl_zero(&dval) < 0) {
+            *node = ep->v.p[0];         /* X + -0 */
+            (void) remlit(ep->v.p[1]->v.p[0]->v.i);
+            return;
         }
         ref2_double(ep);
         if (ep->v.p[0]->nodetype == en_fcon && ep->v.p[1]->nodetype == en_fcon)
@@ -894,21 +1174,17 @@ opt0(node)
     case en_fsubd:
         opt0(&(ep->v.p[0]));
         opt0(&(ep->v.p[1]));
-        if (fetchdouble(ep->v.p[0], &dval)) {
-            if (dbl_is_pm0(&dval)) {    /* 0 - X -> -X */
-                (void) remlit(ep->v.p[0]->v.p[0]->v.i);
-                (*node)->v.p[0] = (*node)->v.p[1];
-                (*node)->v.p[1] = NULL;
-                (*node)->nodetype = en_fnegd;
-                return;
-            }
+        if (fetchdouble(ep->v.p[0], &dval) && dbl_zero(&dval) < 0) {
+            (void) remlit(ep->v.p[0]->v.p[0]->v.i);  /* -0 - X -> -X */
+            (*node)->v.p[0] = (*node)->v.p[1];
+            (*node)->v.p[1] = NULL;
+            (*node)->nodetype = en_fnegd;
+            return;
         }
-        if (fetchdouble(ep->v.p[1], &dval)) {
-            if (dbl_is_pm0(&dval)) {    /* X - 0 */
-                *node = ep->v.p[0];
-                (void) remlit(ep->v.p[1]->v.p[0]->v.i);
-                return;
-            }
+        if (fetchdouble(ep->v.p[1], &dval) && dbl_zero(&dval) > 0) {
+            *node = ep->v.p[0];         /* X - +0 */
+            (void) remlit(ep->v.p[1]->v.p[0]->v.i);
+            return;
         }
         ref2_double(ep);
         if (ep->v.p[0]->nodetype == en_fcon && ep->v.p[1]->nodetype == en_fcon)
@@ -917,27 +1193,15 @@ opt0(node)
     case en_fmuld:
         opt0(&(ep->v.p[0]));
         opt0(&(ep->v.p[1]));
-        if (fetchdouble(ep->v.p[0], &dval)) {
-            if (dbl_is_pm0(&dval)) {    /* 0 * X */
-                *node = ep->v.p[0];
-                return;
-            }
-            if (dbl_is_one(&dval)) {    /* 1 * X */
-                *node = ep->v.p[1];
-                (void) remlit(ep->v.p[0]->v.p[0]->v.i);
-                return;
-            }
+        if (fetchdouble(ep->v.p[0], &dval) && dbl_is_one(&dval)) {
+            *node = ep->v.p[1];         /* 1 * X */
+            (void) remlit(ep->v.p[0]->v.p[0]->v.i);
+            return;
         }
-        if (fetchdouble(ep->v.p[1], &dval)) {
-            if (dbl_is_pm0(&dval)) {    /* X * 0 */
-                *node = ep->v.p[1];
-                return;
-            }
-            if (dbl_is_one(&dval)) {    /* X * 1 */
-                *node = ep->v.p[0];
-                (void) remlit(ep->v.p[1]->v.p[0]->v.i);
-                return;
-            }
+        if (fetchdouble(ep->v.p[1], &dval) && dbl_is_one(&dval)) {
+            *node = ep->v.p[0];         /* X * 1 */
+            (void) remlit(ep->v.p[1]->v.p[0]->v.i);
+            return;
         }
         ref2_double(ep);
         if (ep->v.p[0]->nodetype == en_fcon && ep->v.p[1]->nodetype == en_fcon)
@@ -946,18 +1210,10 @@ opt0(node)
     case en_fdivd:
         opt0(&(ep->v.p[0]));
         opt0(&(ep->v.p[1]));
-        if (fetchdouble(ep->v.p[0], &dval)) {
-            if (dbl_is_pm0(&dval)) {    /* 0 / X */
-                *node = ep->v.p[0];
-                return;
-            }
-        }
-        if (fetchdouble(ep->v.p[1], &dval)) {
-            if (dbl_is_one(&dval)) {    /* X / 1 */
-                *node = ep->v.p[0];
-                (void) remlit(ep->v.p[1]->v.p[0]->v.i);
-                return;
-            }
+        if (fetchdouble(ep->v.p[1], &dval) && dbl_is_one(&dval)) {
+            *node = ep->v.p[0];         /* X / 1 */
+            (void) remlit(ep->v.p[1]->v.p[0]->v.i);
+            return;
         }
         ref2_double(ep);
         if (ep->v.p[0]->nodetype == en_fcon && ep->v.p[1]->nodetype == en_fcon)
@@ -987,6 +1243,22 @@ opt0(node)
         ref_double(ep);
         if (ep->v.p[0]->nodetype == en_fcon)
             dooper(node);
+        break;
+    /*
+     * Operators opt0 does not fold itself: still optimize the operands.
+     * Without this nothing under an unsigned multiply was folded --
+     * (T[0] + u) * m indexed T with moveq #0 / asl.l #2 (Mbed TLS
+     * bignum montmul, every limb).  Not the en_ll and en_ull operators:
+     * opt0's folds assume 32-bit operands (SHA-512 broke).
+     */
+    case en_umul:
+    case en_uadd:
+    case en_usub:
+    case en_asuadd:
+    case en_asusub:
+    case en_aseor:
+        opt0(&(ep->v.p[0]));
+        opt0(&(ep->v.p[1]));
         break;
     default:
         break;

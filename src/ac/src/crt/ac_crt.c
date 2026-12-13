@@ -97,9 +97,13 @@ struct Library *SysBase = 0;
 struct Library *DOSBase = 0;
 struct Library *UtilityBase = 0;
 struct Library *CCLibBase = 0;
-struct Library *MathIeeeDoubBasBase = 0;
-struct Library *MathIeeeSingBasBase = 0;
-struct Library *MathIeeeDoubTransBase = 0;
+/*
+ * crt/ac_ieee.lib (ac_ieeedb.s) owns the IEEE bases: each opens its
+ * library on first use and closes it through atexit, so the CRT opens
+ * nothing.  cclib gets the doubbas cell for %e/%f/%g and atof; until the
+ * first call that is a jump table which opens the library itself.
+ */
+extern struct Library *MathIeeeDoubBasBase;
 struct WBStartup *WBenchMsg = 0;
 
 FILE *stdin = 0;
@@ -109,13 +113,6 @@ int errno = 0;
 char *type = 0;
 long blocksize = 0;
 
-/*
- * _math: non-zero asks CRT to open IEEE math libraries for soft-float
- * (FD/FS stubs via math.lib) and cclib %f.  Default 0 is crt/ac_math0.c;
- * float programs define short _math = 1 and omit ac_math0 from the link.
- */
-extern short _math;
-
 /* Function pointers stored as void * (AC rejects void (*f)(void) syntax). */
 void *exit_fcn = 0;
 
@@ -124,9 +121,6 @@ static void *ac_atexit_fn[AC_ATEXIT_MAX];
 static long ac_atexit_n;
 static long ac_atexit_ran;
 static long ac_exiting;
-static short ac_math_opened;
-static short ac_sing_opened;
-static short ac_trans_opened;
 
 /*
  * Set to 1 to print CRT startup breadcrumbs (acdbg: crt ...).
@@ -218,24 +212,6 @@ long code;
 		CCLibBase = 0;
 	}
 
-	if (ac_trans_opened && MathIeeeDoubTransBase != 0) {
-		CloseLibrary(MathIeeeDoubTransBase);
-		MathIeeeDoubTransBase = 0;
-		ac_trans_opened = 0;
-	}
-
-	if (ac_sing_opened && MathIeeeSingBasBase != 0) {
-		CloseLibrary(MathIeeeSingBasBase);
-		MathIeeeSingBasBase = 0;
-		ac_sing_opened = 0;
-	}
-
-	if (ac_math_opened && MathIeeeDoubBasBase != 0) {
-		CloseLibrary(MathIeeeDoubBasBase);
-		MathIeeeDoubBasBase = 0;
-		ac_math_opened = 0;
-	}
-
 	if (UtilityBase != 0) {
 		CloseLibrary(UtilityBase);
 		UtilityBase = 0;
@@ -285,9 +261,6 @@ ac_crt_entry()
 	int rv;
 
 	ac_exiting = 0;
-	ac_math_opened = 0;
-	ac_sing_opened = 0;
-	ac_trans_opened = 0;
 	ac_atexit_n = 0;
 	ac_atexit_ran = 0;
 	rv = 20;
@@ -340,39 +313,6 @@ ac_crt_entry()
 		alen = 0;
 		while (aptr[alen] != '\0')
 			alen++;
-	}
-
-	if (_math) {
-		/*
-		 * Soft-float stubs (.FDadd, .Fd2s, ...) need doubbas;
-		 * .FSadd / .FSmul / .Fs2l need singbas; log/exp need
-		 * doutrans.  Open all three when _math != 0.
-		 */
-		MathIeeeDoubBasBase = OpenLibrary("mathieeedoubbas.library", 0L);
-		if (MathIeeeDoubBasBase == 0) {
-			ac_dos_msg("ac: cannot open mathieeedoubbas.library\n");
-			goto fail;
-		}
-		ac_math_opened = 1;
-
-		MathIeeeSingBasBase = OpenLibrary("mathieeesingbas.library", 0L);
-		if (MathIeeeSingBasBase == 0) {
-			ac_dos_msg("ac: cannot open mathieeesingbas.library\n");
-			goto fail;
-		}
-		ac_sing_opened = 1;
-
-		/*
-		 * log/exp/pow live in doutrans.  math.lib _log tests
-		 * _MathIeeeDoubTransBase; if that cell stays 0, A6 is
-		 * the LVO only and the first log() crashes.
-		 */
-		MathIeeeDoubTransBase = OpenLibrary("mathieeedoubtrans.library", 0L);
-		if (MathIeeeDoubTransBase == 0) {
-			ac_dos_msg("ac: cannot open mathieeedoubtrans.library\n");
-			goto fail;
-		}
-		ac_trans_opened = 1;
 	}
 
 	ac_crt_dbg("acdbg: crt SetupSTDIO\n");

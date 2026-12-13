@@ -55,7 +55,7 @@ extern struct amode *copy_addr();
 extern struct amode *make_delta();
 extern struct snode *makesnode();
 extern SYM     *gsearch();
-extern char    *itoa(), *litlate(), *in_line;
+extern char    *itoa(), *litlate();
 extern char    *xalloc();
 
 void   genstmt();
@@ -117,6 +117,46 @@ make_direct(i)
     char           *i;
 {
     return make_offset(makenode(en_icon, i, NULL));
+}
+
+/*
+ * -data=near: a __saveds function loads A4 with _LinkerDB on entry (A4
+ * is in its movem save mask, so the epilogue restores the caller's).
+ */
+int
+fn_saveds_near()
+{
+    if (!OPT_REF(OPT_OFF_DataNear) || lastfunc == NULL || lastfunc->tp == NULL)
+        return 0;
+    if (lastfunc->tp->qualifiers & QUAL_SAVEDS)
+        return 1;
+    /* struct X * __saveds f(): the keyword lands on the return type */
+    return lastfunc->tp->btp != NULL
+        && (lastfunc->tp->btp->qualifiers & QUAL_SAVEDS) != 0;
+}
+
+void
+gen_load_a4()
+{
+    SYM            *sp;
+    struct amode   *ap;
+
+    sp = gsearch("_LinkerDB");
+    if (sp == NULL) {   /* XREF _LinkerDB, as for the helper calls */
+        ++global_flag;
+        sp = (SYM *) xalloc(SZ_SYM);
+        sp->tp = &stdfunc;
+        sp->name = "_LinkerDB";
+        sp->storage_class = sc_external;
+        sp->storage_type = sc_library;
+        sp->value.i = 1;
+        insert(sp, &gsyms);
+        --global_flag;
+    }
+    ap = (struct amode *) xalloc(sizeof(struct amode));
+    ap->mode = am_direct;
+    ap->offset = makenode(en_intrlab, "_LinkerDB", NULL);
+    gen_code(op_lea, 4, ap, makeareg((enum e_am) 4));
 }
 
 struct amode   *
@@ -186,6 +226,25 @@ gencomment(stmt)
     ap->mode = am_direct;
     ap->offset = stmt->exp;
     gen_code(op_comment, 0, ap, NULL);
+}
+
+/* -g: mark the code that follows as stmt's source line (OutCode) */
+static void
+gendline(stmt)
+    struct snode   *stmt;
+{
+    struct amode   *ap, *ap2;
+
+    ap = (struct amode *) xalloc(sizeof(struct amode));
+    ap->mode = am_direct;
+    ap->offset = makenode(en_icon, (long) stmt->line, NULL);
+    ap2 = NULL;
+    if (stmt->file != NULL) {
+        ap2 = (struct amode *) xalloc(sizeof(struct amode));
+        ap2->mode = am_direct;
+        ap2->offset = makenode(en_comment, stmt->file, NULL);
+    }
+    gen_code(op_dline, 0, ap, ap2);
 }
 
 void
@@ -274,6 +333,25 @@ genwhile(stmt)
     if (determine && !cond) /* Condition is always false */
         return;
 
+    if (Options.Optimize && numlines(stmt->s1) > 0 && !determine) {
+        /* test at the bottom, as gen_for */
+        int             body;
+
+        body = nextlabel++;
+        breaklab = nextlabel++;
+        initstack();
+        gen_code(op_bra, 0, make_label(contlab), NULL);
+        gen_label(body);
+        genstmt(stmt->s1);
+        initstack();
+        gen_label(contlab);
+        truejp(stmt->exp, body);
+        gen_label(breaklab);
+        breaklab = lab2;
+        contlab = lab1;
+        return;
+    }
+
     gen_label(contlab);
 
     if (numlines(stmt->s1) > 0) {   /* has block */
@@ -303,6 +381,7 @@ gen_for(stmt)
     struct snode   *stmt;
 {
     int             old_break, old_cont, exit_label, loop_label, size;
+    int             test_label;
 
     old_break = breaklab;
     old_cont = contlab;
@@ -313,6 +392,35 @@ gen_for(stmt)
     if (stmt->label != NULL) {
         size = natural_size(stmt->label);
         gen_expr(stmt->label, F_ALL | F_NOVALUE | F_FREG, size );
+    }
+    /*
+     * Optimizing: test at the bottom.  The loop is entered by a branch
+     * to the test, so each iteration takes one conditional branch
+     * instead of a test at the top and a bra back (same size).
+     */
+    if (Options.Optimize && stmt->exp != NULL
+        && stmt->exp->nodetype != en_icon) {
+        test_label = nextlabel++;
+        initstack();
+        gen_code(op_bra, 0, make_label(test_label), NULL);
+        gen_label(loop_label);
+        if (numlines(stmt->s1) > 0) {
+            breaklab = exit_label;
+            genstmt(stmt->s1);
+        }
+        initstack();
+        gen_label(contlab);
+        if (stmt->s2 != NULL) {
+            size = natural_size( stmt->s2 );
+            gen_expr(stmt->s2, F_ALL | F_NOVALUE | F_FREG, size );
+        }
+        initstack();
+        gen_label(test_label);
+        truejp(stmt->exp, loop_label);
+        breaklab = old_break;
+        contlab = old_cont;
+        gen_label(exit_label);
+        return;
     }
     gen_label(loop_label);
     initstack();
@@ -455,6 +563,110 @@ call_library(lib_name)
     gen_code(op_jsr, 0, make_intrlab(lib_name), NULL);
 }
 
+/* a case value less its predecessor, as the 32-bit sub.l computes it */
+static long
+case_delta(v, prev)
+    long            v, prev;
+{
+    unsigned long   u;
+
+    u = ((unsigned long) v - (unsigned long) prev) & 0xFFFFFFFFUL;
+    return (u & 0x80000000UL) ? -(long) (~u & 0xFFFFFFFFUL) - 1L : (long) u;
+}
+
+#define CHAIN_MAX 64
+
+/*
+ * Small sparse switch inline, like SAS/C: the cases sorted and the
+ * value in D0 brought down to each in turn,
+ *     tst.l D0 / beq L0 / subq.l #2,D0 / beq L2 / sub.l #98,D0 / beq L100
+ *     bra Ldefault
+ * instead of jsr .cswitch and its 8-byte entries (also a linear search).
+ * Used when no larger; labels as genswitch() gives them.
+ */
+static int
+gen_case_chain(stmt)
+    struct snode   *stmt;
+{
+    long            val[CHAIN_MAX];
+    int             lab[CHAIN_MAX];
+    struct snode   *st, *defcase;
+    int             n, i, j, curlab, deflab;
+    long            prev, d, chain, table, tv;
+    int             tl;
+
+    n = 0;
+    for (st = stmt; numlines(st) > 0; st = st->next)
+        if (st->s2 == NULL && ++n > CHAIN_MAX)
+            return 0;
+    /* the sizes, before any label is given out */
+    chain = 4;          /* bra Ldefault */
+    prev = 0;
+    for (i = 0, st = stmt; numlines(st) > 0; st = st->next) {
+        if (st->s2 != NULL)
+            continue;
+        val[i++] = (long) (int) st->label;
+    }
+    for (i = 1; i < n; i++)     /* insertion sort */
+        for (j = i; j > 0 && val[j - 1] > val[j]; j--) {
+            tv = val[j];
+            val[j] = val[j - 1];
+            val[j - 1] = tv;
+        }
+    for (i = 0; i < n; i++) {
+        d = case_delta(val[i], prev);
+        chain += (d >= -8 && d <= 8) ? 2 + 4 : 6 + 4;
+        prev = val[i];
+    }
+    table = 6 + 8L * n + 8;
+    if (chain > table)
+        return 0;
+
+    /* labels: consecutive empty cases share one (as genswitch) */
+    curlab = nextlabel++;
+    defcase = NULL;
+    n = 0;
+    for (st = stmt; numlines(st) > 0; st = st->next) {
+        if (st->s2 != NULL) {
+            st->label = (long *) curlab;
+            defcase = st;
+        }
+        else {
+            val[n] = (long) (int) st->label;
+            lab[n++] = curlab;
+            st->label = (long *) curlab;
+        }
+        if (numlines(st->s1) > 0 && numlines(st->next) > 0)
+            curlab = nextlabel++;
+    }
+    deflab = defcase != NULL ? (int) (long) defcase->label : breaklab;
+    for (i = 1; i < n; i++)
+        for (j = i; j > 0 && val[j - 1] > val[j]; j--) {
+            tv = val[j];
+            val[j] = val[j - 1];
+            val[j - 1] = tv;
+            tl = lab[j];
+            lab[j] = lab[j - 1];
+            lab[j - 1] = tl;
+        }
+    prev = 0;
+    for (i = 0; i < n; i++) {
+        d = case_delta(val[i], prev);
+        if (d == 0)
+            gen_code(op_tst, 4, makedreg(am_dreg), NULL);
+        else if (d > 0 && d <= 8)
+            gen_code(op_subq, 4, make_immed(d), makedreg(am_dreg));
+        else if (d < 0 && d >= -8)
+            gen_code(op_addq, 4, make_immed(-d), makedreg(am_dreg));
+        else
+            gen_code(op_sub, 4, make_immed(d), makedreg(am_dreg));
+        gen_code(op_beq, 0, make_label(lab[i]), NULL);
+        prev = val[i];
+    }
+    gen_code(op_bra, 0, make_label(deflab), NULL);
+    return 1;
+}
+
 void
 genswitch(stmt)
 
@@ -474,6 +686,9 @@ genswitch(stmt)
     if (ap->preg != am_none)
         gen_code(op_move, 4, ap, makedreg(am_dreg));
     stmt = stmt->s1;
+
+    if (gen_case_chain(stmt))
+        return;
 
     call_library(".cswitch");
 
@@ -572,42 +787,35 @@ gendirswitch(stmt, minval, maxval)
         gen_code(op_move, 4, ap, ap1);
 
     /*
-     * Test for the lower limit
-     */
-
-    gen_code(op_cmp, 4, ap1, make_immed(minval));
-    if (defcase == NULL)
-        gen_code(op_blt, 0, make_label(breaklab), NULL);
-    else
-        gen_code(op_blt, 0, make_label((int) defcase->label), NULL);
-
-    /*
-     * Test for the upper limit
+     * One unsigned bounds test: x - min > max - min also catches x < min.
      */
     if (minval != 0)
         gen_code(op_sub, 4, make_immed(minval), ap1);
     gen_code(op_cmp, 4, ap1, make_immed(maxval - minval));
-
     if (defcase == NULL)
-        gen_code(op_bgt, 0, make_label(breaklab), NULL);
+        gen_code(op_bhi, 0, make_label(breaklab), NULL);
     else
-        gen_code(op_bgt, 0, make_label((int) defcase->label), NULL);
+        gen_code(op_bhi, 0, make_label((int) defcase->label), NULL);
 
     /*
-     * Get the address of the routine to to execute
+     * PC-relative word table (no relocations):
+     *     add.l D0,D0 / move.w tab(PC,D0.l),D0 / jmp tab(PC,D0.w)
+     *     tab: DC.w Lcase-tab, ...
+     * PeepGen fix_word_tables() goes back to DC.l with move.l / jmp (A0)
+     * if the function could be over 32K.
      */
-    gen_code(op_asl, 4, make_immed(2), ap1);
+    gen_code(op_add, 4, ap1, makedreg(am_dreg));
 
-    ap2 = makeareg((enum e_am) 0);
-    ap3 = makeareg((enum e_am) 1);
-    gen_code(op_lea, 0, make_label(tablab), ap2);
-
+    ap2 = makedreg(am_dreg);
     ap2->mode = am_indx2;
-    ap2->sreg = am_dreg;
-    ap2->offset = makenode(en_icon, 0, NULL);
-    gen_code(op_move, 4, ap2, ap3);
+    ap2->preg = (enum e_am) 8;          /* PC, index .l */
+    ap2->sreg = (enum e_am) 0;
+    ap2->scale = 0;
+    ap2->offset = makenode(en_labcon, (long) tablab, NULL);
+    gen_code(op_move, 2, ap2, makedreg(am_dreg));
 
-    ap3->mode = am_ind;
+    ap3 = copy_addr(ap2);
+    ap3->preg = (enum e_am) 9;          /* PC, index .w */
     gen_code(op_jmp, 0, ap3, NULL);
 
     /*
@@ -617,6 +825,8 @@ gendirswitch(stmt, minval, maxval)
     gen_label(tablab);
 
     for (num = minval; num <= maxval; num++) {
+        int             lab;
+
         st3 = NULL;
         for (st2 = stmt->s1; st2 != NULL; st2 = st2->next) {
             if (st2->stype == st_case && st2->s2 == NULL) {
@@ -627,17 +837,18 @@ gendirswitch(stmt, minval, maxval)
             }
         }
         if (st3 != NULL) {
-            gen_code(op_dc, 4, make_label((int) st3->label), NULL);
+            lab = (int) st3->label;
             st3->s2 = (struct snode *) 2;
         }
-        else {
-            if (defcase == NULL)
-                gen_code(op_dc, 4, make_label(breaklab), NULL);
-            else
-                gen_code(op_dc, 4, make_label((int) defcase->label), NULL);
-        }
+        else if (defcase == NULL)
+            lab = breaklab;
+        else
+            lab = (int) defcase->label;
+        ap = make_label(lab);
+        ap->offset = makenode(en_sub, makenode(en_labcon, (long) lab, NULL),
+                              makenode(en_labcon, (long) tablab, NULL));
+        gen_code(op_dc, 2, ap, NULL);
     }
-    gen_code(op_dc, 4, make_direct(0), NULL);
 }
 
 void
@@ -661,6 +872,9 @@ gencase(stmt)
     }
 }
 
+extern int      is_ll_expr();
+extern struct enode *ll_switch_selector();
+
 void
 genxswitch(stmt)
 
@@ -675,6 +889,27 @@ genxswitch(stmt)
 
     oldbreak = breaklab;
     breaklab = nextlabel++;
+
+    if (is_ll_expr(stmt->exp)) {
+        /* 64-bit value: dispatch on a 32-bit selector (see Stmt.c) */
+        long            none;
+        int             used;
+
+        none = 0x7FFFFFFFL;
+        do {
+            used = 0;
+            for (caselab = stmt->s1; caselab != NULL; caselab = caselab->next)
+                if (caselab->stype == st_case && caselab->s2 == NULL
+                    && (long) caselab->label == none) {
+                    used = 1;
+                    none--;
+                    break;
+                }
+        } while (used);
+        initstack();
+        stmt->exp = ll_switch_selector(stmt->exp, stmt->value,
+                                       (long) stmt->label, none);
+    }
 
     numval = 0;
     caselab = stmt->s1;
@@ -697,7 +932,10 @@ genxswitch(stmt)
         caselab = caselab->next;
     }
 
-    if ((maxval - minval) < 4 * numval && (numval > 4))
+    /* unsigned: INT_MIN..INT_MAX cases overflowed int and looped forever */
+    if (numval > 4
+        && (unsigned long) ((unsigned) maxval - (unsigned) minval)
+           < 4UL * (unsigned long) numval)
         gendirswitch(stmt, minval, maxval);
     else
         genswitch(stmt);
@@ -756,13 +994,28 @@ genreturn(stmt)
         gen_code(op_bra, 0, make_label(inline_retlab), NULL);
         return;
     }
+    /*
+     * The epilogue goes at the end of the function, as SAS/C has it: an
+     * early "if (x) return;" is then one branch to it, where an epilogue
+     * at the first return needed a bra back to it from the end.
+     */
+    if (stmt != NULL && Options.Optimize) {
+        if (retlab == -1)
+            retlab = nextlabel++;
+        gen_code(op_bra, 0, make_label(retlab), NULL);
+        return;
+    }
+    if (stmt == NULL && retlab != -1 && Options.Optimize) {
+        gen_label(retlab);
+        retlab = -1;
+    }
     if (retlab == -1) {
         retlab = nextlabel++;
         gen_label(retlab);
 
         if (save_mask != 0)
             gen_code(op_movem, 4, pop, make_mask(save_mask));
-        gen_code(op_unlk, 0, makeareg((enum e_am) Options.Frame), NULL);
+        gen_code(op_unlk, 0, makeareg((enum e_am) frame_areg()), NULL);
 
         if (Options.Stack) {
             if ( fnamelab == -1 ) {
@@ -792,6 +1045,9 @@ genstmt(stmt)
 {
     while (stmt != NULL) {
         initstack();
+        if (Options.Debug && stmt->line > 0 && stmt->stype != st_comment
+            && stmt->stype != st_asm)
+            gendline(stmt);
         switch (stmt->stype) {
         case st_comment:
             if (Options.Annote)
@@ -849,6 +1105,27 @@ genstmt(stmt)
     initstack();
 }
 
+/* any __asm statement: it may address the frame through A5 itself */
+static int
+stmt_has_asm(stmt)
+    struct snode   *stmt;
+{
+    for (; stmt != NULL; stmt = stmt->next) {
+        if (stmt->stype == st_asm)
+            return 1;
+        if (stmt->stype == st_goto || stmt->stype == st_label
+            || stmt->stype == st_comment || stmt->stype == st_stabn
+            || stmt->stype == st_stabs)
+            continue;
+        if (stmt_has_asm(stmt->s1))
+            return 1;
+        if (stmt->stype != st_for && stmt->stype != st_case
+            && stmt->stype != st_switch && stmt_has_asm(stmt->s2))
+            return 1;
+    }
+    return 0;
+}
+
 void
 genfunc(stmt)
 
@@ -862,9 +1139,21 @@ genfunc(stmt)
     struct amode   *ap2;
     struct ocode   *p;
     long            framesz;
+    int             ra_save;
 
     retlab = contlab = breaklab = fnamelab = -1;
     omit_frame = 0;
+    /*
+     * SAS/C never links: locals are addressed from A7 and A5 is one more
+     * register variable.  The frame is written as a placeholder until
+     * PeepGen opt_omit_frame follows the stack depth and turns it into
+     * d(A7), or back into a link A5 when A5 stayed free and that is
+     * shorter (AREG_FRAME until then).  Not with -g (locals described at d(A5)), __asm statements
+     * or stack checking, nor for frames past a 16-bit displacement.
+     */
+    frame_pseudo = Options.Optimize && Options.Frame == 5 && !Options.Debug
+        && !Options.Stack && lc_auto < 30000 && !stmt_has_asm(stmt);
+    dline_reset();      /* -g: each function names its own DEBUGFILE */
     inline_retlab = -1;
     save_mask = 0;
 
@@ -891,9 +1180,15 @@ genfunc(stmt)
         fnamelab = stringlit( lastfunc->name );
         ap2 = make_label( fnamelab );
 
+        /* .entry takes D0/A0: keep __regargs arguments safe around it */
+        ra_save = (lastfunc != NULL && fn_has_regparms(lastfunc));
+        if (ra_save)
+            gen_code(op_movem, 4, make_mask(0x0303L), push);
         gen_code(op_move, 4, ap, makedreg((enum e_am) 0));
         gen_code(op_lea, 4, ap2, makeareg((enum e_am) 0));
         call_library( ".entry" );
+        if (ra_save)
+            gen_code(op_movem, 4, pop, make_mask(0x0303L));
     }
 
     /*
@@ -902,31 +1197,32 @@ genfunc(stmt)
      * double-returning functions could leave putconst with a dead
      * offset and emit the illegal "link A5,#" (seen on floatexpr).
      */
-    gen_code(op_link, 0, makeareg((enum e_am) Options.Frame),
+    gen_code(op_link, 0, makeareg((enum e_am) frame_areg()),
              make_immed(0L));
 
-    /* SAS/C __regargs: copy D0/D1/A0/A1 into the frame slots Func.c reserved. */
-    if (lastfunc != NULL && fn_uses_regargs(lastfunc))
+    /*
+     * SAS/C __regargs: copy D0/D1/A0/A1 into the frame slots Func.c
+     * reserved.  When optimizing, Analyze allocate() does this after its
+     * movem, moving parameters it caches in registers there directly.
+     */
+    if (lastfunc != NULL && fn_has_regparms(lastfunc) && !Options.Optimize)
         gen_regargs_spill(lastfunc);
 
-    /* Handle __saveds functions - save registers that need to be preserved */
-    if (lastfunc->tp->qualifiers & QUAL_SAVEDS) {
-        /* Save registers D2-D7, A2-A7 (standard Amiga calling convention) */
-        gen_code(op_movem, 4, make_immed(0x3F00), makeareg(7)); /* Save D2-D7 */
-        gen_code(op_movem, 4, make_immed(0x3F00), makeareg(7)); /* Save A2-A7 */
+    /*
+     * SAS/C __saveds loads A4 with the small-data base.  Only -data=near
+     * addresses data through A4; otherwise __saveds needs no code.  When
+     * optimizing, Analyze allocate() saves A4 with its movem.
+     */
+    if (!Options.Optimize && fn_saveds_near()) {
+        save_mask = 1 << 12;
+        gen_code(op_movem, 4, make_mask((long) save_mask), push);
+        gen_load_a4();
     }
 
     opt1(stmt);
     genstmt(stmt);
 
     initstack();
-
-    /* Handle __saveds functions - restore registers that were saved */
-    if (lastfunc->tp->qualifiers & QUAL_SAVEDS) {
-        /* Restore registers D2-D7, A2-A7 (standard Amiga calling convention) */
-        gen_code(op_movem, 4, make_immed(0x3F00), makeareg(7)); /* Restore D2-D7 */
-        gen_code(op_movem, 4, make_immed(0x3F00), makeareg(7)); /* Restore A2-A7 */
-    }
 
     genreturn(NULL);
 

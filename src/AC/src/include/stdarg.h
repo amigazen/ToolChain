@@ -18,12 +18,16 @@ typedef char *va_list;
     ((sizeof(type) + 3U) & ~3U)
 
 /*
- * Point ap at the first anonymous argument: align past the end of last.
- * Works when last is a char/short sitting at +2/+3 in a 4-byte slot.
+ * Point ap at the first anonymous argument, just past last's slot.
+ * Relative to &last, not an absolute 4-byte alignment: 680x0 stacks are
+ * only word aligned (a frame such as link A5,#-286 leaves A7 at 2 mod 4),
+ * so the argument slots need not start on a longword boundary.  A
+ * char/short last sits at the high end of its 4-byte slot, so the slot
+ * ends right after it; wider types fill whole slots.
  */
 #define va_start(ap, last) \
-    ((void)((ap) = (char *)((((unsigned long)(char *)&(last)) \
-        + sizeof(last) + 3UL) & ~(unsigned long)3)))
+    ((void)((ap) = (char *)&(last) + (sizeof(last) < 4 ? sizeof(last) \
+        : __VA_SIZE(last))))
 
 /*
  * Fetch type from the current slot, then advance.  Read at the high end

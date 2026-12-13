@@ -86,6 +86,9 @@ int             pp_list_to_text(PPTOKEN *head, char *dst, int dstsz);
 /* #param -> "escaped spelling" (heap string). */
 char           *pp_stringize(PPTOKEN *arg);
 
+/* Join two "..." spellings into one string literal (heap). */
+char           *pp_join_string_lits(char *a, char *b);
+
 /* left##right -> single ident/number token text (heap). */
 char           *pp_paste_text(char *left, char *right);
 

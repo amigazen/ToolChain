@@ -1,15 +1,15 @@
 # AC unit tests
 #
-# Host (Mac/Linux) — from github/TCC/src/ac:
+# Host (Mac/Linux) -- from github/TCC/src/ac:
 #   make test
 #   make -f src/unittest/Makefile check CC=./AC \
 #     DEMODIR=src/unittest OUTDIR=src/unittest/out/host
 #
-# Amiga — from src/:
+# Amiga -- from src/:
 #   make demo-self2          (unittest-self2 alias)
 #   unittest-out/ac-self2/ac_tests
 #
-# Classic Amiga ccx samples (append, hello, …): make classic
+# Classic Amiga ccx samples (append, hello, ...): make classic
 
 CC       ?= ./AC
 ACFLAGS  ?=
@@ -27,6 +27,9 @@ PASS_TESTS = \
 	test_bss_arrays \
 	test_ac_debug_brace \
 	test_param_addr \
+	test_live_param \
+	test_lmath_helper \
+	test_typedef_array \
 	test_fp_assign \
 	test_large_frame \
 	test_line_comments \
@@ -34,15 +37,18 @@ PASS_TESTS = \
 	test_static_assert \
 	test_types_suffixes \
 	test_c89_pp_cond \
+	test_c89_pp_unsigned \
 	test_c89_stringize \
 	test_c89_token_paste \
 	test_c89_typedefs \
 	test_c89_qualifiers \
 	test_calling_conventions \
 	test_sasc_pragmas \
+	test_sasc_bench_compat \
 	test_memory_sections \
 	test_interrupt \
 	test_c23_types \
+	test_posix_types \
 	test_saveds \
 	test_bearssl_patterns \
 	ac_tests
@@ -56,7 +62,8 @@ FRAME_ASM = $(OUTDIR)/test_large_frame.s
 CLASSIC_EXECS = append args date fahr hello null sizeofs Pi Savage Sieve
 
 .PHONY: all check check-pass check-fail check-cli check-bss check-frame \
-	dirs clean help classic classic-clean
+	check-live-param check-lmath-helper check-regargs dirs clean help \
+	classic classic-clean
 
 all: check
 
@@ -68,7 +75,10 @@ help:
 dirs:
 	mkdir -p $(OUTDIR)
 
-check: check-pass check-bss check-frame check-fail check-cli
+LIVE_ASM = $(OUTDIR)/test_live_param.s
+
+check: check-pass check-bss check-frame check-live-param check-lmath-helper \
+	check-fail check-cli check-regargs
 	@echo "--- unittest OK with $(CC) -> $(OUTDIR) ---"
 
 check-pass: dirs $(PASS_ASM)
@@ -85,11 +95,28 @@ check-bss: $(BSS_ASM)
 # Frames >32K: link #0 plus suba.l #size,A7 (not a truncated link #d16).
 check-frame: $(FRAME_ASM)
 	@echo "  check large-frame prologue in test_large_frame.s"
-	@grep -qi 'suba' $(FRAME_ASM) || (echo "FAIL: expected suba for frame >32K"; exit 1)
-	@grep -Eiq 'link[[:space:]]+A[0-7],#0([^0-9]|$)' $(FRAME_ASM) \
-		|| grep -Eiq 'link[[:space:]]+A[0-7],#\+?0([^0-9]|$)' $(FRAME_ASM) \
+	@grep -Eqi '(suba(\.l)?|sub\.l)[[:space:]]+#[0-9]+,A7' $(FRAME_ASM) \
+		|| (echo "FAIL: expected suba/sub.l #N,A7 for frame >32K"; exit 1)
+	@grep -Eiq 'link[[:space:]]+A[0-7],#0([^0-9]|$$)' $(FRAME_ASM) \
+		|| grep -Eiq 'link[[:space:]]+A[0-7],#\+?0([^0-9]|$$)' $(FRAME_ASM) \
 		|| (echo "FAIL: expected link An,#0 for frame >32K"; exit 1)
 	@echo "  ok test_large_frame prologue"
+
+# argc/argv stay on the frame; CSE must not cache 8(A5) in D3-D7.
+check-live-param: $(LIVE_ASM)
+	@echo "  check count_args reloads 8(A5)"
+	@test `grep -c '8(A5)' $(LIVE_ASM)` -ge 2 \
+		|| (echo "FAIL: expected 8(A5) reloads of argc in count_args"; exit 1)
+	@echo "  ok test_live_param 8(A5) reloads"
+
+# Helper jsr must pop TOS into a frame slot before temp_data can spill D0.
+LMATH_ASM = $(OUTDIR)/test_lmath_helper.s
+LMATH_CHECK = $(DEMODIR)/check_lmath_helper.py
+
+check-lmath-helper: $(LMATH_ASM)
+	@echo "  check helper pop after jsr .ldivs/.lmuls"
+	python3 $(LMATH_CHECK) $(LMATH_ASM)
+	@echo "  ok test_lmath_helper helper pops"
 
 $(OUTDIR)/%.s: $(DEMODIR)/%.c
 	@echo "  $(CC) $<"
@@ -124,8 +151,56 @@ check-cli: dirs
 	$(CC) $(QUIET) -c -P 0 -o $(CLI_DIR)/probe_P.s -DCLI_MUST_BE_SET=42 -I$(CLI_INCDIR) $(CLI_PROBE)
 	$(CC) $(QUIET) -c -L ignored -o $(CLI_DIR)/probe_L.s -DCLI_MUST_BE_SET=42 -I$(CLI_INCDIR) $(CLI_PROBE)
 	$(CC) $(QUIET) -c -s -o $(CLI_DIR)/probe_s.s -DCLI_MUST_BE_SET=42 -I$(CLI_INCDIR) $(CLI_PROBE)
+	$(CC) $(QUIET) -c -rr -o $(CLI_DIR)/probe_rr.s $(DEMODIR)/test_parms_modes.c
+	$(CC) $(QUIET) -c -rb -o $(CLI_DIR)/probe_rb.s $(DEMODIR)/test_parms_modes.c
+	$(CC) $(QUIET) -c -parms=register -o $(CLI_DIR)/probe_parmsr.s $(DEMODIR)/test_parms_modes.c
+	$(CC) $(QUIET) -c -parms=both -o $(CLI_DIR)/probe_parmsb.s $(DEMODIR)/test_parms_modes.c
 	- $(CC) -?
 	@echo "--- CLI option smoke OK ---"
+
+# SAS/C @name vs _name, register spills, parms=both stub.
+CCONV_ASM = $(OUTDIR)/test_calling_conventions.s
+PARMS_STACK = $(OUTDIR)/test_parms_modes.s
+PARMS_REG = $(OUTDIR)/test_parms_register.s
+PARMS_BOTH = $(OUTDIR)/test_parms_both.s
+
+check-regargs: $(CCONV_ASM)
+	@echo "  check SAS/C __regargs @name / __stdargs _name"
+	@grep -q 'XDEF[[:space:]]*@regargs_func' $(CCONV_ASM) \
+		|| (echo "FAIL: expected XDEF @regargs_func"; exit 1)
+	@grep -q 'XDEF[[:space:]]*_stdargs_func' $(CCONV_ASM) \
+		|| (echo "FAIL: expected XDEF _stdargs_func"; exit 1)
+	@grep -q 'XDEF[[:space:]]*_main' $(CCONV_ASM) \
+		|| (echo "FAIL: expected XDEF _main"; exit 1)
+	@if grep -q 'XDEF[[:space:]]*@main' $(CCONV_ASM); then \
+		echo "FAIL: main must stay _main"; exit 1; \
+	fi
+	@echo "  $(CC) test_parms_modes.c (stack / register / both)"
+	$(CC) $(ACFLAGS) $(QUIET) -c -o $(PARMS_STACK) $(DEMODIR)/test_parms_modes.c
+	$(CC) $(ACFLAGS) $(QUIET) -c -parms=register -o $(PARMS_REG) $(DEMODIR)/test_parms_modes.c
+	$(CC) $(ACFLAGS) $(QUIET) -c -parms=both -o $(PARMS_BOTH) $(DEMODIR)/test_parms_modes.c
+	@grep -q 'XDEF[[:space:]]*_add' $(PARMS_STACK) \
+		|| (echo "FAIL: default add should be _add"; exit 1)
+	@grep -q 'XDEF[[:space:]]*@mul' $(PARMS_STACK) \
+		|| (echo "FAIL: __regargs mul should be @mul"; exit 1)
+	@grep -q 'XDEF[[:space:]]*@add' $(PARMS_REG) \
+		|| (echo "FAIL: parms=register add should be @add"; exit 1)
+	@grep -q 'XDEF[[:space:]]*_sub' $(PARMS_REG) \
+		|| (echo "FAIL: __stdargs sub should stay _sub"; exit 1)
+	@grep -q 'XDEF[[:space:]]*_main' $(PARMS_REG) \
+		|| (echo "FAIL: main stays _main under parms=register"; exit 1)
+	@if grep -q 'XDEF[[:space:]]*@main' $(PARMS_REG); then \
+		echo "FAIL: @main must not be emitted"; exit 1; \
+	fi
+	@grep -q 'XDEF[[:space:]]*@add' $(PARMS_BOTH) \
+		|| (echo "FAIL: parms=both should XDEF @add"; exit 1)
+	@grep -q 'XDEF[[:space:]]*_add' $(PARMS_BOTH) \
+		|| (echo "FAIL: parms=both should XDEF _add stub"; exit 1)
+	@grep -q '^_add:' $(PARMS_BOTH) \
+		|| (echo "FAIL: parms=both missing _add stub label"; exit 1)
+	@grep -q '^@add:' $(PARMS_BOTH) \
+		|| (echo "FAIL: parms=both missing @add body label"; exit 1)
+	@echo "  ok SAS/C register-argument names"
 
 # Legacy Amiga ccx sample programs (run on Amiga with ccx in PATH).
 classic: $(CLASSIC_EXECS)

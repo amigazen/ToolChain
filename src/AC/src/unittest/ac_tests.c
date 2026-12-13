@@ -15,12 +15,11 @@
  * Exit status: 0 if all PASS, 1 if any FAIL.
  *
  * Large-frame tests need ~64K stack (default CLI stack is far too small).
- * Soft-float: set _math so CRT opens mathieeedoubbas into the base the
- * stubs read (avoids math.lib .FDopen / split-base hang).
+ * Soft-float: crt/ac_ieee.lib opens the IEEE libraries on first use.
  */
 static const char *ac_tests_stack_cookie = "$STACK: 65536";
 
-/* CRT opens IEEE libs before main (see crt/ac_crt.c). */
+/* Unused since crt/ac_ieee.lib; kept for old CRTs that still read it. */
 short _math = 1;
 
 alignas(4) char g_pad;
@@ -33,7 +32,9 @@ static_assert(1'000 == 1000, "digit separator");
 
 int printf();
 
+#include <math.h>
 #include <stdarg.h>
+#include <string.h>
 
 static int n_pass;
 static int n_fail;
@@ -415,6 +416,21 @@ struct c89_rect {
     struct c89_point br;
 };
 
+/* 24 bytes: gen_massign uses dbra once sizeof >= 16. */
+struct c89_blob {
+    long a;
+    long b;
+    long c;
+    long d;
+    long e;
+    long f;
+};
+
+struct c89_box {
+    struct c89_blob rec;
+    long canary;
+};
+
 union c89_num {
     long l;
     char bytes[4];
@@ -715,6 +731,8 @@ test_c89_expr()
     int a;
     int b;
     int n;
+    unsigned long ua;
+    unsigned long ub;
 
     a = 0;
     b = 1;
@@ -755,6 +773,426 @@ test_c89_expr()
     expect_long("c89/expr/or_assign", (long) a, 11L);
     a ^= 0x1;
     expect_long("c89/expr/xor_assign", (long) a, 10L);
+
+    /*
+     * 68000 divu is 32/16; 1000000/3 must not overflow (guru).
+     */
+    expect_long("c89/expr/udiv32", 1000000L / 3L, 333333L);
+    expect_long("c89/expr/umod32", 1000000L % 10L, 0L);
+    expect_long("c89/expr/sdiv32", (-1000000L) / 3L, -333333L);
+    ua = 0x10000UL;
+    ub = ua * ua;
+    expect_long("c89/expr/umul32_wrap", (long) ub, 0L);
+    ua = 2654435761UL;
+    ub = ua * 2UL;
+    expect_long("c89/expr/umul32_knuth", (long) ub, (long) 0x3C6EF362UL);
+    n = 3;
+    ua = 2654435761UL;
+    ub = (unsigned long) n * ua;
+    expect_long("c89/expr/umul32_hash8", (long) ub, (long) 0xDAA66D13UL);
+    {
+        int y;
+        int dy;
+        int t;
+
+        y = 10;
+        dy = y - 3;
+        t = y * 255;
+        expect_long("c89/expr/mul_255_live", (long) t, 2550L);
+        expect_long("c89/expr/mul_255_dy", (long) dy, 7L);
+        t = y * 256;
+        expect_long("c89/expr/mul_256_shift", (long) t, 2560L);
+        t = 2550 / 255;
+        expect_long("c89/expr/div_255", (long) t, 10L);
+        t = 65535 / 255;
+        expect_long("c89/expr/div_255_65535", (long) t, 257L);
+        t = 254 / 255;
+        expect_long("c89/expr/div_255_254", (long) t, 0L);
+        t = 16 / 4;
+        expect_long("c89/expr/div_pow2", (long) t, 4L);
+        t = 15 % 4;
+        expect_long("c89/expr/mod_pow2", (long) t, 3L);
+        t = 1000 % 255;
+        expect_long("c89/expr/mod_255", (long) t, 235L);
+    }
+}
+
+static void
+test_c89_struct_copy()
+{
+    struct c89_box src;
+    struct c89_box dst;
+
+    src.rec.a = 1L;
+    src.rec.b = 2L;
+    src.rec.c = 3L;
+    src.rec.d = 4L;
+    src.rec.e = 5L;
+    src.rec.f = 6L;
+    src.canary = 0x5A5A5A5AL;
+    dst.rec.a = 0L;
+    dst.rec.b = 0L;
+    dst.rec.c = 0L;
+    dst.rec.d = 0L;
+    dst.rec.e = 0L;
+    dst.rec.f = 0L;
+    dst.canary = 0xA5A5A5A5L;
+    dst.rec = src.rec;
+    expect_long("c89/expr/struct_copy_a", dst.rec.a, 1L);
+    expect_long("c89/expr/struct_copy_f", dst.rec.f, 6L);
+    expect_long("c89/expr/struct_copy_canary", dst.canary, 0xA5A5A5A5L);
+}
+
+static void
+test_c89_log()
+{
+    double d;
+    long n;
+
+    d = log(1.0);
+    expect_long("c89/math/log1", (long) (d + 0.5), 0L);
+    d = log((double) 1000L);
+    n = (long) (exp(d) + 0.5);
+    expect_long("c89/math/log_exp_1000", n, 1000L);
+}
+
+/*
+ * Benchwork backdrop / memcpy algorithms on a 32x24 frame.  Integer
+ * / and % truncate toward zero (C89), so ridge interpolation with
+ * b < a is 0, not Python floor (-1).  Not timed.
+ */
+static const unsigned char bd_bayer[4][4] = {
+    { 0,  8,  2, 10},
+    {12,  4, 14,  6},
+    { 3, 11,  1,  9},
+    {15,  7, 13,  5},
+};
+
+static int
+bd_hash8(i)
+    int i;
+{
+    unsigned int u;
+
+    u = (unsigned int) i * 2654435761U;
+    return (int) ((u >> 13) & 0xFF);
+}
+
+static int
+bd_ridge(x, seed, amp, base, step)
+    int x;
+    int seed;
+    int amp;
+    int base;
+    int step;
+{
+    int i;
+    int f;
+    int a;
+    int b;
+
+    i = x / step;
+    f = x % step;
+    a = bd_hash8(i + seed) * amp / 255;
+    b = bd_hash8(i + 1 + seed) * amp / 255;
+    return base - (a + (b - a) * f / step);
+}
+
+static int
+bd_clamp8(v)
+    int v;
+{
+    if (v < 0)
+        return 0;
+    if (v > 255)
+        return 255;
+    return v;
+}
+
+static int
+bd_pen_of(r, g, b)
+    int r;
+    int g;
+    int b;
+{
+    int pen;
+
+    pen = (bd_clamp8(r) >> 5) | ((bd_clamp8(g) >> 5) << 3)
+        | ((bd_clamp8(b) >> 6) << 6);
+    if (pen < 6)
+        return pen | 0x40;
+    return pen;
+}
+
+static unsigned long
+bd_checksum(seed, data, len)
+    unsigned long seed;
+    unsigned char *data;
+    unsigned long len;
+{
+    unsigned long h;
+    unsigned long i;
+
+    h = seed ? seed : 2166136261UL;
+    for (i = 0; i < len; i++)
+        h = (h ^ (unsigned long) data[i]) * 16777619UL;
+    return h;
+}
+
+static void
+bd_color(x, y, w, h, pr, pg, pb)
+    int x;
+    int y;
+    int w;
+    int h;
+    int *pr;
+    int *pg;
+    int *pb;
+{
+    int horizon;
+    int sun_x;
+    int sun_y;
+    int sun_r;
+    int boat_x;
+    int boat_y;
+    int boat_w;
+    int boat_h;
+    int dx;
+    int dy;
+    int r;
+    int g;
+    int b;
+    int t;
+    int rip;
+
+    horizon = h * 3 / 5;
+    sun_x = w * 7 / 10;
+    sun_y = h * 7 / 25;
+    sun_r = h / 7;
+    boat_x = w / 4;
+    boat_y = horizon + h / 5;
+    boat_w = w / 6;
+    boat_h = h / 12;
+    dx = x - sun_x;
+    dy = y - sun_y;
+    if (y < horizon) {
+        t = y * 255 / horizon;
+        r = 40 + t * 200 / 255;
+        g = 60 + t * 120 / 255;
+        b = 150 - t * 100 / 255;
+        if (dx * dx + dy * dy < sun_r * sun_r) {
+            r = 255;
+            g = 230;
+            b = 120;
+        }
+    } else {
+        t = (y - horizon) * 255 / (h - horizon);
+        rip = ((x + bd_hash8(y) / 8) / 3 & 7) * 5;
+        r = 120 - t * 80 / 255 + rip;
+        g = 90 - t * 60 / 255 + rip;
+        b = 110 + t * 40 / 255 + rip;
+        if (x > sun_x - sun_r / 2 + bd_hash8(y * 3) / 16 - 8
+            && x < sun_x + sun_r / 2 + bd_hash8(y * 3) / 16 - 8) {
+            r += 90;
+            g += 70;
+        }
+    }
+    if (y > bd_ridge(x, 11, h / 5, horizon, w / 10) && y < horizon) {
+        r = 90;
+        g = 70;
+        b = 90;
+    }
+    if (y > bd_ridge(x, 77, h / 8, horizon, w / 16) && y < horizon) {
+        r = 45;
+        g = 40;
+        b = 55;
+    }
+    if (y >= boat_y && y < boat_y + boat_h
+        && x >= boat_x + (y - boat_y)
+        && x < boat_x + boat_w - (y - boat_y)) {
+        r = 30;
+        g = 20;
+        b = 25;
+    }
+    if (x >= boat_x + boat_w / 2 && x < boat_x + boat_w / 2 + 2
+        && y < boat_y && y > boat_y - boat_h * 3) {
+        r = 20;
+        g = 20;
+        b = 20;
+    }
+    if (y < boat_y && y > boat_y - boat_h * 3
+        && x > boat_x + boat_w / 2 + 2
+        && x < boat_x + boat_w / 2 + 2
+            + (y - (boat_y - boat_h * 3)) / 2) {
+        r = 230;
+        g = 225;
+        b = 210;
+    }
+    *pr = r;
+    *pg = g;
+    *pb = b;
+}
+
+static void
+bd_render(px, w, h, truecolor)
+    unsigned char *px;
+    int w;
+    int h;
+    int truecolor;
+{
+    int x;
+    int y;
+    int d;
+    int r;
+    int g;
+    int b;
+    int p;
+
+    for (y = 0; y < h; y++) {
+        for (x = 0; x < w; x++) {
+            d = (bd_bayer[y & 3][x & 3] - 8) * 3;
+            bd_color(x, y, w, h, &r, &g, &b);
+            if (truecolor) {
+                p = (y * w + x) * 3;
+                px[p] = (unsigned char) bd_clamp8(r + d);
+                px[p + 1] = (unsigned char) bd_clamp8(g + d);
+                px[p + 2] = (unsigned char) bd_clamp8(b + d);
+            } else
+                px[y * w + x] =
+                    (unsigned char) bd_pen_of(r + d, g + d, b + d);
+        }
+    }
+}
+
+static void
+test_backdrop_algo()
+{
+    static unsigned char tc[32 * 24 * 3];
+    static unsigned char p8[32 * 24];
+    unsigned long sum;
+    int i;
+
+    expect_long("algo/hash8/0", (long) bd_hash8(0), 0L);
+    expect_long("algo/hash8/1", (long) bd_hash8(1), 187L);
+    expect_long("algo/hash8/2", (long) bd_hash8(2), 119L);
+    expect_long("algo/hash8/3", (long) bd_hash8(3), 51L);
+    expect_long("algo/hash8/11", (long) bd_hash8(11), 17L);
+    expect_long("algo/hash8/77", (long) bd_hash8(77), 124L);
+    expect_long("algo/hash8/y3_1", (long) bd_hash8(3), 51L);
+
+    /* 320x240 bench constants: horizon=144, amp h/5=48, step w/10=32. */
+    expect_long("algo/ridge/0",
+                (long) bd_ridge(0, 11, 48, 144, 32), 141L);
+    expect_long("algo/ridge/1",
+                (long) bd_ridge(1, 11, 48, 144, 32), 140L);
+    expect_long("algo/ridge/16",
+                (long) bd_ridge(16, 11, 48, 144, 32), 124L);
+    expect_long("algo/ridge/32",
+                (long) bd_ridge(32, 11, 48, 144, 32), 106L);
+    expect_long("algo/ridge/160",
+                (long) bd_ridge(160, 77, 30, 144, 20), 134L);
+
+    expect_long("algo/clamp8/neg", (long) bd_clamp8(-5), 0L);
+    expect_long("algo/clamp8/255", (long) bd_clamp8(255), 255L);
+    expect_long("algo/clamp8/256", (long) bd_clamp8(256), 255L);
+    expect_long("algo/pen_of/sky", (long) bd_pen_of(40, 60, 150), 137L);
+    expect_long("algo/pen_of/sun", (long) bd_pen_of(255, 230, 120), 127L);
+    expect_long("algo/pen_of/black", (long) bd_pen_of(0, 0, 0), 64L);
+    expect_long("algo/dither/00",
+                (long) ((bd_bayer[0][0] - 8) * 3), -24L);
+    expect_long("algo/sky_t/5", (long) (5 * 255 / 14), 91L);
+    expect_long("algo/sky_r/5", (long) (40 + 91 * 200 / 255), 111L);
+
+    /*
+     * Folded sky_r/5 does not keep 40 in a D-reg across .lmuls.
+     * 32x24 ridge uses amp 4 / step 3, not the 320x240 literals.
+     */
+    i = 91;
+    expect_long("algo/sky_r/live", (long) (40 + i * 200 / 255), 111L);
+    expect_long("algo/ridge/32x24_0",
+                (long) bd_ridge(0, 11, 4, 14, 3), 14L);
+    expect_long("algo/ridge/32x24_1",
+                (long) bd_ridge(1, 11, 4, 14, 3), 13L);
+    /* (2-3)*1/3 is 0 toward zero; floor would be -1 and ridge 12. */
+    expect_long("algo/ridge/32x24_4",
+                (long) bd_ridge(4, 11, 4, 14, 3), 11L);
+
+    {
+        static unsigned char seq[8];
+        int             k;
+
+        for (k = 0; k < 8; k++)
+            seq[k] = (unsigned char) (k + 1);
+        expect_long("algo/fnv/seq8",
+                    (long) bd_checksum(0UL, seq, 8UL), 671377293L);
+    }
+
+    bd_render(tc, 32, 24, 1);
+    expect_long("algo/pix/r00", (long) tc[0], 16L);
+    expect_long("algo/pix/g00", (long) tc[1], 36L);
+    expect_long("algo/pix/b00", (long) tc[2], 126L);
+    expect_long("algo/pix/r10", (long) tc[96], 66L);
+    expect_long("algo/pix/g10", (long) tc[97], 80L);
+    expect_long("algo/pix/b10", (long) tc[98], 155L);
+    expect_long("algo/pix/r50", (long) tc[480], 123L);
+    expect_long("algo/pix/g50", (long) tc[481], 114L);
+    expect_long("algo/pix/b50", (long) tc[482], 127L);
+    expect_long("algo/pix/r_last", (long) tc[2301], 55L);
+    expect_long("algo/pix/r01", (long) tc[3], 40L);
+    expect_long("algo/pix/b01", (long) tc[5], 150L);
+    expect_long("algo/pix/r_sun", (long) tc[642], 234L);
+    expect_long("algo/fnv/tc8",
+                (long) bd_checksum(0UL, tc, 8UL), 1183585041L);
+    {
+        static unsigned char pat[256];
+        int             k;
+
+        for (k = 0; k < 256; k++)
+            pat[k] = (unsigned char) k;
+        expect_long("algo/fnv/pat256",
+                    (long) bd_checksum(0UL, pat, 256UL),
+                    (long) 0x90a458c5UL);
+    }
+    expect_long("algo/fnv/tc_only",
+                (long) bd_checksum(0UL, tc, 2304UL), (long) 0xf188acf1UL);
+    bd_render(p8, 32, 24, 0);
+    expect_long("algo/pix/r00_still", (long) tc[0], 16L);
+    expect_long("algo/pen/p8_00", (long) p8[0], 72L);
+    expect_long("algo/pen/p8_last", (long) p8[767], 137L);
+    expect_long("algo/fnv/p8_only",
+                (long) bd_checksum(0UL, p8, 768UL), (long) 0x4813c9b6UL);
+    sum = bd_checksum(0UL, tc, 32UL * 24UL * 3UL);
+    sum = bd_checksum(sum, p8, 32UL * 24UL);
+    expect_long("algo/backdrop/32x24", (long) sum, (long) 0x1e0ed52aUL);
+
+    /* 16-bit mulu of 0x9E3779B1 used only 0x79B1; hash8(1) is 187, not 3. */
+    i = 1;
+    expect_long("algo/hash8/not_mulu16",
+                (long) ((((unsigned) i * 0x79B1U) >> 13) & 0xFF), 3L);
+    expect_true("algo/hash8/uses_32bit_mul", bd_hash8(i) != 3);
+}
+
+static void
+test_mem_algo()
+{
+    unsigned char a[16];
+    unsigned char b[16];
+    int i;
+
+    for (i = 0; i < 16; i++)
+        a[i] = (unsigned char) (i + 1);
+    memcpy(b, a, 16);
+    expect_long("algo/memcpy/15", (long) b[15], 16L);
+    expect_long("algo/memcpy/0", (long) b[0], 1L);
+    memmove(a + 1, a, 5);
+    expect_long("algo/memmove/overlap1", (long) a[0], 1L);
+    expect_long("algo/memmove/overlap2", (long) a[1], 1L);
+    expect_long("algo/memmove/overlap3", (long) a[5], 5L);
+    expect_long("algo/memmove/overlap4", (long) a[6], 7L);
+    memcpy(a, b, 16);
+    memmove(a, a + 2, 4);
+    expect_long("algo/memmove/left0", (long) a[0], 3L);
+    expect_long("algo/memmove/left3", (long) a[3], 6L);
 }
 
 static void
@@ -1260,6 +1698,7 @@ test_bearssl_regress()
     /* 32-bit const fold: shifts/OR must not be clipped to 16-bit icons. */
     expect_long("bearssl/fold/shl_15", (long) (1L << 15), 32768L);
     expect_long("bearssl/fold/shl_20", (long) (1L << 20), 1048576L);
+    expect_long("fold/corpus_size", (long) (256UL * 1024), 262144L);
     hd = BR_HASHDESC(6, 32, 32, 64);
     expect_long("bearssl/fold/hashdesc_lo", (long) (hd & 0xFFFFUL),
                 (long) (6UL | (32UL << 8)));
@@ -1391,6 +1830,8 @@ test_compile_only_notes()
     dejagnu_untested("compile/test_c99_pp.c");
     dejagnu_untested("compile/test_bearssl_patterns.c");
     dejagnu_untested("compile/test_sasc_compiler_specific.c");
+    dejagnu_untested("compile/test_sasc_bench_compat.c");
+    dejagnu_untested("compile/test_posix_types.c");
 }
 
 static void
@@ -1450,6 +1891,10 @@ main(void)
     test_c89_goto();
     test_c89_loop();
     test_c89_expr();
+    test_c89_struct_copy();
+    test_c89_log();
+    test_backdrop_algo();
+    test_mem_algo();
     test_c89_ptr();
     test_c89_cast();
     test_c89_string();

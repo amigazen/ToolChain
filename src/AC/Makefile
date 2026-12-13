@@ -1,4 +1,4 @@
-# AC 4.0 compiler build (GNU Make 3.81+ / 4.x)
+# AC 4.1 compiler build (GNU Make 3.81+ / 4.x)
 #
 # Run GNU make from THIS directory (github/TCC/src/ac), not from src/.
 #
@@ -56,7 +56,8 @@ HOST_CFLAGS ?= -std=gnu89 -Wall -Wno-deprecated-non-prototype \
 AMIGA_CFLAGS = -I$(SRCDIR) -I$(INCDIR)
 
 # Flags for AC compiling its own sources (m68k assembly output).
-BOOT_CFLAGS  = -Isrc/compinc -Isrc/include -Isrc
+# -code=far (SAS/C code=far): GenCode's code is over 32K, past bsr.w range.
+BOOT_CFLAGS  = -Isrc/compinc -Isrc/include -Isrc -code=far
 ifeq ($(SDKROOT),)
 BOOT_DEFS    =
 else
@@ -90,6 +91,7 @@ CSOURCES = \
 	PreComp.c \
 	PreProc.c \
 	PpToken.c \
+	RegArgs.c \
 	Register.c \
 	SearchKW.c \
 	Stmt.c \
@@ -101,7 +103,7 @@ AMIGA_OBJECTS = $(CSOURCES:%.c=$(AMIGA_OBJDIR)/%.o)
 BOOT_ASM = $(CSOURCES:%.c=$(BOOTDIR)/%.s)
 BOOT_ASM_GEN2 = $(CSOURCES:%.c=$(BOOTDIR)/gen2/%.s)
 
-.PHONY: all mac amiga clean test test-demo test-unittest test-demo-suite test-feature bootstrap bootstrap-report bootstrap-self selfhost check-bootstrap check-selfhost validate-asm validate-selfhost test-bearssl test-ndk
+.PHONY: all mac amiga clean test test-exec host-tools check-ascii test-demo test-unittest test-demo-suite test-feature bootstrap bootstrap-report bootstrap-self selfhost check-bootstrap check-selfhost validate-asm validate-selfhost test-bearssl test-ndk
 
 all: mac
 
@@ -121,13 +123,58 @@ $(OBJDIR):
 $(AMIGA_OBJDIR):
 	mkdir -p $(AMIGA_OBJDIR)
 
-$(OBJDIR)/%.o: $(SRCDIR)/%.c | $(OBJDIR)
+# Every unit includes the compiler headers (struct layouts such as Expr.h's
+# ac_inline are shared with CGlbDef.c): rebuild all when one changes.
+AC_HEADERS = $(wildcard $(SRCDIR)/*.h)
+
+$(OBJDIR)/%.o: $(SRCDIR)/%.c $(AC_HEADERS) | $(OBJDIR)
 	$(HOST_CC) $(HOST_CFLAGS) -c -o $@ $<
 
 $(AMIGA_OBJDIR)/%.o: $(SRCDIR)/%.c | $(AMIGA_OBJDIR)
 	$(AMIGA_CC) $(AMIGA_CFLAGS) -c -o $@ $<
 
-test: mac test-unittest
+test: check-ascii mac test-unittest
+
+# Execution tests: AC output assembled by the a68k-amiga assembler (4.x)
+# and run on the Musashi 680x0 core (tools/m68krun), checked against
+# Python reference results for 68000 and 68020 code; add --cycles to
+# scripts/m68k_exec.py for per-function cycle counts.
+A68K_SRC    ?= ../../../a68k-amiga/src
+MUSASHI_DIR ?= ../../../../../Redox/Musashi
+ALINK_SRC   ?= ../alink
+HOST_TOOLS   = $(OBJDIR)/host-tools
+
+host-tools: $(HOST_TOOLS)/A68k $(HOST_TOOLS)/m68krun $(HOST_TOOLS)/alink
+
+$(HOST_TOOLS)/A68k $(HOST_TOOLS)/m68krun $(HOST_TOOLS)/alink: \
+		scripts/build_host_tools.sh tools/m68krun/m68krun.c \
+		tools/m68krun/m68krun_conf.h $(wildcard $(ALINK_SRC)/*.c $(ALINK_SRC)/*.h)
+	sh scripts/build_host_tools.sh $(HOST_TOOLS) $(A68K_SRC) $(MUSASHI_DIR) $(HOST_CC) $(abspath $(ALINK_SRC))
+
+# The second pair links each test with alink (ADDSYM) and runs the load
+# file, so the host build of alink is checked end to end as well.
+test-exec: mac host-tools
+	python3 scripts/m68k_exec.py --cpu 68000
+	python3 scripts/m68k_exec.py --cpu 68020
+	python3 scripts/m68k_exec.py --cpu 68000 --link
+	python3 scripts/m68k_exec.py --cpu 68020 --link
+	python3 scripts/m68k_exec.py --cpu 68000 --file exec_float.c -- -math=stub
+	python3 scripts/m68k_exec.py --cpu 68000 --link -- -data=near
+	python3 scripts/m68k_exec.py --cpu 68020 --link -- -data=near
+
+# Sources must stay 7-bit ASCII: SAS/C and AC on AmigaOS expect Latin-1, and
+# UTF-8 punctuation in comments draws a warning from AC on every module.
+ASCII_CHECK_FILES = $(wildcard $(SRCDIR)/*.c $(SRCDIR)/*.h $(SRCDIR)/crt/*.c \
+	$(SRCDIR)/crt/*.s $(SRCDIR)/include/*.h $(SRCDIR)/include/sys/*.h \
+	$(SRCDIR)/compinc/*.h $(SRCDIR)/unittest/*.c $(SRCDIR)/unittest/*.h \
+	$(SRCDIR)/unittest/Makefile $(SRCDIR)/unittest/*.txt \
+	$(SRCDIR)/Makefile $(SRCDIR)/smakefile Makefile \
+	$(SRCDIR)/unittest/exec/*.c tools/m68krun/*.c tools/m68krun/*.h \
+	scripts/m68k_exec.py scripts/build_host_tools.sh)
+
+check-ascii:
+	@perl -ne 'if (/[^\x00-\x7f]/) { print "$$ARGV:$$.: non-ASCII: $$_"; $$bad = 1 } close ARGV if eof; END { exit $$bad }' $(ASCII_CHECK_FILES) \
+		&& echo "  ok sources are 7-bit ASCII"
 
 # AmiTLS BearSSL BROBJS compile smoke (host AC -> m68k .s).
 test-bearssl: $(BINDIR)/AC
@@ -139,8 +186,10 @@ test-ndk: $(BINDIR)/AC
 	python3 scripts/ndk_include_h_smoke.py --skip-inline $(NDK_SMOKE_FLAGS)
 
 # Unit test suite (same smokes Amiga make demo-ac / demo-self / demo-self2 run).
+# -I$(INCDIR) mirrors the Amiga -Iinclude: tests must see AC's own target
+# headers, not the macOS SDK (clang __has_feature etc. AC cannot parse).
 test-unittest test-demo-suite test-demo: $(BINDIR)/AC
-	$(MAKE) -f src/unittest/Makefile check CC=./AC ACFLAGS= \
+	$(MAKE) -f src/unittest/Makefile check CC=./AC ACFLAGS=-I$(INCDIR) \
 		DEMODIR=src/unittest OUTDIR=src/unittest/out/host QUIET=-q
 
 # Full feature demo needs Amiga target headers; run on AmigaOS or with -Isrc/include.
@@ -159,7 +208,7 @@ $(BOOTDIR):
 
 $(BOOTDIR)/%.s: $(SRCDIR)/%.c $(BINDIR)/AC | $(BOOTDIR)
 	-$(BINDIR)/AC -c $(BOOT_CFLAGS) $(BOOT_DEFS) -o $@ $< 2>$(BOOTDIR)/$*.err; \
-	if grep -q "Compilation successful" $(BOOTDIR)/$*.err && test -s $@; then \
+	if ! grep -q "error:" $(BOOTDIR)/$*.err && test -s $@; then \
 	 echo "  ok   $<"; \
 	else \
 	 echo "  FAIL $<"; \
@@ -171,7 +220,7 @@ bootstrap-report: bootstrap
 	@ok=0; fail=0; \
 	for f in $(CSOURCES); do \
 	  base=$${f%.c}; \
-	  if grep -q "Compilation successful" $(BOOTDIR)/$$base.err 2>/dev/null && \
+	  if test -f $(BOOTDIR)/$$base.err && ! grep -q "error:" $(BOOTDIR)/$$base.err && \
 	     test -s $(BOOTDIR)/$$base.s; then \
 	    ok=$$((ok+1)); echo "  ok   $$f"; \
 	  else \
@@ -190,7 +239,7 @@ bootstrap-self: bootstrap
 	  ./$(BINDIR)/AC -c $(BOOT_CFLAGS) $(BOOT_DEFS) \
 	    -o $(BOOTDIR)/gen2/$$base.s $(SRCDIR)/$$f \
 	    2>$(BOOTDIR)/gen2/$$base.err; \
-	  if grep -q "Compilation successful" $(BOOTDIR)/gen2/$$base.err 2>/dev/null && \
+	  if test -f $(BOOTDIR)/gen2/$$base.err && ! grep -q "error:" $(BOOTDIR)/gen2/$$base.err && \
 	     test -s $(BOOTDIR)/gen2/$$base.s; then \
 	    ok=$$((ok+1)); echo "  ok   gen2 $$f"; \
 	  else \

@@ -180,7 +180,17 @@ char *HelpMsg[] = {
     "\t-rs\t\tparameters=stack (default)\n",
     "\t-parms=mode\tstack, register, or both (also parameters=)\n",
     "\t-S\t\tEnable stack checking\n",
-    "\t-cpu=68020\tEmit 68020 mulu.l/divu.l (default 68000)\n",
+    "\t-cpu=680x0\t68000 (default), 68010, 68020, 68030 or 68040;\n"
+    "\t\t\t68020+ use muls.l/divs.l (also cpu=, -m680x0)\n",
+    "\t-code=far\tCall functions with jsr, not bsr (SAS/C code=far;\n"
+    "\t\t\tdefault near: bsr, the linker adds ALVs)\n",
+    "\t-data=near\tGlobal data in __MERGED as sym(A4); __saveds\n"
+    "\t\t\tfunctions load A4 (SAS/C data=near; default far)\n",
+    "\t-math=inline\tCall the IEEE math libraries in place for float\n"
+    "\t\t\toperations (default when optimizing)\n",
+    "\t-math=stub\tCall the smaller .FD/.FS helpers instead\n",
+    "\t-defer=KB\tMemory for holding functions back so functions\n"
+    "\t\t\tdefined later can be inlined (default 128, 0 off)\n",
     "\t-W error\t\tTreat warnings as errors\n",
     "\t-W no-error\t\tDon't treat warnings as errors\n",
     "\t-W column\t\tShow column numbers in error messages\n",
@@ -200,15 +210,135 @@ extern TABLE    tagtable;
 extern int      total_errors;
 extern int      inclnum;
 extern int      fatal;
-extern char    *incldir[10];
-extern char     prepbuffer[];
+extern char    *incldir[];
+extern char    *prepbuffer;
 extern char    *itoa();
 extern char    *litlate();
 extern char    *xalloc();
 extern void     read_precomp(), dump_precomp(), fmt_precomp();
+extern void     pp_alloc_buffers();
 extern int      comment_nesting;
 
 void  usage(), makename(), summary(), closefiles();
+
+/*
+ * Copy a file name into one of the AC_PATHMAX buffers, leaving room for
+ * the extension makename() may put on it (.lis, .pre, .prc, .s).
+ */
+void
+set_path(char *dst, char *src)
+{
+    if (strlen(src) + 5 >= (size_t) AC_PATHMAX) {
+        fprintf(AC_DIAG_STREAM, "ac: file name too long (max %d): %s\n",
+                AC_PATHMAX - 6, src);
+        exit(AC_FAIL);
+    }
+    strcpy(dst, src);
+}
+
+#if !defined(AC_HOST_POSIX)
+/*
+ * SAS/C startup (c.o) gives main a stack of at least __stack bytes.  The
+ * shell default (4K) overflows on large sources such as Mbed TLS's
+ * psa_crypto.c: recursive-descent parsing of deep macro expansions.
+ */
+long            __stack = 262144L;
+#endif
+
+/*
+ * @file response files (as gcc/clang): each "@name" argument is replaced
+ * by the arguments read from that file, split on white space; "..." keeps
+ * spaces in one argument and a line starting with # is a comment.  The
+ * AmigaDOS shell line is ~512 bytes, too short for Mbed TLS's 20 -I paths
+ * (ports/mbedtls/build-amiga uses @ACDIR:ports/mbedtls/amiga.opts).
+ * The new argv and its strings are malloc'd and live for the whole run.
+ */
+static char *
+rsp_word(FILE *fp)
+{
+    char            buf[1024];
+    char           *s;
+    int             c, n, quote;
+
+    for (;;) {
+        c = getc(fp);
+        while (c == ' ' || c == '\t' || c == '\n' || c == '\r')
+            c = getc(fp);
+        if (c != '#')
+            break;
+        while (c != EOF && c != '\n')
+            c = getc(fp);
+    }
+    if (c == EOF)
+        return NULL;
+    n = 0;
+    quote = 0;
+    while (c != EOF && (quote || (c != ' ' && c != '\t' && c != '\n' && c != '\r'))) {
+        if (c == '"')
+            quote = !quote;
+        else if (n < (int) sizeof(buf) - 1)
+            buf[n++] = (char) c;
+        c = getc(fp);
+    }
+    buf[n] = '\0';
+    s = (char *) malloc((size_t) n + 1);
+    if (s != NULL)
+        strcpy(s, buf);
+    return s;
+}
+
+static int
+expand_response_files(int argc, char ***pargv)
+{
+    char          **argv, **nv, **t;
+    char           *w;
+    FILE           *fp;
+    int             i, n, cap;
+
+    argv = *pargv;
+    for (i = 1; i < argc; i++)
+        if (argv[i][0] == '@')
+            break;
+    if (i == argc)
+        return argc;
+    cap = argc + 64;
+    nv = (char **) malloc(sizeof(char *) * (size_t) cap);
+    if (nv == NULL)
+        return argc;
+    n = 0;
+    for (i = 0; i < argc; i++) {
+        if (i == 0 || argv[i][0] != '@') {
+            nv[n++] = argv[i];
+        }
+        else if ((fp = fopen(argv[i] + 1, "r")) == NULL) {
+            fprintf(stderr, "%s: can't open response file %s\n", argv[0], argv[i] + 1);
+            exit(20);
+        }
+        else {
+            while ((w = rsp_word(fp)) != NULL) {
+                if (n + 1 >= cap) {
+                    cap *= 2;
+                    t = (char **) realloc((char *) nv, sizeof(char *) * (size_t) cap);
+                    if (t == NULL)
+                        break;
+                    nv = t;
+                }
+                nv[n++] = w;
+            }
+            fclose(fp);
+        }
+        if (n + 1 >= cap) {
+            cap *= 2;
+            t = (char **) realloc((char *) nv, sizeof(char *) * (size_t) cap);
+            if (t == NULL)
+                break;
+            nv = t;
+        }
+    }
+    nv[n] = NULL;
+    *pargv = nv;
+    return n;
+}
 
 void
 add_option(TABLE *tbl, char *cmd)
@@ -247,23 +377,91 @@ add_option(TABLE *tbl, char *cmd)
     --global_flag;
 }
 
+/*
+ * CPU and code model.  Options.Cpu020 holds the CPU number (68000 ... 68040);
+ * 68020 and up get 32-bit muls.l/divs.l/divsl.l code.  Accepted forms:
+ *   -cpu=N  -mcpu=N  -mN  (N = 68000 68010 68020 68030 68040)
+ *   cpu=N  CPU=N         (SAS/C option spelling)
+ */
 int
 parse_cpu_option(arg)
     char           *arg;
 {
+    char           *p;
+    long            n;
+
     if (arg == NULL)
         return 0;
-    if (strcmp(arg, "-cpu=68020") == 0
-        || strcmp(arg, "-m68020") == 0
-        || strcmp(arg, "-mcpu=68020") == 0) {
-        OPT_REF(OPT_OFF_Cpu020) = 1;
+    p = arg;
+    if (*p == '-')
+        ++p;
+    /* SAS/C CODE=NEAR|FAR: calls to functions in this file use bsr / jsr */
+    if (strcmp(p, "code=near") == 0 || strcmp(p, "CODE=NEAR") == 0) {
+        OPT_REF(OPT_OFF_CodeFar) = 0;
         return 1;
     }
-    if (strcmp(arg, "-cpu=68000") == 0
-        || strcmp(arg, "-m68000") == 0
-        || strcmp(arg, "-mcpu=68000") == 0) {
-        OPT_REF(OPT_OFF_Cpu020) = 0;
+    if (strcmp(p, "code=far") == 0 || strcmp(p, "CODE=FAR") == 0) {
+        OPT_REF(OPT_OFF_CodeFar) = 1;
         return 1;
+    }
+    /*
+     * SAS/C DATA=NEAR|FAR: global and static data in the __MERGED
+     * section, addressed as sym(A4) from _LinkerDB (__saveds loads A4)
+     */
+    if (strcmp(p, "data=near") == 0 || strcmp(p, "DATA=NEAR") == 0) {
+        OPT_REF(OPT_OFF_DataNear) = 1;
+        return 1;
+    }
+    if (strcmp(p, "data=far") == 0 || strcmp(p, "DATA=FAR") == 0) {
+        OPT_REF(OPT_OFF_DataNear) = 0;
+        return 1;
+    }
+    /*
+     * -defer=KB: memory for functions held back so that functions
+     * defined later in the file can be inlined into them (0: off)
+     */
+    if (strncmp(p, "defer=", 6) == 0 || strncmp(p, "DEFER=", 6) == 0) {
+        extern long     fdefer_budget;
+        long            kb;
+
+        kb = 0;
+        for (p += 6; *p >= '0' && *p <= '9'; p++)
+            kb = kb * 10 + (*p - '0');
+        fdefer_budget = kb * 1024L;
+        return 1;
+    }
+    /* soft-float operations: helper calls or library calls in place */
+    if (strcmp(p, "math=stub") == 0 || strcmp(p, "MATH=STUB") == 0) {
+        OPT_REF(OPT_OFF_MathCall) = MATH_STUB;
+        return 1;
+    }
+    if (strcmp(p, "math=inline") == 0 || strcmp(p, "MATH=INLINE") == 0) {
+        OPT_REF(OPT_OFF_MathCall) = MATH_INLINE;
+        return 1;
+    }
+    if (strncmp(p, "cpu=", 4) == 0 || strncmp(p, "CPU=", 4) == 0)
+        p += 4;
+    else if (strncmp(p, "mcpu=", 5) == 0)
+        p += 5;
+    else if (arg[0] == '-' && p[0] == 'm' && p[1] == '6')
+        p += 1;
+    else
+        return 0;
+    n = 0;
+    while (*p >= '0' && *p <= '9')
+        n = n * 10 + (*p++ - '0');
+    if (*p != '\0')
+        return 0;
+    switch (n) {
+    case 68000:
+    case 68010:
+    case 68020:
+    case 68030:
+    case 68040:
+        OPT_REF(OPT_OFF_Cpu020) = (int) n;
+        return 1;
+    default:
+        break;
     }
     return 0;
 }
@@ -315,13 +513,14 @@ main(int argc, char **argv)
     ac_dbg_long("acdbg: argc=", (long)argc);
     if (argv == 0) {
         ac_dbg("acdbg: argv is NULL - abort\n");
-        exit(1);
+        exit(AC_FAIL);
     }
     for (i = 0; i < argc; i++) {
         ac_dbg_long("acdbg: argv#", (long)i);
         ac_dbg_s("acdbg:   =", argv[i]);
     }
 
+    pp_alloc_buffers();
     opterr = 1;
     used_stdin = FALSE;
     progname = argv[0];
@@ -337,15 +536,11 @@ main(int argc, char **argv)
         OPT_REF(OPT_OFF_OutputFormat) = 0;
     }
 
-#if !defined(AC_HOST_POSIX)
-    ac_dbg("acdbg: install_bootstrap_includes\n");
-    install_bootstrap_includes();
-#endif
-
 #ifdef AC_HOST_POSIX
     open_stdio();
 #endif
 
+    argc = expand_response_files(argc, &argv);
     argc = strip_parms_options(argc, argv);
     argc = strip_cpu_options(argc, argv);
     argc0 = argc;
@@ -391,7 +586,7 @@ main(int argc, char **argv)
             break;
         case 'o':
         case 'O':
-            strcpy(outfile, optarg);
+            set_path(outfile, optarg);
             ac_dbg_s("acdbg: outfile=", outfile);
             break;
         case 'p':
@@ -399,7 +594,7 @@ main(int argc, char **argv)
             OPT_REF(OPT_OFF_PreComp) = 1;
             if (strcmp(optarg, "0") != 0) {
                 OPT_REF(OPT_OFF_PreComp) = 2;
-                strcpy(prefile, optarg);
+                set_path(prefile, optarg);
             }
             break;
         case 'q':
@@ -464,6 +659,12 @@ main(int argc, char **argv)
     ac_dbg("acdbg: getopt done\n");
     } /* FE_AC */
 
+#if !defined(AC_HOST_POSIX)
+    /* After -I parsing: cclib/compinc/include, then -I dirs, include: last. */
+    ac_dbg("acdbg: install_bootstrap_includes\n");
+    install_bootstrap_includes();
+#endif
+
     ac_dbg_long("acdbg: optind=", (long)optind);
     ac_dbg_long("acdbg: Quiet=", (long)OPT_REF(OPT_OFF_Quiet));
     ac_dbg_long("acdbg: CompileOnly=", (long)OPT_REF(OPT_OFF_CompileOnly));
@@ -488,7 +689,7 @@ main(int argc, char **argv)
         else if (access(argv[i], R_OK) == -1) {
             fprintf(AC_DIAG_STREAM, "%s : cannot access %s", progname, argv[i] );
             perror("");
-            exit(1);
+            exit(AC_FAIL);
         }
 #endif
     }
@@ -523,10 +724,10 @@ main(int argc, char **argv)
             ac_getline(1);
 
             if (!fatal && OPT_REF(OPT_OFF_PreComp) == 1) {
-                strcpy(prefile, infile);
+                set_path(prefile, infile);
                 makename(prefile, ".pre");
                 dump_precomp(prefile);
-                strcpy(prefile, infile);
+                set_path(prefile, infile);
                 makename(prefile, ".prc");
                 fmt_precomp(prefile);
             }
@@ -545,7 +746,7 @@ main(int argc, char **argv)
     if (files_processed == 0) {
         ac_dbg("acdbg: no files compiled\n");
         fprintf(AC_DIAG_STREAM, "%s: error: no files compiled\n", progname);
-        exit(1);
+        exit(AC_FAIL);
     }
 
 #ifdef AC_HOST_POSIX
@@ -554,7 +755,7 @@ main(int argc, char **argv)
     ac_dbg("acdbg: main exit\n");
     /* POSIX exit codes: 0=success, 1=error, 2=usage error */
     if (fatal || total_errors > 0)
-        exit(1);
+        exit(AC_FAIL);
     else
         exit(0);
 }
@@ -572,7 +773,7 @@ usage(void)
     /* Index walk - not cp++ - so a zero pointer stride cannot hang. */
     for (i = 0; HelpMsg[i] != NULL; i++)
         fputs(HelpMsg[i], AC_DIAG_STREAM);
-    exit(1);
+    exit(AC_FAIL);
 }
 
 void
@@ -595,7 +796,7 @@ openfiles(char *s)
      * to free a slot.  Diagnostics should keep using stderr; modern
      * cclib keeps stdout/stderr as distinct FILE* (shared FileDesc when
      * ErrorOutput == Output), so closing stderr would only drop one
-     * ref — still pointless for the compiler.
+     * ref -- still pointless for the compiler.
      */
 
     if (!OPT_REF(OPT_OFF_Quiet) && frontend_mode != FE_CC) {
@@ -621,12 +822,12 @@ openfiles(char *s)
         output = stdout;
     }
     else {
-        strcpy(infile, s);
-        strcpy(listfile, s);
+        set_path(infile, s);
+        set_path(listfile, s);
         makename(listfile, ".lis");
 
         if (outfile[0] == '\0') {
-            strcpy(outfile, s);
+            set_path(outfile, s);
             makename(outfile, ".s");
         }
 
@@ -657,6 +858,10 @@ openfiles(char *s)
         }
     }
 
+    /* 68020+ code: tell A68k (4.x CPU/MACHINE directive) to accept it. */
+    if (OPT_REF(OPT_OFF_Cpu020) >= 68020)
+        fprintf(output, "\tMACHINE\t%d\n", OPT_REF(OPT_OFF_Cpu020));
+
     if (OPT_REF(OPT_OFF_List)) {
         if ((list = fopen(listfile, "w")) == NULL) {
             fprintf(AC_DIAG_STREAM, " can't create listing %s\n", listfile);
@@ -673,6 +878,11 @@ openfiles(char *s)
         formsection( code_name, infile, "_code" );
         formsection( data_name, infile, "_data" );
         formsection( bss_name, infile, "_bss" );
+    }
+    /* -data=near: SAS/C's small-data section, one hunk after linking */
+    if (OPT_REF(OPT_OFF_DataNear)) {
+        strcpy( data_name, "__MERGED" );
+        strcpy( bss_name, "__MERGED" );
     }
 
     return 1;

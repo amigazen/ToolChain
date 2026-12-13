@@ -46,7 +46,8 @@
 #include    "PpToken.h"
 
 extern char    *itoa(int x);
-extern char     in_line[];
+extern char    *in_line;
+extern int      total_errors;
 
 #define LPAR    '('
 #define RPAR    ')'
@@ -68,10 +69,12 @@ extern char     in_line[];
  * overlays): type_size() recomputes count*elemsize when a bare count was
  * left in tp->size, so DS.b is 40 for char *[10] under ac-self.
  */
-FILE           *inclfile[10];
-int             inclline[10];
-char           *inclname[10];
-char           *incldir[10];
+#define MAXINCLDEPTH 64     /* nested #include levels (gcc allows 200) */
+FILE           *inclfile[MAXINCLDEPTH];
+int             inclline[MAXINCLDEPTH];
+char           *inclname[MAXINCLDEPTH];
+#define MAXINCLDIRS 32
+char           *incldir[MAXINCLDIRS];
 
 int             incldepth = 0;
 int             prepdepth = 0;
@@ -79,36 +82,95 @@ int             inpreproc = FALSE;
 int             oneline = FALSE;
 int             inclnum = 0;
 unsigned char  *lptr;
-char            prepbuffer[1024];
+/*
+ * The MAX_LINE buffers live on the heap: three 32K arrays overflow the
+ * SAS/C near data section (Error 194 / Error 82, 64K limit).
+ */
+char           *prepbuffer;
+static char    *pp_call_buf;
+
+void
+pp_alloc_buffers()
+{
+    extern char    *in_line;
+
+    in_line = (char *) calloc(1, MAX_LINE);
+    prepbuffer = (char *) calloc(1, MAX_LINE);
+    pp_call_buf = (char *) calloc(1, MAX_LINE);
+    if (in_line == NULL || prepbuffer == NULL || pp_call_buf == NULL) {
+        fprintf(stderr, "ac: out of memory for line buffers\n");
+        exit(20);
+    }
+}
+
+/*
+ * Append dir (already ending in '/' or ':') to the search list; a
+ * directory already listed is not added again, so an explicit -I for a
+ * default keeps the user's position.  Returns 0 when the list is full.
+ */
+int
+add_incldir(dir)
+char           *dir;
+{
+    int             i;
+
+    for (i = 0; i < inclnum; i++)
+        if (strcmp(incldir[i], dir) == 0)
+            return 1;
+    if (inclnum >= MAXINCLDIRS)
+        return 0;
+    incldir[inclnum++] = dir;
+    return 1;
+}
 
 #if !defined(AC_HOST_POSIX)
 /*
- * Default -I list for Amiga self-host.  Nested #include <...> walks this
- * same list (no "dir of parent header" search).
+ * Default include directories for the Amiga-hosted compiler, applied once
+ * options are parsed.  Search order:
  *
- * Order matters: C library headers (stdio/stdlib) must come from cclib or
- * local include/ -- not from NDK include:, which has SAS-isms AC rejects
- * (e.g. "unsigned long int").  NDK is last so dos/exec/proto still resolve.
+ *   1. cclib.library headers, compinc/, include/  (C library: the AC CRT
+ *      is built against cclib, e.g. ctype's _type)
+ *   2. the command line's -I directories, in order
+ *   3. include:  -- ALWAYS last, even when given with -I.  It holds the NDK
+ *      and SAS/C's own C library headers (stdio.h with __iob, ctype.h with
+ *      __ctype, "unsigned long int" SAS-isms); found first they shadow
+ *      cclib's and the link fails on SAS/C-only symbols.
+ *
+ * Nested #include <...> walks this same list (no "dir of parent header"
+ * search).
  */
 void
 install_bootstrap_includes(void)
 {
-    if (inclnum == 0) {
-        /* Prefer cclib.library headers (shared C lib); fall back to local. */
-        incldir[inclnum++] = "///SDK/cclib.library/SDK/Include_H/";
-        incldir[inclnum++] = "compinc/";
-        incldir[inclnum++] = "include/";
-        /* NDK last -- dos/, exec/, proto/, ... */
-        incldir[inclnum++] = "include:";
+    char           *user[MAXINCLDIRS];
+    int             nuser;
+    int             i;
+
+    nuser = 0;
+    for (i = 0; i < inclnum; i++)
+        if (strcmp(incldir[i], "include:") != 0)
+            user[nuser++] = incldir[i];
+    inclnum = 0;
+    add_incldir("///SDK/cclib.library/SDK/Include_H/");
+    add_incldir("compinc/");
+    add_incldir("include/");
+    for (i = 0; i < nuser; i++) {
+        if (!add_incldir(user[i]))
+            fprintf(AC_DIAG_STREAM, "too many include directories (max %d), ignoring %s\n",
+                    MAXINCLDIRS, user[i]);
+    }
+    if (!add_incldir("include:")) {
+        /* Never drop the NDK: it replaces the last -I directory. */
+        incldir[MAXINCLDIRS - 1] = "include:";
     }
 }
 #endif
 
 char            __linebuf[10];  /* buffer for __LINE__  */
-char            __filebuf[64];  /* buffer for __FILE__  */
+char            __filebuf[AC_PATHMAX + 4];  /* __FILE__: "path" (padstr) */
 char            __datebuf[64];  /* buffer for __DATE__  */
 char            __timebuf[64];  /* buffer for __TIME__  */
-char            __funcbuf[64];  /* buffer for __FUNC__  */
+char            __funcbuf[AC_PATHMAX + 4];  /* __FUNC__ (padstr) */
 
 /* Token buffer for lookahead */
 static char     token_buffer[256];
@@ -123,6 +185,7 @@ enum e_ps       prestat = ps_do;
 void  setdefine();
 
 extern int      in_comment;
+extern int      pp_line_directive;
 extern int      comment_nesting;
 extern int      dbxlnum;
 extern char    *litlate();
@@ -186,7 +249,7 @@ include_beside_caller(dst, name)
 
     n = (int) (cut - curfile) + 1;
     namelen = (int) strlen(name);
-    if (n + namelen >= (int) sizeof(prepbuffer))
+    if (n + namelen >= MAX_LINE)
         return 0;
 
     src = curfile;
@@ -201,10 +264,17 @@ void
 padstr(buf, value)
     char           *buf, *value;
 {
+    char           *end;
+
+    /*
+     * buf is __filebuf: the path quoted, cut to fit.  It was 64 bytes and
+     * unbounded, and Mbed TLS include paths overran it into __datebuf.
+     */
+    end = buf + AC_PATHMAX + 1;
     *buf++ = '"';
 
     if (value != NULL)
-        while (*value)
+        while (*value && buf < end)
             *buf++ = *value++;
 
     *buf++ = '"';
@@ -212,16 +282,62 @@ padstr(buf, value)
 }
 
 
+/*
+ * #include MACRO: expand object-like macros (to a fixed depth) until the
+ * text starts with "name" or <name>.  Leaves the name in laststr and
+ * lastst == sconst; returns 1 for "name", 2 for <name>, 0 if neither.
+ */
+static int
+include_macro()
+{
+    char            text[MAX_STLP1];
+    char           *p, *q;
+    SYM            *sp;
+    int             depth, close;
+
+    getid();
+    strcpy(text, lastid);
+    lastst = id;
+    for (depth = 0; depth < 32; depth++) {
+        p = text;
+        while (*p == ' ' || *p == '\t')
+            p++;
+        if (*p == '"' || *p == '<') {
+            close = (*p == '"') ? '"' : '>';
+            q = laststr;
+            for (p++; *p != '\0' && *p != close; p++)
+                if (q < laststr + MAX_STLP1 - 1)
+                    *q++ = *p;
+            *q = '\0';
+            if (*p != close)
+                return 0;
+            lastst = sconst;
+            return close == '"' ? 1 : 2;
+        }
+        for (q = p; isidch(*q); q++)
+            ;
+        if (q == p)
+            return 0;
+        *q = '\0';
+        sp = search(p, defsyms.head);
+        if (sp == NULL || sp->tp != NULL || sp->value.s == NULL
+            || strlen(sp->value.s) >= MAX_STLP1)
+            return 0;
+        strcpy(text, sp->value.s);
+    }
+    return 0;
+}
+
 void
 doinclude()
 {
-    int             num, method;
+    int             num, method, kind;
     SYM             *sp;
-    char           *ptr, filename[80];
+    char           *ptr, filename[MAX_STLP1];
     FILE           *fp;
 
     if (prestat == ps_ignore) {
-        ac_getline(incldepth == 0);
+        pp_tail_getline(incldepth == 0);
         return;
     }
 
@@ -233,62 +349,54 @@ doinclude()
     while (pp_is_white(lastch)) /* Skip the white space */
         getch();
 
+    kind = 0;
     if (lastch == QUOT) {   /* #include "file.h"    */
         getsym();
         oneline = FALSE;
-        if (lastst == sconst) {
-            strcpy( filename, laststr );
-            if (search( filename, cmd_include.head) != NULL) {
-                ac_getline(incldepth == 0);
-                return;
-            }
-            method = FALSE;
-            /*
-             * SAS/C F.3.13 quoted #include "file" search order:
-             *   1. current directory (literal / cwd path)
-             *   2. directory of the file containing the #include
-             *   3. -I / includedirectory list
-             *   4. INCLUDE: (or host INCLUDE macro)
-             * Angle brackets skip steps 1-2 (handled below).
-             */
-            fp = fopen(laststr, "r");
-            if (fp == NULL
-                && include_beside_caller(prepbuffer, laststr)
-                && (fp = fopen(prepbuffer, "r")) != NULL)
-                strcpy(laststr, prepbuffer);
-            if (fp == NULL) {
-                for (num = 0; num < inclnum && fp == NULL; num++) {
-                    strcpy(prepbuffer, incldir[num]);
-                    strcat(prepbuffer, laststr);
-                    if ((fp = fopen(prepbuffer, "r")) != NULL)
-                        strcpy(laststr, prepbuffer);
-                }
-            }
-            if (fp == NULL) {
-                strcpy(prepbuffer, INCLUDE);
-                strcat(prepbuffer, laststr);
-                if ((fp = fopen(prepbuffer, "r")) != NULL)
-                    strcpy(laststr, prepbuffer);
-            }
-        }
+        if (lastst == sconst)
+            kind = 1;
     }
     else if (lastch == '<') {   /* #include <file.h>    */
         getch();
         ptr = laststr;
-        while (lastch != EOF && lastch != '>') {
+        while (lastch != EOF && lastch != '>' && lastch != '\n') {
             *ptr++ = lastch;
             getch();
         }
         *ptr = '\0';
         lastst = sconst;
-
         oneline = FALSE;
+        kind = 2;
+    }
+    else if (isidch(lastch)) {  /* #include MACRO (C89 3.8.2) */
+        kind = include_macro();
+        oneline = FALSE;
+    }
+
+    if (kind != 0) {
         strcpy( filename, laststr );
-        if (search( filename, cmd_include.head ) != NULL) {
-            ac_getline(incldepth == 0);
+        if (search( filename, cmd_include.head) != NULL) {
+            pp_tail_getline(incldepth == 0);
             return;
         }
-        method = TRUE;
+    }
+    if (kind == 1) {
+        method = FALSE;
+        /*
+         * SAS/C F.3.13 quoted #include "file" search order:
+         *   1. current directory (literal / cwd path)
+         *   2. directory of the file containing the #include
+         *   3. -I / includedirectory list
+         *   4. INCLUDE: (or host INCLUDE macro)
+         * Angle brackets skip steps 1-2.
+         */
+        fp = fopen(laststr, "r");
+        if (fp == NULL
+            && include_beside_caller(prepbuffer, laststr)
+            && (fp = fopen(prepbuffer, "r")) != NULL)
+            strcpy(laststr, prepbuffer);
+    }
+    if (kind != 0) {
         for (num = 0; num < inclnum && fp == NULL; num++) {
             strcpy(prepbuffer, incldir[num]);
             strcat(prepbuffer, laststr);
@@ -305,7 +413,14 @@ doinclude()
 
     if (lastst != sconst) {
         fatal_error(ERR_INCLFILE, "file name is not a string");
-        ac_getline(incldepth == 0);
+        pp_tail_getline(incldepth == 0);
+        return;
+    }
+
+    if (fp != NULL && incldepth >= MAXINCLDEPTH) {
+        fclose(fp);
+        fatal_error(ERR_INCLFILE, "#include nested too deeply");
+        pp_tail_getline(incldepth == 0);
         return;
     }
 
@@ -324,12 +439,13 @@ doinclude()
             fprintf(AC_DIAG_STREAM, "  tried: %s\n", prepbuffer);
         }
         fatal_error(ERR_CANTOPEN, filename);
-        ac_getline(incldepth == 0);
+        pp_tail_getline(incldepth == 0);
     }
     else {
         inclline[incldepth] = dbxlnum;
         inclname[incldepth] = curfile;
         inclfile[incldepth++] = input;  /* push current input file */
+        dbxlnum = 0;                    /* lines count from 1 per file */
         input = fp;
         ++global_flag;
         curfile = litlate(laststr);
@@ -348,9 +464,8 @@ doinclude()
         --global_flag;
 
         insert(sp, &cmd_local );
-        
-        ac_getline(incldepth >= 1);
 
+        /* Before reading line 1, which ac_getline counts. */
 #ifdef NOLISTINC
         lineno = -32767;            /* don't list include files         */
                                     /* >32K lines unlikely, but a flag  */
@@ -358,6 +473,7 @@ doinclude()
 #else
         lineno = 0;                 /* list include files */
 #endif
+        pp_tail_getline(incldepth >= 1);
 
     }
 }
@@ -422,6 +538,19 @@ pp_ident_token()
     return 0;
 }
 
+/* True for the object macro a #pragma libcall/flibcall made for its name. */
+int
+pragma_alias(sp)
+    SYM            *sp;
+{
+    char           *v;
+
+    if (sp == NULL || sp->tp != NULL || (v = sp->value.s) == NULL)
+        return 0;
+    return strncmp(v, "__LIBCALL_", 10) == 0
+        || strncmp(v, "__FLIBCALL_", 11) == 0;
+}
+
 void
 dodefine()
 {
@@ -430,7 +559,7 @@ dodefine()
     int             valid, in_quote;
 
     if (prestat == ps_ignore) {
-        ac_getline(incldepth == 0);
+        pp_tail_getline(incldepth == 0);
         return;
     }
 
@@ -442,14 +571,22 @@ dodefine()
 
     if (!pp_ident_token()) {
         error(ERR_DEFINE, "token to define is not an identifier");
-        ac_getline(incldepth == 0);
+        pp_tail_getline(incldepth == 0);
         return;
     }
 
     if (search(lastid, defsyms.head) != NULL) {
         /* Check if it's an identical redefinition */
         SYM *existing = search(lastid, defsyms.head);
-        if (existing->tp != NULL && lastch == '(') {
+        if (pragma_alias(existing)) {
+            /*
+             * #pragma libcall/flibcall made "name" an object macro for
+             * __LIBCALL_name.  SAS/C has no such macro, so headers that
+             * #define name(...) after the pragma (cclib stdio.h getchar,
+             * fgetc, fputc; stdlib.h abs) are legal and silently win.
+             */
+            existing->value.s = NULL; /* Will be set later */
+        } else if (existing->tp != NULL && lastch == '(') {
             /* Function macro - allow redefinition and update the value */
             existing->value.s = NULL; /* Will be set later */
         } else if (existing->tp == NULL && lastch != '(') {
@@ -517,30 +654,31 @@ dodefine()
     }
     buffer = (unsigned char *) prepbuffer;
     valid = FALSE;
+    pp_line_directive = FALSE;  /* the body loop follows its own comments */
 
     /*
      * getsym() left the first post-name character in lastch.  For object
-     * macros that is often `\Newline` (NDK `#define ItemBar\`).  The body
-     * loop below reads from lptr only, so fold lastch into the scan first.
-     * Function-like macros leave ')' in lastch with '\' still at *lptr.
+     * macros that is often `\Newline` (NDK `#define ItemBar\`).  Function
+     * macros leave ')' in lastch; skip it so `\` continuation is visible.
+     * The body loop below reads from lptr only, so fold lastch first.
      */
-    if (sp->tp == NULL) {
-        while (lastch == ' ' || lastch == '\t')
+    if (sp->tp != NULL && lastch == ')')
+        getch();
+    while (lastch == ' ' || lastch == '\t')
+        getch();
+    if (lastch == BSLASH) {
+        getch();
+        if (lastch == '\r')
             getch();
-        if (lastch == BSLASH) {
-            getch();
-            if (lastch == '\r')
-                getch();
-            if (lastch == '\n' || lastch == '\0') {
-                ac_getline(incldepth == 0);
-            } else {
-                error(ERR_DEFINE, "backslash in macro not at end of line");
-            }
-        } else if (lastch != '\0' && lastch != '\n' && lastch != '\r') {
-            *buffer++ = (unsigned char) lastch;
-            if (!pp_is_white((unsigned char) lastch))
-                valid = TRUE;
+        if (lastch == '\n' || lastch == '\0') {
+            ac_getline(incldepth == 0);
+        } else {
+            error(ERR_DEFINE, "backslash in macro not at end of line");
         }
+    } else if (lastch != '\0' && lastch != '\n' && lastch != '\r') {
+        *buffer++ = (unsigned char) lastch;
+        if (!pp_is_white((unsigned char) lastch))
+            valid = TRUE;
     }
 
     in_quote = FALSE;
@@ -573,9 +711,15 @@ dodefine()
                 if (comment_depth == 0)
                     in_comment = FALSE;
             }
-            if (*ptr == '\\' && *(ptr + 1) == '\n') {
+            if (*ptr == '\\'
+                && (*(ptr + 1) == '\n'
+                    || (*(ptr + 1) == '\r' && *(ptr + 2) == '\n'))) {
                 ac_getline(incldepth == 0);
                 ptr = lptr;
+            }
+            if (buffer >= (unsigned char *) prepbuffer + MAX_LINE - 2) {
+                error(ERR_DEFINE, "macro body too long");
+                break;
             }
             *buffer++ = *ptr;
             if (comment_depth > 0
@@ -605,16 +749,23 @@ dodefine()
         }
     }
 
+    /*
+     * A redefinition replaces the old entry rather than stacking a second
+     * one: #undef removes a single entry, so a stacked duplicate would
+     * survive it (Mbed TLS undefines internal options after its config).
+     */
+    while (search(sp->name, defsyms.head) != NULL)
+        remove_symbol(sp->name, &defsyms);
     insert(sp, &defsyms);
     --global_flag;
-    ac_getline(incldepth == 0);
+    pp_tail_getline(incldepth == 0);
 }
 
 void
 doundef()
 {
     if (prestat == ps_ignore) {
-        ac_getline(incldepth == 0);
+        pp_tail_getline(incldepth == 0);
         return;
     }
 
@@ -624,11 +775,12 @@ doundef()
 
     if (!pp_ident_token()) {
         error(ERR_DEFINE, "missing identifier");
-        ac_getline(incldepth == 0);
+        pp_tail_getline(incldepth == 0);
         return;
     }
-    remove_symbol(lastid, &defsyms);
-    ac_getline(incldepth == 0);
+    while (search(lastid, defsyms.head) != NULL)
+        remove_symbol(lastid, &defsyms);
+    pp_tail_getline(incldepth == 0);
 }
 
 void
@@ -640,7 +792,7 @@ doendif()
         premode = inclprep[--prepdepth];
         prestat = inclstat[prepdepth];
     }
-    ac_getline(incldepth == 0);
+    pp_tail_getline(incldepth == 0);
 }
 
 /*
@@ -652,6 +804,29 @@ static PPTOKEN *pp_ev_cur;
 static int      pp_ev_depth;
 
 static long     pp_eval_lor();  /* forward */
+
+/*
+ * #if arithmetic is 32-bit, as AC's long, on every host (the Mac build
+ * then evaluates exactly as the Amiga one), with C's unsigned rules: a
+ * constant with a u suffix or too big for long is unsigned long, and an
+ * operator with an unsigned operand works unsigned.  pp_ev_u is the
+ * signedness of the value the last pp_ev_* call returned.  Signed-only
+ * arithmetic made 0xffff0000 negative on the Amiga, so Mbed TLS's
+ * "#if PSA_CRYPTO_MAX_STORAGE_SIZE > 0xffff0000" fired its #error.
+ */
+static int      pp_ev_u;
+
+static long
+pp_s32(u)
+    unsigned long   u;
+{
+    u &= 0xffffffffUL;
+    if (u & 0x80000000UL)
+        return -(long) (0xffffffffUL - u) - 1L;
+    return (long) u;
+}
+
+#define PP_U32(v)   ((unsigned long) (v) & 0xffffffffUL)
 
 static void
 pp_ev_advance()
@@ -673,13 +848,16 @@ static long
 pp_parse_number(text)
     char           *text;
 {
-    long            v;
+    unsigned long   v;
     int             base;
     int             d;
+    int             uns;
     unsigned char  *p;
 
     v = 0;
     base = 10;
+    uns = 0;
+    pp_ev_u = 0;
     p = (unsigned char *) text;
     if (p == NULL || *p == '\0')
         return 0;
@@ -691,12 +869,6 @@ pp_parse_number(text)
         }
         else if (*p >= '0' && *p <= '7')
             base = 8;
-        else {
-            /* lone 0 with optional suffixes */
-            while (*p == 'u' || *p == 'U' || *p == 'l' || *p == 'L')
-                p++;
-            return 0;
-        }
     }
     for (;;) {
         if (*p >= '0' && *p <= '9')
@@ -709,12 +881,17 @@ pp_parse_number(text)
             break;
         if (d >= base)
             break;
-        v = v * base + d;
+        v = PP_U32(v * (unsigned long) base + (unsigned long) d);
         p++;
     }
-    while (*p == 'u' || *p == 'U' || *p == 'l' || *p == 'L')
+    while (*p == 'u' || *p == 'U' || *p == 'l' || *p == 'L') {
+        if (*p == 'u' || *p == 'U')
+            uns = 1;
         p++;
-    return v;
+    }
+    /* C89: a constant that does not fit long is unsigned long */
+    pp_ev_u = uns || v > 0x7fffffffUL;
+    return pp_s32(v);
 }
 
 /*
@@ -769,8 +946,74 @@ pp_rewrite_defined(head)
 }
 
 /*
+ * #if MACRO(args): *tp points at the macro name, followed by '('.
+ * Collects the arguments (split on commas outside parentheses; a
+ * variadic formal takes the rest), substitutes them into the body and
+ * leaves *tp at the closing ')'.  Formals' argument text is saved and
+ * restored so a nested call of the same macro cannot clobber it.
+ */
+static PPTOKEN *pp_expand_replacement();
+
+static PPTOKEN *
+pp_expand_call(sp, tp)
+    SYM            *sp;
+    PPTOKEN       **tp;
+{
+    PPTOKEN        *t, *ahead, *atail, *repl, *res;
+    SYM            *f;
+    char           *saved[32];
+    char           *buf = pp_call_buf;     /* copied out before any recursion */
+    int             level, n, k;
+
+    t = (*tp)->next->next;      /* first token after '(' */
+    f = sp->tp->lst.head;
+    for (k = 0, f = sp->tp->lst.head; f != NULL && k < 32; f = f->next, k++)
+        saved[k] = f->value.s;
+    f = sp->tp->lst.head;
+    level = 0;
+    ahead = atail = NULL;
+    ++global_flag;
+    for (;;) {
+        if (t == NULL) {
+            error(ERR_PUNCT, "unterminated macro call in #if");
+            break;
+        }
+        if (t->kind == PPT_PUNCT && level == 0
+            && (t->punct == ')'
+                || (t->punct == ',' && (f == NULL || f->value.i != 1)))) {
+            if (f != NULL) {
+                n = pp_list_to_text(ahead, buf, MAX_LINE);
+                f->value.s = litlate(n < 0 ? "" : buf);
+                f = f->next;
+            }
+            ahead = atail = NULL;
+            if (t->punct == ')')
+                break;
+            t = t->next;
+            continue;
+        }
+        if (t->kind == PPT_PUNCT && t->punct == '(')
+            level++;
+        else if (t->kind == PPT_PUNCT && t->punct == ')')
+            level--;
+        pp_list_append(&ahead, &atail, pp_tok_dup(t));
+        t = t->next;
+    }
+    for (; f != NULL; f = f->next)     /* missing (or empty variadic) args */
+        f->value.s = litlate("");
+    --global_flag;
+    *tp = t;
+    repl = pp_tokenize(sp->value.s != NULL ? sp->value.s : "");
+    res = pp_expand_replacement(repl, sp->tp->lst.head);
+    for (k = 0, f = sp->tp->lst.head; f != NULL && k < 32; f = f->next, k++)
+        f->value.s = saved[k];
+    return res;
+}
+
+/*
  * Expand object-like macros in a #if token list (tp == NULL).
- * Function-like macros are left as identifiers (become 0 in primary).
+ * Function-like macros followed by '(' are expanded by pp_expand_call;
+ * a function-like name without arguments stays an identifier (0).
  */
 static PPTOKEN *
 pp_expand_object_macros(head, depth)
@@ -801,6 +1044,18 @@ pp_expand_object_macros(head, depth)
                 }
                 continue;
             }
+            if (sp != NULL && sp->tp != NULL && t->next != NULL
+                && t->next->kind == PPT_PUNCT && t->next->punct == '(') {
+                exp = pp_expand_call(sp, &t);
+                exp = pp_expand_object_macros(exp, depth + 1);
+                while (exp != NULL) {
+                    pp_list_append(&out, &tail, pp_tok_dup(exp));
+                    exp = exp->next;
+                }
+                if (t == NULL)
+                    break;
+                continue;
+            }
         }
         pp_list_append(&out, &tail, pp_tok_dup(t));
     }
@@ -815,6 +1070,7 @@ pp_ev_primary()
     PPTOKEN        *saved;
     PPTOKEN        *exp;
 
+    pp_ev_u = 0;
     if (pp_ev_cur == NULL) {
         error(ERR_SYNTAX, "bad token in #if");
         return 0L;
@@ -892,15 +1148,17 @@ pp_ev_unary()
 
     if (pp_ev_is_punct('!')) {
         pp_ev_advance();
-        return !pp_ev_unary();
+        v = !pp_ev_unary();
+        pp_ev_u = 0;
+        return v;
     }
     if (pp_ev_is_punct('~')) {
         pp_ev_advance();
-        return ~pp_ev_unary();
+        return pp_s32(~PP_U32(pp_ev_unary()));
     }
     if (pp_ev_is_punct('-')) {
         pp_ev_advance();
-        return -pp_ev_unary();
+        return pp_s32(0UL - PP_U32(pp_ev_unary()));
     }
     if (pp_ev_is_punct('+')) {
         pp_ev_advance();
@@ -912,27 +1170,35 @@ pp_ev_unary()
 static long
 pp_ev_mul()
 {
-    long            v;
-    long            r;
+    long            v, r;
+    int             u;
 
     v = pp_ev_unary();
     for (;;) {
+        u = pp_ev_u;
         if (pp_ev_is_punct('*')) {
             pp_ev_advance();
-            v = v * pp_ev_unary();
+            r = pp_ev_unary();
+            v = pp_s32(PP_U32(v) * PP_U32(r));
         }
-        else if (pp_ev_is_punct('/')) {
+        else if (pp_ev_is_punct('/') || pp_ev_is_punct('%')) {
+            int             div = pp_ev_is_punct('/');
+
             pp_ev_advance();
             r = pp_ev_unary();
-            v = (r == 0) ? 0 : v / r;
-        }
-        else if (pp_ev_is_punct('%')) {
-            pp_ev_advance();
-            r = pp_ev_unary();
-            v = (r == 0) ? 0 : v % r;
+            u |= pp_ev_u;
+            if (r == 0)
+                v = 0;
+            else if (u)
+                v = pp_s32(div ? PP_U32(v) / PP_U32(r) : PP_U32(v) % PP_U32(r));
+            else if (r == -1)
+                v = div ? pp_s32(0UL - PP_U32(v)) : 0L;   /* no LONG_MIN / -1 trap */
+            else
+                v = div ? v / r : v % r;
         }
         else
             break;
+        pp_ev_u = u | pp_ev_u;
     }
     return v;
 }
@@ -940,20 +1206,25 @@ pp_ev_mul()
 static long
 pp_ev_add()
 {
-    long            v;
+    long            v, r;
+    int             u;
 
     v = pp_ev_mul();
     for (;;) {
+        u = pp_ev_u;
         if (pp_ev_is_punct('+')) {
             pp_ev_advance();
-            v = v + pp_ev_mul();
+            r = pp_ev_mul();
+            v = pp_s32(PP_U32(v) + PP_U32(r));
         }
         else if (pp_ev_is_punct('-')) {
             pp_ev_advance();
-            v = v - pp_ev_mul();
+            r = pp_ev_mul();
+            v = pp_s32(PP_U32(v) - PP_U32(r));
         }
         else
             break;
+        pp_ev_u = u | pp_ev_u;
     }
     return v;
 }
@@ -961,49 +1232,78 @@ pp_ev_add()
 static long
 pp_ev_shift()
 {
-    long            v;
+    long            v, r;
+    int             u;
 
     v = pp_ev_add();
     for (;;) {
+        u = pp_ev_u;                /* the result has the left operand's type */
         if (pp_ev_is_punct(PP_SHL)) {
             pp_ev_advance();
-            v = v << (int) pp_ev_add();
+            r = pp_ev_add();
+            v = (r < 0 || r > 31) ? 0L : pp_s32(PP_U32(v) << (int) r);
         }
         else if (pp_ev_is_punct(PP_SHR)) {
             pp_ev_advance();
-            v = (long) ((unsigned long) v >> (int) pp_ev_add());
+            r = pp_ev_add();
+            if (r < 0 || r > 31)
+                v = (!u && v < 0) ? -1L : 0L;
+            else if (u)
+                v = pp_s32(PP_U32(v) >> (int) r);
+            else
+                v = v < 0 ? -1L - (long) ((unsigned long) (-1L - v) >> (int) r)
+                          : (long) ((unsigned long) v >> (int) r);
         }
         else
             break;
+        pp_ev_u = u;
     }
     return v;
+}
+
+/* a OP b for <, <=, >, >= with the usual conversions; 1 or 0 */
+static long
+pp_ev_cmp(v, r, u, op)
+    long            v, r;
+    int             u, op;
+{
+    int             c;
+
+    if (u)
+        c = PP_U32(v) < PP_U32(r) ? -1 : PP_U32(v) > PP_U32(r);
+    else
+        c = v < r ? -1 : v > r;
+    switch (op) {
+    case '<':   return c < 0;
+    case '>':   return c > 0;
+    case PP_LE: return c <= 0;
+    default:    return c >= 0;
+    }
 }
 
 static long
 pp_ev_rel()
 {
-    long            v;
+    long            v, r;
+    int             u, op;
 
     v = pp_ev_shift();
     for (;;) {
-        if (pp_ev_is_punct(PP_LE)) {
-            pp_ev_advance();
-            v = (v <= pp_ev_shift()) ? 1L : 0L;
-        }
-        else if (pp_ev_is_punct(PP_GE)) {
-            pp_ev_advance();
-            v = (v >= pp_ev_shift()) ? 1L : 0L;
-        }
-        else if (pp_ev_is_punct('<')) {
-            pp_ev_advance();
-            v = (v < pp_ev_shift()) ? 1L : 0L;
-        }
-        else if (pp_ev_is_punct('>')) {
-            pp_ev_advance();
-            v = (v > pp_ev_shift()) ? 1L : 0L;
-        }
+        if (pp_ev_is_punct(PP_LE))
+            op = PP_LE;
+        else if (pp_ev_is_punct(PP_GE))
+            op = PP_GE;
+        else if (pp_ev_is_punct('<'))
+            op = '<';
+        else if (pp_ev_is_punct('>'))
+            op = '>';
         else
             break;
+        u = pp_ev_u;
+        pp_ev_advance();
+        r = pp_ev_shift();
+        v = pp_ev_cmp(v, r, u | pp_ev_u, op);
+        pp_ev_u = 0;
     }
     return v;
 }
@@ -1011,20 +1311,21 @@ pp_ev_rel()
 static long
 pp_ev_eq()
 {
-    long            v;
+    long            v, r;
+    int             ne;
 
     v = pp_ev_rel();
     for (;;) {
-        if (pp_ev_is_punct(PP_EQ)) {
-            pp_ev_advance();
-            v = (v == pp_ev_rel()) ? 1L : 0L;
-        }
-        else if (pp_ev_is_punct(PP_NE)) {
-            pp_ev_advance();
-            v = (v != pp_ev_rel()) ? 1L : 0L;
-        }
+        if (pp_ev_is_punct(PP_EQ))
+            ne = 0;
+        else if (pp_ev_is_punct(PP_NE))
+            ne = 1;
         else
             break;
+        pp_ev_advance();
+        r = pp_ev_rel();
+        v = ((v == r) != ne) ? 1L : 0L;     /* same 32 bits either way */
+        pp_ev_u = 0;
     }
     return v;
 }
@@ -1033,15 +1334,14 @@ static long
 pp_ev_bitand()
 {
     long            v;
+    int             u;
 
     v = pp_ev_eq();
-    for (;;) {
-        if (pp_ev_is_punct('&')) {
-            pp_ev_advance();
-            v = v & pp_ev_eq();
-        }
-        else
-            break;
+    while (pp_ev_is_punct('&')) {
+        u = pp_ev_u;
+        pp_ev_advance();
+        v = v & pp_ev_eq();
+        pp_ev_u |= u;
     }
     return v;
 }
@@ -1050,15 +1350,14 @@ static long
 pp_ev_bitxor()
 {
     long            v;
+    int             u;
 
     v = pp_ev_bitand();
-    for (;;) {
-        if (pp_ev_is_punct('^')) {
-            pp_ev_advance();
-            v = v ^ pp_ev_bitand();
-        }
-        else
-            break;
+    while (pp_ev_is_punct('^')) {
+        u = pp_ev_u;
+        pp_ev_advance();
+        v = v ^ pp_ev_bitand();
+        pp_ev_u |= u;
     }
     return v;
 }
@@ -1067,15 +1366,14 @@ static long
 pp_ev_bitor()
 {
     long            v;
+    int             u;
 
     v = pp_ev_bitxor();
-    for (;;) {
-        if (pp_ev_is_punct('|')) {
-            pp_ev_advance();
-            v = v | pp_ev_bitxor();
-        }
-        else
-            break;
+    while (pp_ev_is_punct('|')) {
+        u = pp_ev_u;
+        pp_ev_advance();
+        v = v | pp_ev_bitxor();
+        pp_ev_u |= u;
     }
     return v;
 }
@@ -1093,6 +1391,7 @@ pp_ev_land()
             /* Always parse RHS -- do not short-circuit the token walk. */
             r = pp_ev_bitor();
             v = (v && r) ? 1L : 0L;
+            pp_ev_u = 0;
         }
         else
             break;
@@ -1101,7 +1400,7 @@ pp_ev_land()
 }
 
 static long
-pp_eval_lor()
+pp_ev_lor()
 {
     long            v;
     long            r;
@@ -1112,11 +1411,34 @@ pp_eval_lor()
             pp_ev_advance();
             r = pp_ev_land();
             v = (v || r) ? 1L : 0L;
+            pp_ev_u = 0;
         }
         else
             break;
     }
     return v;
+}
+
+/* Top of #if expressions: logical-OR-expression ? expression : conditional. */
+static long
+pp_eval_lor()
+{
+    long            v, a, b;
+    int             u;
+
+    v = pp_ev_lor();
+    if (!pp_ev_is_punct('?'))
+        return v;
+    pp_ev_advance();
+    a = pp_eval_lor();
+    u = pp_ev_u;
+    if (pp_ev_is_punct(':'))
+        pp_ev_advance();
+    else
+        error(ERR_PUNCT, "expected : in #if");
+    b = pp_eval_lor();
+    pp_ev_u |= u;                   /* usual conversions of the two arms */
+    return v ? a : b;
 }
 
 /*
@@ -1219,7 +1541,7 @@ doelse()
             break;
         }
     }
-    ac_getline(incldepth == 0);
+    pp_tail_getline(incldepth == 0);
 }
 
 void
@@ -1231,14 +1553,14 @@ doifdef(mode)
     if (prestat == ps_ignore) {
         if (prepdepth >= 32) {
             error(ERR_PREPROC, "preprocessor nesting too deep");
-            ac_getline(incldepth == 0);
+            pp_tail_getline(incldepth == 0);
             return;
         }
         inclstat[prepdepth] = prestat;
         inclprep[prepdepth++] = premode;
         prestat = ps_ignore;
         premode = pr_all;
-        ac_getline(incldepth == 0);
+        pp_tail_getline(incldepth == 0);
         return;
     }
 
@@ -1248,13 +1570,13 @@ doifdef(mode)
 
     if (!pp_ident_token()) {
         error(ERR_DEFINE, "identifier expected");
-        ac_getline(incldepth == 0);
+        pp_tail_getline(incldepth == 0);
         return;
     }
 
     if (prepdepth >= 32) {
         error(ERR_PREPROC, "preprocessor nesting too deep");
-        ac_getline(incldepth == 0);
+        pp_tail_getline(incldepth == 0);
         return;
     }
     inclstat[prepdepth] = prestat;
@@ -1272,7 +1594,7 @@ doifdef(mode)
         if (sp == NULL) /* compile section  */
             prestat = ps_do;
     }
-    ac_getline(incldepth == 0);
+    pp_tail_getline(incldepth == 0);
 }
 
 void
@@ -1283,20 +1605,20 @@ doif()
     if (prestat == ps_ignore) {
         if (prepdepth >= 32) {
             error(ERR_PREPROC, "preprocessor nesting too deep");
-            ac_getline(incldepth == 0);
+            pp_tail_getline(incldepth == 0);
             return;
         }
         inclstat[prepdepth] = prestat;
         inclprep[prepdepth++] = premode;
         prestat = ps_ignore;
         premode = pr_all;
-        ac_getline(incldepth == 0);
+        pp_tail_getline(incldepth == 0);
         return;
     }
 
     if (prepdepth >= 32) {
         error(ERR_PREPROC, "preprocessor nesting too deep");
-        ac_getline(incldepth == 0);
+        pp_tail_getline(incldepth == 0);
         return;
     }
     inclstat[prepdepth] = prestat;
@@ -1318,7 +1640,7 @@ doif()
     if (value != 0)     /* compile section  */
         prestat = ps_do;
 
-    ac_getline(incldepth == 0);
+    pp_tail_getline(incldepth == 0);
 }
 
 /*
@@ -1331,6 +1653,7 @@ pp_collect_arg(stop_comma)
     int             stop_comma;
 {
     char           *buf;
+    char           *r;
     int             cap;
     int             len;
     int             paren;
@@ -1413,8 +1736,15 @@ pp_collect_arg(stop_comma)
     while (len > 0 && pp_is_white((unsigned char) buf[len - 1]))
         len--;
     buf[len] = '\0';
+    /*
+     * litlate while still global: funcbottom/release_local of the
+     * previous function must not free this argument.  STUB_VOID(a)
+     * then STUB_VOID(b) starts the second expansion in block()
+     * getsym, then frees locblk and leaves lptr in freed text.
+     */
+    r = litlate(buf);
     --global_flag;
-    return litlate(buf);
+    return r;
 }
 
 char *
@@ -1559,6 +1889,7 @@ pp_expand_replacement(repl, formals)
     char           *left;
     char           *right;
     char           *pasted;
+    char           *strized;
     PPTOKEN        *next;
 
     out = NULL;
@@ -1572,9 +1903,18 @@ pp_expand_replacement(repl, formals)
                 formal = pp_find_formal(formals, next->text);
                 if (formal != NULL) {
                     argtoks = pp_arg_tokens(formal);
-                    pp_list_append(&out, &tail,
-                        pp_tok_new(PPT_STRING, 0, pp_stringize(argtoks)));
+                    strized = pp_stringize(argtoks);
                     t = next->next;
+                    /*
+                     * #name " is not built" (lha STUB_*): fold into one
+                     * string so the body is a single sconst argument.
+                     */
+                    if (t != NULL && t->kind == PPT_STRING && t->text != NULL) {
+                        strized = pp_join_string_lits(strized, t->text);
+                        t = t->next;
+                    }
+                    pp_list_append(&out, &tail,
+                        pp_tok_new(PPT_STRING, 0, strized));
                     continue;
                 }
             }
@@ -1639,11 +1979,15 @@ pp_expand_replacement(repl, formals)
             continue;
         }
 
-        /* Formal parameter substitution (prescan: use arg tokens as-is). */
+        /* Formal substitution: C prescan expands the argument first.
+         * STR(__VERSION__) / TOSTRING(__FILE__) need this; # / ## above
+         * do not expand (stringize and paste see the raw tokens).
+         */
         if (t->kind == PPT_IDENT) {
             formal = pp_find_formal(formals, t->text);
             if (formal != NULL) {
                 argtoks = pp_arg_tokens(formal);
+                argtoks = pp_expand_object_macros(argtoks, 0);
                 for (p = argtoks; p != NULL; p = p->next)
                     pp_list_append(&out, &tail, pp_tok_dup(p));
                 t = t->next;
@@ -1664,6 +2008,7 @@ prepdefine(sp)
     SYM            *sp1;
     PPTOKEN        *repl;
     PPTOKEN        *expanded;
+    char           *loc;
     int             n;
 
     if (sp == NULL)
@@ -1691,7 +2036,12 @@ prepdefine(sp)
     getch();
 
     while (sp1 != NULL) {
-        if (sp1->value.i == 1)
+        /*
+         * The variadic formal is recognised by name: value.i == 1 marks it
+         * only until the first use stores the argument text in value.s
+         * (same union), after which a second M(a, b, c) split at commas.
+         */
+        if (strcmp(sp1->name, "__VA_ARGS__") == 0)
             sp1->value.s = getvarargs(prepbuffer);
         else
             sp1->value.s = getparm(prepbuffer);
@@ -1707,20 +2057,26 @@ prepdefine(sp)
     }
     getch();
 
+    /*
+     * Hold global_flag through the final litlate.  block() getsym
+     * after a function already starts the next STUB_* expansion;
+     * funcbottom then release_local() would free that text.
+     */
     ++global_flag;
     repl = pp_tokenize(sp->value.s != NULL ? sp->value.s : "");
     expanded = pp_expand_replacement(repl, sp->tp->lst.head);
 
     prepbuffer[0] = '$';
-    n = pp_list_to_text(expanded, prepbuffer + 1, 1023);
+    n = pp_list_to_text(expanded, prepbuffer + 1, MAX_LINE - 1);
     if (n < 0) {
         prepbuffer[1] = '\0';
         error(ERR_DEFINE, "macro expansion too long");
     }
+    loc = litlate(prepbuffer + 1);
     --global_flag;
     pp_list_free(repl);
     pp_list_free(expanded);
-    return litlate(prepbuffer + 1);
+    return loc;
 }
 
 void
@@ -1729,14 +2085,14 @@ doasm()
     if (prestat == ps_ignore) {
         if (prepdepth >= 32) {
             error(ERR_PREPROC, "preprocessor nesting too deep");
-            ac_getline(incldepth == 0);
+            pp_tail_getline(incldepth == 0);
             return;
         }
         inclstat[prepdepth] = prestat;
         inclprep[prepdepth++] = premode;
         prestat = ps_ignore;
         premode = pr_all;
-        ac_getline(incldepth == 0);
+        pp_tail_getline(incldepth == 0);
         return;
     }
 
@@ -1746,7 +2102,7 @@ doasm()
     premode = pr_asm;
     prestat = ps_do;
 
-    ac_getline(incldepth == 0);
+    pp_tail_getline(incldepth == 0);
 }
 
 void
@@ -1759,7 +2115,7 @@ doendasm()
         prestat = inclstat[prepdepth];
     }
 
-    ac_getline(incldepth == 0);
+    pp_tail_getline(incldepth == 0);
 }
 
 void
@@ -1768,7 +2124,7 @@ doline()
     struct snode   *snp;
 
     if (prestat == ps_ignore) {
-        ac_getline(incldepth == 0);
+        pp_tail_getline(incldepth == 0);
         return;
     }
 
@@ -1777,7 +2133,7 @@ doline()
     oneline = FALSE;
     if (lastst != iconst) {
         error(ERR_PREPROC, "line number missing");
-        ac_getline(incldepth == 0);
+        pp_tail_getline(incldepth == 0);
         return;
     }
     else {
@@ -1787,7 +2143,7 @@ doline()
         strcpy( __linebuf, itoa(dbxlnum));
         oneline = FALSE;
         if (lastst == eof) {
-            ac_getline(incldepth == 0);
+            pp_tail_getline(incldepth == 0);
             return;
         }
         else if (lastst == sconst) {
@@ -1798,11 +2154,11 @@ doline()
             if (snp != NULL)
                 addauto(snp);
             --global_flag;
-            ac_getline(incldepth == 0);
+            pp_tail_getline(incldepth == 0);
             return;
         }
         error(ERR_PREPROC, "invalid token");
-        ac_getline(incldepth == 0);
+        pp_tail_getline(incldepth == 0);
     }
 }
 
@@ -1823,7 +2179,7 @@ doelif()
         switch (premode) {
         case pr_all:
             /* Nested inside a skipped region -- skip this line. */
-            ac_getline(incldepth == 0);
+            pp_tail_getline(incldepth == 0);
             return;
         case pr_if:
             /* Prior branch false -- will evaluate below. */
@@ -1832,7 +2188,7 @@ doelif()
             break;
         case pr_else:
             error(ERR_DEFINE, "elif after else");
-            ac_getline(incldepth == 0);
+            pp_tail_getline(incldepth == 0);
             return;
         }
     }
@@ -1840,17 +2196,17 @@ doelif()
         switch (premode) {
         case pr_all:
             error(ERR_DEFINE, "elif without matching if");
-            ac_getline(incldepth == 0);
+            pp_tail_getline(incldepth == 0);
             return;
         case pr_if:
             /* Prior #if/#elif true -- skip remainder of the chain. */
             premode = pr_all;
             prestat = ps_ignore;
-            ac_getline(incldepth == 0);
+            pp_tail_getline(incldepth == 0);
             return;
         case pr_else:
             error(ERR_DEFINE, "elif after else");
-            ac_getline(incldepth == 0);
+            pp_tail_getline(incldepth == 0);
             return;
         }
     }
@@ -1864,7 +2220,7 @@ doelif()
     if (value != 0)
         prestat = ps_do;
 
-    ac_getline(incldepth == 0);
+    pp_tail_getline(incldepth == 0);
 }
 
 void
@@ -1875,7 +2231,7 @@ doerror()
     int fmt;
 
     if (prestat == ps_ignore) {
-        ac_getline(incldepth == 0);
+        pp_tail_getline(incldepth == 0);
         return;
     }
 
@@ -1913,9 +2269,11 @@ doerror()
         fprintf(AC_DIAG_STREAM, "Error in %s:%d: %s\n", curfile, lineno, buffer);
         break;
     }
+    /* #error fails the translation (C89 6.8.5): count it so ac exits 1 */
+    ++total_errors;
     oneline = FALSE;
 
-    ac_getline(incldepth == 0);
+    pp_tail_getline(incldepth == 0);
 }
 
 void
@@ -1926,7 +2284,7 @@ dowarning()
     int fmt;
 
     if (prestat == ps_ignore) {
-        ac_getline(incldepth == 0);
+        pp_tail_getline(incldepth == 0);
         return;
     }
 
@@ -1966,7 +2324,7 @@ dowarning()
     }
     oneline = FALSE;
 
-    ac_getline(incldepth == 0);
+    pp_tail_getline(incldepth == 0);
 }
 
 void
@@ -1977,7 +2335,7 @@ dopragma_once()
     int i;
     
     if (prestat == ps_ignore) {
-        ac_getline(incldepth == 0);
+        pp_tail_getline(incldepth == 0);
         return;
     }
 
@@ -2003,7 +2361,7 @@ dopragma_once()
     strcpy(included_files[num_included], curfile);
     num_included++;
     
-    ac_getline(incldepth == 0);
+    pp_tail_getline(incldepth == 0);
 }
 
 void
@@ -2104,7 +2462,7 @@ dopragma_liblike(prefix, listhead)
 }
 
 /*
- * Hex library offset: 1e, 48, 0x1e — not an identifier like FindTask.
+ * Hex library offset: 1e, 48, 0x1e -- not an identifier like FindTask.
  * Distinguishes NDK `#pragma syscall Func off mask` (3 fields) from the
  * 4-field form `#pragma syscall Base Func off mask` used in older tests.
  */
@@ -2182,7 +2540,7 @@ dopragma()
     char           *state_str;
 
     if (prestat == ps_ignore) {
-        ac_getline(incldepth == 0);
+        pp_tail_getline(incldepth == 0);
         return;
     }
 
@@ -2220,12 +2578,12 @@ dopragma()
             msg->next = msgpragma;
             msgpragma = msg;
             --global_flag;
-            ac_getline(incldepth == 0);
+            pp_tail_getline(incldepth == 0);
             return;
         } else {
             error(ERR_PREPROC, "invalid msg state");
             --global_flag;
-            ac_getline(incldepth == 0);
+            pp_tail_getline(incldepth == 0);
             return;
         }
         
@@ -2265,7 +2623,7 @@ dopragma()
 
     oneline = FALSE;
 
-    ac_getline(incldepth == 0);
+    pp_tail_getline(incldepth == 0);
 }
 
 int
@@ -2375,7 +2733,7 @@ preprocess()
         doelse();
     else if (lastst != id && lastst != iconst) {
         error(ERR_PREPROC, "unknown type of command");
-        ac_getline(incldepth == 0);
+        pp_tail_getline(incldepth == 0);
     }
     else if (lastst == iconst) { /* Ignore line labels   */
         dbxlnum = ival - 1; /* set the line number   */
@@ -2394,7 +2752,7 @@ preprocess()
         }
         else if (lastst != eof) 
             error(ERR_PREPROC, NULL);
-        ac_getline(incldepth == 0);
+        pp_tail_getline(incldepth == 0);
     }
     else {
         if (strcmp(lastid, "include") == 0) 
@@ -2425,7 +2783,7 @@ preprocess()
             dopragma();
         else {
             error(ERR_PREPROC, "unknown command");
-            ac_getline(incldepth == 0);
+            pp_tail_getline(incldepth == 0);
         }
     }
 }

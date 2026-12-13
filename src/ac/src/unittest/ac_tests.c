@@ -15,12 +15,11 @@
  * Exit status: 0 if all PASS, 1 if any FAIL.
  *
  * Large-frame tests need ~64K stack (default CLI stack is far too small).
- * Soft-float: set _math so CRT opens mathieeedoubbas / doutrans into
- * the bases the stubs read (avoids math.lib split-base hang).
+ * Soft-float: crt/ac_ieee.lib opens the IEEE libraries on first use.
  */
 static const char *ac_tests_stack_cookie = "$STACK: 65536";
 
-/* CRT opens IEEE libs before main (see crt/ac_crt.c). */
+/* Unused since crt/ac_ieee.lib; kept for old CRTs that still read it. */
 short _math = 1;
 
 alignas(4) char g_pad;
@@ -1699,6 +1698,7 @@ test_bearssl_regress()
     /* 32-bit const fold: shifts/OR must not be clipped to 16-bit icons. */
     expect_long("bearssl/fold/shl_15", (long) (1L << 15), 32768L);
     expect_long("bearssl/fold/shl_20", (long) (1L << 20), 1048576L);
+    expect_long("fold/corpus_size", (long) (256UL * 1024), 262144L);
     hd = BR_HASHDESC(6, 32, 32, 64);
     expect_long("bearssl/fold/hashdesc_lo", (long) (hd & 0xFFFFUL),
                 (long) (6UL | (32UL << 8)));
@@ -1831,6 +1831,7 @@ test_compile_only_notes()
     dejagnu_untested("compile/test_bearssl_patterns.c");
     dejagnu_untested("compile/test_sasc_compiler_specific.c");
     dejagnu_untested("compile/test_sasc_bench_compat.c");
+    dejagnu_untested("compile/test_posix_types.c");
 }
 
 static void

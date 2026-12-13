@@ -1,9 +1,10 @@
 /*
- * hello_dos.c ? ac-self2 + cclib.library smoke test
+ * hello_dos.c - ac-self2 + cclib.library smoke test
  *
  * Exercises CRT LVO stubs: printf/sprintf/fprintf tagcalls, fputs/fflush,
  * strlen/strcpy/strcmp, malloc/free, fopen/fwrite/fread/fclose.
- * Does not fclose stdout/stderr (cclib aliases them).
+ * Leaves stdout/stderr open (diagnostics / Shell); cclib uses distinct
+ * FILE* wrappers even when ErrorOutput shares Output's BPTR.
  *
  * Build (does not rebuild ac-self2):
  *   make hello-dos

@@ -1,3 +1,5 @@
+#ifndef __AC_STAT_H
+#define __AC_STAT_H
 /*
  * Libraries and headers for PDC release 3.3 (C) 1989 Lionel Hummel.
  * PDC Software Distribution (C) 1989 Lionel Hummel and Paul Petersen.
@@ -42,3 +44,5 @@ struct stat {
     time_t st_mtime;   /* Timestamp of last modification of file */
     time_t st_ctime;   /* Timestamp of file creation */
 };
+
+#endif /* __AC_STAT_H */

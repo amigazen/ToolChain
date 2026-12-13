@@ -72,4 +72,12 @@ int wctomb(char *s, wchar_t wchar);
 /* Non-ANSI extensions for compatibility */
 void _abort(void);
 
+/* SAS/C-style builtins: abs / labs in place (Builtins.c) */
+#if defined(__AC__) && !defined(AC_NO_BUILTINS)
+int __builtin_abs(int j);
+long __builtin_labs(long j);
+#define abs(j)      __builtin_abs(j)
+#define labs(j)     __builtin_labs(j)
+#endif
+
 #endif /* STDLIB_H */

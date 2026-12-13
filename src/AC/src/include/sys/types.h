@@ -1,3 +1,5 @@
+#ifndef __AC_SYS_TYPES_H
+#define __AC_SYS_TYPES_H
 /*
  * Libraries and headers for PDC release 3.3 (C) 1989 Lionel Hummel.
  * PDC Software Distribution (C) 1989 Lionel Hummel and Paul Petersen.
@@ -21,3 +23,5 @@ typedef ushort ino_t;
 typedef short dev_t;
 typedef long off_t;
 typedef long time_t;
+
+#endif /* __AC_SYS_TYPES_H */

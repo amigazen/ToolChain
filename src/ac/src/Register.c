@@ -45,6 +45,7 @@ void    gen_pop();
 extern struct amode *make_autocon();
 extern struct amode *make_delta(), *make_immed();
 extern struct amode *copy_addr();
+extern struct amode *makeareg(), *makedreg();
 extern char    *xalloc();
 extern char    *itoa();
 
@@ -255,7 +256,7 @@ initstack()
  * sure the stack is balanced and all of the registers are marked free.
  *
  * Only sr_void / sr_void2 are still on A7.  Other leftover states are
- * allocator bookkeeping — addq'ing them (the recent drain) walked A7
+ * allocator bookkeeping -- addq'ing them (the recent drain) walked A7
  * past the return address and crashed ac-test in print_summary.
  */
 {
@@ -350,6 +351,34 @@ check_float(ap)
     return (NULL);
 }
 
+/*
+ * ap1 is a pushed D0/D1 temporary and ap2, the newer one, now holds the
+ * same register: validate(ap1) would pop over ap2.  For add, sub, and
+ * and or, take ap1 straight from the stack into ap2 instead (the push
+ * is always a longword; the low bytes of these ops do not depend on the
+ * high ones).  ap2 = ap1 op ap2 then; 1 when done, ap1 freed.
+ */
+void            freeop();
+
+int
+validate_into(ap1, ap2, op)
+    struct amode   *ap1, *ap2;
+    enum e_op       op;
+{
+    if (ap1 == NULL || ap2 == NULL || ap1->mode != am_dreg
+        || ap2->mode != am_dreg || (int) ap1->preg > 1
+        || ap1->preg != ap2->preg || datatbl[ap1->deep] != sr_dpush
+        || (op != op_add && op != op_sub && op != op_and && op != op_or))
+        return 0;
+    datatbl[ap1->deep] = sr_data;
+    pop_stack(sr_data, ap1->deep);
+    gen_code(op, 4, pop, ap2);
+    if (op == op_sub)
+        gen_code(op_neg, 4, ap2, NULL);     /* ap2 - ap1 -> ap1 - ap2 */
+    freeop(ap1);
+    return 1;
+}
+
 void
 validate(ap)
 
@@ -365,6 +394,22 @@ validate(ap)
 #if AC_DEBUG
         fprintf(AC_DIAG_STREAM, "DIAG -- validate: NULL argument\n");
 #endif
+        return;
+    }
+
+    /*
+     * d8(An,Dn.l) with An a register variable: only the index Dn can be
+     * a temporary (GenCode gen_index_regbase); deep is the index's.
+     */
+    if (ap->mode == am_indx2 && (int) ap->preg > 1) {
+        struct amode    ix;
+
+        if ((int) ap->sreg > 1)
+            return;
+        ix = *ap;
+        ix.mode = am_dreg;
+        ix.preg = ap->sreg;
+        validate(&ix);
         return;
     }
 
@@ -440,7 +485,11 @@ avail_data(num)
         return (FALSE);
     }
 
-    for (loc = next_addr; loc >= 0; --loc)
+    /*
+     * Scan the data table (this read next_addr, and stepped by 3 from
+     * the D0-D2 days): mul by inline digits smashed a live D1.
+     */
+    for (loc = next_data; loc >= 0; --loc)
         if (imod2(loc) == num)
             break;
 
@@ -453,7 +502,7 @@ avail_data(num)
         case sr_fpush:
             return (TRUE);
         }
-        loc -= 3;
+        loc -= 2;
     }
     return (TRUE);
 }
@@ -499,6 +548,7 @@ temp_addr()
     ap->mode = am_areg;
     ap->preg = (enum e_am) (imod2(next_addr));
     ap->deep = next_addr;
+    ap->tempflag = 1;   /* make_legal(F_VOL) need not copy it */
     ap->signedflag = 1;
 
     addrtbl[next_addr] = sr_addr;
@@ -517,6 +567,33 @@ temp_addr()
     addrtbl[++next_addr] = sr_empty;
 
     return ap;
+}
+
+/*
+ * TRUE when temp_data() can hand out a register without spilling a
+ * live temporary (same scan temp_data does).
+ */
+int
+data_temp_free()
+{
+    int             loc;
+
+    for (loc = next_data - 2; loc >= 0; loc -= 2)
+        if (datatbl[loc] != sr_void)
+            return datatbl[loc] != sr_data && datatbl[loc] != sr_float;
+    return TRUE;
+}
+
+/* true if temp_addr() can return a register without a push */
+int
+addr_temp_free()
+{
+    int             loc;
+
+    for (loc = next_addr - 2; loc >= 0; loc -= 2)
+        if (addrtbl[loc] != sr_void)
+            return addrtbl[loc] != sr_addr;
+    return TRUE;
 }
 
 struct amode   *
@@ -538,6 +615,7 @@ temp_data()
  */
     ap->preg = (enum e_am) (imod2(next_data));
     ap->deep = next_data;
+    ap->tempflag = 1;   /* make_legal(F_VOL) need not copy it */
     ap->signedflag = 1;
 
     datatbl[next_data] = sr_data;
@@ -584,6 +662,7 @@ temp_float()
     ap->mode = am_freg;
     ap->preg = (enum e_am) (imod2(next_data));
     ap->deep = next_data;
+    ap->tempflag = 1;   /* make_legal(F_VOL) need not copy it */
     ap->signedflag = 1;
 
     datatbl[next_data] = sr_float;
@@ -635,6 +714,18 @@ freeop(ap)
 
     if (ap == NULL || ap->mode == am_immed || ap->mode == am_direct)
         return;     /* no registers used */
+
+    if (ap->mode == am_indx2 && (int) ap->preg > 1) {
+        struct amode    ix;     /* register base: free the index */
+
+        if ((int) ap->sreg > 1)
+            return;
+        ix = *ap;
+        ix.mode = am_dreg;
+        ix.preg = ap->sreg;
+        freeop(&ix);
+        return;
+    }
 
     if (ap->mode == am_dreg) {  /* DATA register        */
         if ((int) ap->preg < 2) {   /* D0:D1 temps only     */
@@ -814,7 +905,15 @@ request_reg(ap)
             ap2 = request_addr((int) ap->preg);
             ap2->mode = ap->mode;
             ap2->offset = ap->offset;
+            /* d8(A0,Dn.l*s): Dn is a register variable (gen_index_dreg) */
+            ap2->sreg = ap->sreg;
+            ap2->scale = ap->scale;
             return (ap2);   /* Address register             */
+        }
+        if (ap->mode == am_indx2 && (int) ap->sreg < 2) {
+            /* register base, temporary index: claim the index again */
+            ap2 = request_data((int) ap->sreg);
+            ap->deep = ap2->deep;
         }
         return (ap);
     }

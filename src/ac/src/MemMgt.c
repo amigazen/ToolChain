@@ -90,10 +90,41 @@ xalloc(siz)
 #endif
 
     if (siz > 2048) {
-#if AC_DEBUG
-        fprintf(AC_DIAG_STREAM, "DIAG -- xalloc, size greater than 2048\n" );
-#endif
-        exit(1);
+        /*
+         * Long macro text (Mbed TLS tables run to several KB): a block
+         * of its own, linked behind the current one so that block stays
+         * the one being filled and release frees both as before.
+         */
+        bp = (struct blk *) malloc(sizeof(struct blk) + siz);
+        if (bp == NULL) {
+            fprintf(AC_DIAG_STREAM, "AC: out of memory (%d bytes)\n", siz);
+            exit(AC_FAIL);
+        }
+        memset((char *) bp, 0, sizeof(struct blk) + siz);
+        if (global_flag) {
+            ++glballoc;
+            if (glbblk != NULL) {
+                bp->next = glbblk->next;
+                glbblk->next = bp;
+            } else {
+                bp->next = NULL;
+                glbblk = bp;
+                glbsize = 0;
+                glbindx = siz;
+            }
+        } else {
+            ++localloc;
+            if (locblk != NULL) {
+                bp->next = locblk->next;
+                locblk->next = bp;
+            } else {
+                bp->next = NULL;
+                locblk = bp;
+                locsize = 0;
+                locindx = siz;
+            }
+        }
+        return (char *) bp + BLK_M_OFF;
     }
 
     if (global_flag) {
@@ -112,10 +143,9 @@ for (bp = glbblk; bp; bp = bp->next);
             ++glballoc;
             bp = (struct blk *) malloc( sizeof(struct blk) + 2047 );
             if (bp == NULL) {
-#if AC_DEBUG
-                fprintf(AC_DIAG_STREAM, " not enough memory.\n" );
-#endif
-                exit(1);
+                /* always say why: a silent exit(AC_FAIL) looks like success */
+                fprintf(AC_DIAG_STREAM, "AC: out of memory\n");
+                exit(AC_FAIL);
             }
             memset( (char *)bp, 0, sizeof(struct blk) + 2047 );
             bp->next = glbblk;
@@ -139,10 +169,9 @@ for (bp = glbblk; bp; bp = bp->next);
             ++localloc;
             bp = (struct blk *) malloc( sizeof(struct blk) + 2047 );
             if (bp == NULL) {
-#if AC_DEBUG
-                fprintf(AC_DIAG_STREAM, " not enough local memory.\n" );
-#endif
-                exit(1);
+                /* always say why: a silent exit(AC_FAIL) looks like success */
+                fprintf(AC_DIAG_STREAM, "AC: out of memory\n");
+                exit(AC_FAIL);
             }
             memset( (char *)bp, 0, sizeof(struct blk) + 2047 );
             bp->next = locblk;
@@ -292,6 +321,47 @@ safe_lmod(a, b)
 }
 
 
+/*
+ * Deferred functions (Func.c fdefer_*): a function's local heap is set
+ * aside whole and put back to generate it later.
+ */
+void
+local_take(blk, size, indx)
+    char          **blk;
+    long           *size, *indx;
+{
+    *blk = (char *) locblk;
+    *size = locsize;
+    *indx = locindx;
+    locblk = NULL;
+    locsize = 0;
+    locindx = 0;
+}
+
+void
+local_give(blk, size, indx)
+    char           *blk;
+    long            size, indx;
+{
+    locblk = (struct blk *) blk;
+    locsize = size;
+    locindx = indx;
+}
+
+/* bytes held by a local heap set aside (2K blocks; big ones count 2K) */
+long
+local_bytes(blk)
+    char           *blk;
+{
+    struct blk     *bp;
+    long            n;
+
+    n = 0;
+    for (bp = (struct blk *) blk; bp != NULL; bp = bp->next)
+        n += 2048;
+    return n;
+}
+
 void
 release_local()
 {
@@ -312,6 +382,7 @@ release_local()
     locblk = 0;
     locsize = 0;
     lsyms.head = NULL;
+    labsyms.head = labsyms.tail = NULL;
 
     if (!Options.Quiet) {
         if (lastfunc != NULL && lastfunc->name != NULL)

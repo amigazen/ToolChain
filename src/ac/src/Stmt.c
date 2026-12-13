@@ -41,12 +41,22 @@
 #include        "Gen.h"
 #include        "Cglbdec.h"
 
-extern char     in_line[];
+extern char    *in_line;
 extern char     infile[];
 extern int      in_line_used;
 
 extern int      dbxlnum;
 extern long     intexpr();
+extern long     intexpr_ll();
+
+/*
+ * The switch being parsed has a long long value (sw_ll): its cases keep
+ * the high halves for codegen (ll_switch_selector).  sw_hpos/sw_hneg:
+ * the high half of every case whose low half is >= 0 / < 0.
+ */
+static int      sw_ll = 0;
+static int      sw_hpos_set, sw_hneg_set;
+static long     sw_hpos, sw_hneg;
 extern SYM     *search();
 extern TYP     *expression();
 extern char    *itoa();
@@ -92,6 +102,8 @@ makesnode(ty)
     snp->s1 = snp->s2 = snp->next = NULL;
     snp->label = NULL;
     snp->exp = NULL;
+    snp->line = lineno;     /* -g: DEBUGLINE before its code */
+    snp->file = curfile;
 
     return (snp);
 }
@@ -438,7 +450,24 @@ casestmt()
         getsym();
         snp->s2 = (struct snode *) NULL;
         snp->stype = st_case;
-        caselab = intexpr();    /* This is rather strange code */
+        if (sw_ll) {
+            long            hi;
+
+            caselab = intexpr_ll(&hi);
+            if (caselab >= 0 ? (sw_hpos_set && hi != sw_hpos)
+                : (sw_hneg_set && hi != sw_hneg))
+                error(ERR_SYNTAX, "64-bit case values this far apart");
+            if (caselab >= 0) {
+                sw_hpos = hi;
+                sw_hpos_set = 1;
+            }
+            else {
+                sw_hneg = hi;
+                sw_hneg_set = 1;
+            }
+        }
+        else
+            caselab = intexpr();    /* This is rather strange code */
         snp->label = (long *) caselab;  /* To recase the label, as
                          * ptr */
     }
@@ -454,10 +483,15 @@ casestmt()
     head = NULL;
 
     while (lastst != end && lastst != kw_case && lastst != kw_default) {
+        struct snode   *s;
+
+        s = statement();        /* NULL for an empty statement: case 1: ; */
+        if (s == NULL)
+            continue;
         if (head == NULL)
-            head = tail = statement();
+            head = tail = s;
         else
-            tail->next = statement();
+            tail->next = s;
         while (tail->next != NULL)
             tail = tail->next;
     }
@@ -500,13 +534,25 @@ switchstmt()
 {
     struct snode   *snp;
     struct snode   *head, *tail;
+    TYP            *tp;
+    int             o_ll, o_ps, o_ns;
+    long            o_hp, o_hn;
 
     snp = makesnode(st_switch);
     getsym();
     needpunc(openpa);
-    if (expression(&(snp->exp)) == NULL)
+    if ((tp = expression(&(snp->exp))) == NULL)
         error(ERR_EXPREXPECT, NULL);
     needpunc(closepa);
+    o_ll = sw_ll;
+    o_ps = sw_hpos_set;
+    o_ns = sw_hneg_set;
+    o_hp = sw_hpos;
+    o_hn = sw_hneg;
+    sw_ll = tp != NULL
+        && (tp->type == bt_longlong || tp->type == bt_ulonglong);
+    sw_hpos_set = sw_hneg_set = 0;
+    sw_hpos = sw_hneg = 0;
     needpunc(begin);
     /*
      * C89 compound-statement: declarations may appear before the first
@@ -532,8 +578,23 @@ switchstmt()
     getsym();
     if (checkcases(head))
         error(ERR_DUPCASE, NULL);
+    /*
+     * long long switch (codegen tells by is_ll_expr): value is the high
+     * half of the cases with a low half >= 0, label that of the others.
+     */
+    snp->value = sw_ll ? sw_hpos : 0;
+    snp->label = sw_ll ? (long *) sw_hneg : NULL;
+    sw_ll = o_ll;
+    sw_hpos_set = o_ps;
+    sw_hneg_set = o_ns;
+    sw_hpos = o_hp;
+    sw_hneg = o_hn;
     return snp;
 }
+
+extern void     widen_ll();
+
+int             func_ret_value = 0;   /* this function returns a value */
 
 struct snode   *
 retstmt()
@@ -545,6 +606,8 @@ retstmt()
     snp = makesnode(st_return);
     getsym();
     tp = expression(&(snp->exp));
+    if (tp != NULL)
+        func_ret_value = 1;     /* D0/D1 live at rts (PeepGen) */
 
     if (tp != NULL) {
         switch (tp->type) {
@@ -562,11 +625,23 @@ retstmt()
                 snp->exp = makenode( en_cdl, snp->exp, NULL );
             break;
 
+        case bt_longlong:
+        case bt_ulonglong:
+            /* 64-bit value from a 32-bit function: keep the low longword. */
+            if (ftype != bt_longlong && ftype != bt_ulonglong
+                && ftype != bt_float && ftype != bt_double
+                && ftype != bt_void && ftype != bt_struct
+                && ftype != bt_union)
+                snp->exp = makenode( en_llcl, snp->exp, NULL );
+            break;
+
         default:
             if (ftype == bt_double)
                 snp->exp = makenode( en_cld, snp->exp, NULL );
             else if (ftype == bt_float) 
                 snp->exp = makenode( en_clf, snp->exp, NULL );
+            else if (ftype == bt_longlong || ftype == bt_ulonglong)
+                widen_ll(&(snp->exp), tp);
             break;
         }
     }
@@ -650,7 +725,7 @@ compound(look_ahead)
     /*
      * C99: declarations may appear after statements.  Splice each
      * dodecl's auto-init stmts into the block list in source order
-     * (do not prepend all inits at the end — that reorders mid-block
+     * (do not prepend all inits at the end -- that reorders mid-block
      * decls ahead of earlier statements).
      */
     autohead = autotail = NULL;
@@ -741,13 +816,13 @@ labelstmt()
     SYM            *sp;
 
     snp = makesnode(st_label);
-    if ((sp = search(lastid, lsyms.head)) == NULL) {
+    if ((sp = search(lastid, labsyms.head)) == NULL) {
         sp = (SYM *) xalloc(SZ_SYM);
         sp->name = litlate(lastid);
         sp->storage_class = sc_label;
         sp->tp = NULL;
         sp->value.i = nextlabel++;
-        insert(sp, &lsyms);
+        insert(sp, &labsyms);
     }
     else {
         if (sp->storage_class != sc_ulabel)
@@ -782,13 +857,13 @@ gotostmt()
         return NULL;
     }
     snp = makesnode(st_goto);
-    if ((sp = search(lastid, lsyms.head)) == NULL) {
+    if ((sp = search(lastid, labsyms.head)) == NULL) {
         sp = (SYM *) xalloc(SZ_SYM);
         sp->name = litlate(lastid);
         sp->value.i = nextlabel++;
         sp->storage_class = sc_ulabel;
         sp->tp = NULL;
-        insert(sp, &lsyms);
+        insert(sp, &labsyms);
     }
     getsym();       /* get past label name */
     if (lastst != end)

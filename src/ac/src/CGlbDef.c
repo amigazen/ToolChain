@@ -61,14 +61,20 @@ struct OptTab {
     int             ShowColumn;
     int             Parms;
     int             Cpu020;
+    int             CodeFar;
+    int             MathCall;
+    int             DataNear;
 } Options;
 
 int             lineno = 0;
 int             nextlabel = 0;
 int             lastch = 0;
+long            getsym_calls = 0;  /* every getsym(); compile() uses it to detect no progress */
 int             lastst = (int) id; /* int: A68k link needs DC.l; enum is DC.w + leaks into lastid */
 char            lastid[MAX_IDP1] = "";
 char            laststr[MAX_STLP1] = "";
+/* bytes in laststr for an sconst: "\0" escapes make strlen too short */
+int             laststr_len = 0;
 char           *curfile;
 long            ival = 0;
 long            ival_hi = 0;   /* high 32 bits of integer constant (LL/ULL) */
@@ -77,7 +83,8 @@ int             rval_float_suffix = 0; /* 0=double, 1=float (f/F), 2=long double
 double          rval;
 
 TABLE           gsyms = {NULL, NULL},
-                lsyms = {NULL, NULL};
+                lsyms = {NULL, NULL},
+                labsyms = {NULL, NULL};  /* goto labels: own name space (C89 6.1.2.3) */
 
 SYM            *lastfunc = NULL;
 SYM            *lasthead = NULL;
@@ -114,6 +121,9 @@ TABLE           cmd_local = {NULL, NULL};
 
 int             save_mask = 0;  /* register save mask    */
 int             omit_frame = 0; /* SAS/C-style frameless leaf (params via A7) */
+int             frame_pseudo = 0;
+int             volatile_fn = 0;    /* ... in the function being compiled */
+int             volatile_seen = 0;  /* a volatile object was read or written */   /* frame refs use A8 until PeepGen picks A7 or A5 */
 int             PdcFlags = 0;   /* Flags to load libraries   */
 int             inline_retlab = -1;
 struct ac_inline ac_inlines[AC_MAX_INLINE];

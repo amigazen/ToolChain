@@ -1,4 +1,6 @@
-/* Test file for __regargs and __stdargs calling conventions */
+/* Test file for __regargs and __stdargs calling conventions.
+ * __regargs is @name (D0/D1, A0/A1); __stdargs and main stay _name.
+ */
 
 /* Test __regargs - parameters passed in registers */
 __regargs int regargs_func(int a, int b, int c) {

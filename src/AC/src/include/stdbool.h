@@ -5,8 +5,9 @@
 
 /*
  * AC treats bool, true, and false as built-in keywords (C23-style).
- * Do not #define true/false - the preprocessor would replace them with
- * "1"/"0" and the lexer would then reject the define operands.
+ * #define true/false is accepted (lastid is the macro name after searchkw)
+ * so Dhrystone and SAS/C compiler.h compile; after the define, uses expand
+ * to 1/0 as those sources expect.
  *
  * C99 programs that only #include <stdbool.h> still see true/false/bool
  * via the keywords.  __bool_true_false_are_defined remains for feature tests.

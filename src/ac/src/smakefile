@@ -1,4 +1,4 @@
-# AC 4.0 — AmigaOS build (SAS/C smake)
+# AC 4.1 -- AmigaOS build (SAS/C smake)
 #
 # Run from THIS directory (github/TCC/src/ac/src):
 #
@@ -22,7 +22,7 @@
 #
 #   github/TCC/src/ac/Makefile     (Mac/Linux, cc/clang)
 #
-# Self-host assembly (ac → bootstrap/*.s, no link):
+# Self-host assembly (ac -> bootstrap/*.s, no link):
 #
 #   make bootstrap
 
@@ -52,7 +52,8 @@ LIBS	= sc:lib/sc.lib sc:lib/scm.lib lib:amiga.lib
 OBJS=	Analyze.o Expr.o Init.o Optimize.o Register.o Func.o Force.o \
 		Intexpr.o Outcode.o Searchkw.o GenCode.o GenFloat.o List.o \
 		Peepgen.o Stmt.o Cmain.o FrontEnd.o ParseCc.o GenStmt.o Memmgt.o \
-		Precomp.o Preproc.o Pptoken.o Decl.o Getsym.o Symbol.o Builtins.o
+		Precomp.o Preproc.o Pptoken.o Decl.o Getsym.o Symbol.o Builtins.o \
+		RegArgs.o
 OBJSS=  Cglbdef.o
 
 # The following files, along with 'config.h' are required in order to use Manx
@@ -161,6 +162,9 @@ Symbol.o: Symbol.c
 Builtins.o: Builtins.c 
 	sc $(DEBUG) Builtins.c
 
+RegArgs.o: RegArgs.c
+	sc $(DEBUG) RegArgs.c
+
 Cglbdef.o: Cglbdef.c 
 	sc $(DEBUG) Cglbdef.c
 
@@ -170,7 +174,7 @@ Getopt.o: Getopt.c
 
 # Assembler reference dump via SAS/C + omd (no link).
 # Compare against bootstrap/ac and bootstrap/self from GNU make.
-# Per SASC6V2:  sc … file.c ; omd >file.s file.o
+# Per SASC6V2:  sc ... file.c ; omd >file.s file.o
 bootstrap-sasc:
 	-makedir bootstrap
 	-makedir $(OUTDIR_SASC)

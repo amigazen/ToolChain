@@ -1,3 +1,5 @@
+#ifndef __AC_VARARGS_H
+#define __AC_VARARGS_H
 /*
  * Libraries and headers for PDC release 3.3 (C) 1989 Lionel Hummel.
  * PDC Software Distribution (C) 1989 Lionel Hummel and Paul Petersen.
@@ -25,3 +27,5 @@ typedef         char *va_list;
 #define         va_arg(X,T)     ((T *)(X += sizeof(T)))[-1]
 #define         va_end(X)
 
+
+#endif /* __AC_VARARGS_H */

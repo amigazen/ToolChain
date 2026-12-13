@@ -1,3 +1,5 @@
+#ifndef __AC_TIME_H
+#define __AC_TIME_H
 /*
  * Libraries and headers for PDC release 3.3 (C) 1989 Lionel Hummel.
  * PDC Software Distribution (C) 1989 Lionel Hummel and Paul Petersen.
@@ -42,3 +44,5 @@ extern double     difftime();
 
 extern double     jday();
 extern int        dayofw();
+
+#endif /* __AC_TIME_H */
