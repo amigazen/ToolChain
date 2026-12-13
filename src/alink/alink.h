@@ -10,7 +10,7 @@
 
 #define ALINK_SECNAMESZ  240
 #define ALINK_DEF_HASHTAB 4096
-#define ALINK_DEF_HUNKS_PER_UNIT 16
+#define ALINK_DEF_HUNKS_PER_UNIT 256
 #define ALINK_PHX_MAGIC  0x50485821UL  /* 'PHX!' */
 
 struct Section {
@@ -22,6 +22,12 @@ struct Section {
     struct Hunk *hunk_head;
     struct Hunk *hunk_tail;
     char section_name[ALINK_SECNAMESZ];
+};
+
+/* One HUNK_DEBUG block of an input hunk: p points at its size long. */
+struct DebugBlock {
+    struct DebugBlock *next;
+    unsigned char *p;
 };
 
 struct Hunk {
@@ -38,7 +44,7 @@ struct Hunk {
     unsigned char *hunk_near_reloc;
     unsigned char *hunk_extern;
     unsigned char *hunk_symbol;
-    unsigned char *hunk_debug;
+    struct DebugBlock *hunk_debug;  /* every HUNK_DEBUG block, in order */
     short num_xrefs;
     unsigned char *xref_relocs;
     struct Unit *unit_struct;
@@ -56,6 +62,7 @@ struct Unit {
     char *name;
     char name_buffer[ALINK_SECNAMESZ];
     int overlay_node;  /* -1 = root, 0.. = overlay node index */
+    int from_lib;      /* unit came from a library (messages name the unit) */
 };
 
 /* One overlay node in the tree (level, ordinate, file list, section lists). */
@@ -99,6 +106,23 @@ struct JumpStubRef {
     unsigned long stub_off;
 };
 
+/*
+ * EXT_REF16 (bsr/jsr d16(PC) to an XREF) that cannot reach its target
+ * (another section, or more than 32K away): the reference goes to a
+ * 6-byte JMP.L stub placed right after the calling hunk (an ALV).
+ * So does a RELOC16 branch inside one section that is out of reach
+ * (an object whose code is over 32K).
+ */
+struct Ref16Stub {
+    struct Ref16Stub *next;
+    struct Hunk *ref_hunk;
+    struct XDEF *xdef;          /* EXT_REF16 target, or 0 for a RELOC16 */
+    struct Hunk *tgt_hunk;      /* RELOC16 target hunk ... */
+    long tgt_off;               /* ... and the offset in it */
+    struct Hunk *stub_hunk;
+    unsigned long stub_off;
+};
+
 struct ObjectFile {
     struct ObjectFile *next;
     unsigned long size;
@@ -122,14 +146,21 @@ struct LinkerContext {
     int rem_empty;
     int return_code;
     int lib_unit;
+    /* LIBRARY arguments (pointer identity): their units link on demand */
+    char **lib_paths;
+    int n_lib_paths;
+    int lib_paths_cap;
     int chip_opt;
     int fast_opt;
     int res_opt;
     int frag_opt;
     int verbose;
+    int link_errors;      /* undefined symbols, bad PC-relative refs */
     int quiet;
     const char *verify_file;
     FILE *msg_file;
+    char **arg_strings;   /* WITH-file tokens, kept until alink_clear */
+    int n_arg_strings;
     const char *map_file;
     char map_opts[16];
     const char *xref_file;
@@ -169,6 +200,9 @@ struct LinkerContext {
     struct Section *merged_data;
     struct Section *merged_bss;
     struct Section *data_bas_sec;  /* section used for __DATA_BAS_ */
+    struct Section *near_sec;      /* small-data section: _LinkerDB - 0x7FFE */
+    unsigned long near_bss_off;    /* __BSSBAS: BSS part of near_sec */
+    unsigned long near_bss_len;    /* its length in bytes */
     unsigned long data_len_lw;     /* data size in longwords for __DATA_LEN */
     unsigned long bss_len_lw;      /* bss size in longwords for __BSS_LEN */
     struct Unit *units;
@@ -188,6 +222,7 @@ struct LinkerContext {
     struct Section *overlay_stub_sec;  /* root code section holding JSR @ovlyMgr + DC.W index stubs */
     struct JumpStubRef *jump_stub_refs;   /* cross-section RELOC16/8: ref -> stub mapping */
     struct JumpStubRef *jump_stub_refs_tail;
+    struct Ref16Stub *ref16_stubs;        /* ALVs for out-of-range EXT_REF16 */
 };
 
 void alink_init(struct LinkerContext *ctx);
@@ -211,6 +246,13 @@ struct Section *create_section_overlay(struct LinkerContext *ctx, unsigned long 
 void combine_bss_onto_data(struct LinkerContext *ctx);
 void prepare_overlay_stubs(struct LinkerContext *ctx);
 void prepare_jump_stubs(struct LinkerContext *ctx);
+void prepare_ref16_stubs(struct LinkerContext *ctx);
+void merge_near_data(struct LinkerContext *ctx);
+/* _LinkerDB = start of the small-data section + NEAR_BIAS (SAS/C, vlink) */
+#define NEAR_BIAS 0x7FFEL
+struct Ref16Stub *find_ref16_stub(struct LinkerContext *ctx, struct Hunk *h, struct XDEF *xdef);
+struct Ref16Stub *find_reloc16_stub(struct LinkerContext *ctx, struct Hunk *h, struct Hunk *th, long toff);
+int ref16_is_branch(struct Hunk *h, unsigned long off);
 void set_section_ids(struct LinkerContext *ctx);
 void calc_hunk_offsets(struct LinkerContext *ctx);
 void resolve_common(struct LinkerContext *ctx);
@@ -228,5 +270,13 @@ unsigned long read_be32(const unsigned char *p);
 unsigned long read_be32_at(const unsigned char *base, unsigned long off);
 void write_be32(unsigned char *p, unsigned long v);
 int write_be32_file(FILE *f, unsigned long v);
+
+void alink_error(struct LinkerContext *ctx, const char *fmt, ...);
+void alink_error_at(struct LinkerContext *ctx, const char *where, const char *fmt, ...);
+void alink_warning(struct LinkerContext *ctx, const char *fmt, ...);
+void alink_note(struct LinkerContext *ctx, const char *fmt, ...);
+const char *alink_symname(const unsigned char *p);
+const char *alink_hunk_type_name(unsigned long type);
+const char *alink_hunk_where(struct Hunk *h, unsigned long off, int with_off);
 
 #endif

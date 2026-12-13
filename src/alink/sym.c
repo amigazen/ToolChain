@@ -173,28 +173,44 @@ struct XDEF *alink_find_xdef(struct LinkerContext *ctx, const unsigned char *nam
     return (struct XDEF *)0;
 }
 
+/* True when the XREF sits in a unit that is part of the link. */
+static int xref_live(struct XREF *xref)
+{
+    struct Unit *u;
+
+    if (!xref->xref_hunk)
+        return 1;
+    u = xref->xref_hunk->unit_struct;
+    return u == (struct Unit *)0 || u->select;
+}
+
+/*
+ * Select library units by reference, Blink style: only XREFs of units
+ * already in the link pull in more units, repeated until nothing new is
+ * selected.  An unselected library module's own XREFs (amiga.lib's
+ * _GfxBase etc.) must neither drag other modules in nor be reported.
+ * Undefined symbols are reported once each, after the selection settles.
+ */
 void select_units(struct LinkerContext *ctx)
 {
     struct XREF *xref;
+    struct XREF *seen;
     unsigned long name_len_lw;
     struct XDEF *xdef;
     int changed;
+    int dup;
+    int nrefs;
     unsigned char *p;
 
     do {
         changed = 0;
-        xref = ctx->xref_list;
-        while (xref) {
-            if (xref->xref_xdef) {
-                xref = xref->next;
+        for (xref = ctx->xref_list; xref; xref = xref->next) {
+            if (xref->xref_xdef || !xref_live(xref))
                 continue;
-            }
             p = xref->xref_ptr;
             name_len_lw = read_be32(p) & 0x00FFFFFFUL;
-            if (name_len_lw == 0) {
-                xref = xref->next;
+            if (name_len_lw == 0)
                 continue;
-            }
             xdef = alink_find_xdef(ctx, p + 4, (unsigned int)name_len_lw);
             if (xdef) {
                 xref->xref_xdef = xdef;
@@ -202,14 +218,43 @@ void select_units(struct LinkerContext *ctx)
                     xdef->xdef_unit->select = 1;
                     changed = 1;
                 }
-            } else {
-                fprintf(stderr, "alink: undefined symbol '");
-                if (name_len_lw * 4 < 64) {
-                    fwrite(p + 4, 1, (size_t)(name_len_lw * 4), stderr);
-                }
-                fprintf(stderr, "'\n");
             }
-            xref = xref->next;
         }
     } while (changed);
+
+    for (xref = ctx->xref_list; xref; xref = xref->next) {
+        if (xref->xref_xdef || !xref_live(xref))
+            continue;
+        p = xref->xref_ptr;
+        name_len_lw = read_be32(p) & 0x00FFFFFFUL;
+        if (name_len_lw == 0)
+            continue;
+        dup = 0;
+        for (seen = ctx->xref_list; seen != xref; seen = seen->next) {
+            if (!seen->xref_xdef && xref_live(seen)
+                && read_be32(seen->xref_ptr) == read_be32(p)
+                && memcmp(seen->xref_ptr + 4, p + 4,
+                       (size_t)(name_len_lw * 4)) == 0) {
+                dup = 1;
+                break;
+            }
+        }
+        if (dup)
+            continue;
+        /* First referencing file, and how many other places refer to it. */
+        nrefs = 0;
+        for (seen = xref->next; seen; seen = seen->next) {
+            if (!seen->xref_xdef && xref_live(seen)
+                && read_be32(seen->xref_ptr) == read_be32(p)
+                && memcmp(seen->xref_ptr + 4, p + 4, (size_t)(name_len_lw * 4)) == 0)
+                nrefs++;
+        }
+        if (nrefs)
+            alink_error(ctx, "undefined symbol '%s', referenced from %s and %d other place%s",
+                alink_symname(p), alink_hunk_where(xref->xref_hunk, 0, 0),
+                nrefs, nrefs == 1 ? "" : "s");
+        else
+            alink_error(ctx, "undefined symbol '%s', referenced from %s",
+                alink_symname(p), alink_hunk_where(xref->xref_hunk, 0, 0));
+    }
 }

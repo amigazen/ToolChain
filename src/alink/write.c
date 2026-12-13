@@ -5,197 +5,275 @@
  */
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <errno.h>
 #include "alink.h"
 #include "doshunks.h"
+
+/* One output RELOC32 entry. */
+struct OutReloc {
+    unsigned long sec_id;
+    unsigned long off;
+};
+
+static int out_reloc_add(struct OutReloc **tab, unsigned long *n,
+    unsigned long *cap, unsigned long sec_id, unsigned long off)
+{
+    struct OutReloc *t;
+
+    if (*n == *cap) {
+        *cap = *cap ? *cap * 2 : 64;
+        t = (struct OutReloc *)realloc(*tab, (size_t)(*cap * sizeof(struct OutReloc)));
+        if (!t)
+            return -1;
+        *tab = t;
+    }
+    (*tab)[*n].sec_id = sec_id;
+    (*tab)[*n].off = off;
+    (*n)++;
+    return 0;
+}
+
+static int write_relocs(struct LinkerContext *ctx, struct Section *sec)
+{
+    struct OutReloc *tab;
+    unsigned long n;
+    unsigned long cap;
+    unsigned long i;
+    unsigned long j;
+    unsigned long cnt;
+    unsigned long id;
+    unsigned long count;
+    unsigned long sec_id;
+    unsigned long name_len_lw;
+    unsigned long num;
+    unsigned char *rp;
+    struct Hunk *h;
+    struct XREF *xref;
+    struct XDEF *xdef;
+    int ret;
+
+    tab = (struct OutReloc *)0;
+    n = cap = 0;
+    ret = -1;
+
+    for (h = sec->hunk_head; h; h = h->next) {
+        if (!h->hunk_reloc32)
+            continue;
+        rp = h->hunk_reloc32;
+        for (;;) {
+            count = read_be32(rp);
+            rp += 4;
+            if (count == 0)
+                break;
+            sec_id = read_be32(rp);
+            rp += 4;
+            while (count--) {
+                if (out_reloc_add(&tab, &n, &cap, sec_id,
+                        h->sec_base_offset + read_be32(rp)) != 0)
+                    goto out;
+                rp += 4;
+            }
+        }
+    }
+
+    for (xref = ctx->xref_list; xref; xref = xref->next) {
+        h = xref->xref_hunk;
+        xdef = xref->xref_xdef;
+        if (!h || h->hunk_section != sec || !xdef || !h->hunk_data)
+            continue;
+        if (xref->xref_type != EXT_REF32 || xref->overlay_index >= 0)
+            continue;
+        if (!xdef->xdef_sec || (xdef_type(xdef) == EXT_ABS))
+            continue;
+        rp = xref->xref_ptr;
+        name_len_lw = read_be32(rp) & 0x00FFFFFFUL;
+        rp += 4 + name_len_lw * 4;
+        num = read_be32(rp);
+        rp += 4;
+        for (i = 0; i < num; i++) {
+            if (out_reloc_add(&tab, &n, &cap, xdef->xdef_sec->section_id,
+                    h->sec_base_offset + read_be32(rp + i * 4)) != 0)
+                goto out;
+        }
+    }
+
+    if (!write_be32_file(ctx->out_file, HUNK_RELOC32))
+        goto out;
+    /* Group by target section, in first-seen order. */
+    for (i = 0; i < n; i++) {
+        id = tab[i].sec_id;
+        if (id == 0xFFFFFFFFUL)
+            continue;
+        cnt = 0;
+        for (j = i; j < n; j++)
+            if (tab[j].sec_id == id)
+                cnt++;
+        if (!write_be32_file(ctx->out_file, cnt)
+            || !write_be32_file(ctx->out_file, id))
+            goto out;
+        for (j = i; j < n; j++) {
+            if (tab[j].sec_id == id) {
+                if (!write_be32_file(ctx->out_file, tab[j].off))
+                    goto out;
+                tab[j].sec_id = 0xFFFFFFFFUL;
+            }
+        }
+    }
+    if (!write_be32_file(ctx->out_file, 0UL))
+        goto out;
+    ret = 0;
+out:
+    free(tab);
+    return ret;
+}
+
+/*
+ * ADDSYM: one HUNK_SYMBOL block listing the section's relocatable XDEFs
+ * (section-relative values, after correction) of the linked units.
+ */
+static int write_addsym(struct LinkerContext *ctx, struct Section *sec)
+{
+    unsigned long i;
+    unsigned long len_lw;
+    struct XDEF *xdef;
+    int any;
+
+    any = 0;
+    for (i = 0; i < ctx->hash_tab_size; i++) {
+        for (xdef = ctx->xdef_hash_tab[i]; xdef; xdef = xdef->next) {
+            if (xdef->xdef_sec != sec || xdef_type(xdef) != EXT_DEF)
+                continue;
+            if (xdef->xdef_unit && !xdef->xdef_unit->select)
+                continue;
+            if (!any) {
+                if (!write_be32_file(ctx->out_file, HUNK_SYMBOL))
+                    return -1;
+                any = 1;
+            }
+            len_lw = read_be32(xdef->xdef_ptr) & 0x00FFFFFFUL;
+            if (!write_be32_file(ctx->out_file, len_lw)
+                || fwrite(xdef->xdef_ptr + 4, 1, (size_t)(len_lw * 4), ctx->out_file)
+                    != (size_t)(len_lw * 4)
+                || !write_be32_file(ctx->out_file, xdef_value(xdef)))
+                return -1;
+        }
+    }
+    if (any && !write_be32_file(ctx->out_file, 0UL))
+        return -1;
+    return 0;
+}
 
 static int write_section(struct LinkerContext *ctx, struct Section *sec, unsigned long end_marker)
 {
     struct Hunk *h;
     unsigned long size_lw;
-    unsigned char *rp;
-    unsigned long count;
-    unsigned long sec_id;
-    unsigned long off;
 
-    size_lw = sec->sec_size / 4;
+    size_lw = (sec->sec_size + 3) / 4;
     if (!write_be32_file(ctx->out_file, sec->type | (ctx->chip_opt ? HUNKF_CHIP : 0)))
         return -1;
     if (!write_be32_file(ctx->out_file, size_lw))
         return -1;
 
-    h = sec->hunk_head;
-    while (h) {
-        if (h->hunk_data && h->data_size > 0) {
-            if (fwrite(h->hunk_data, 1, (size_t)h->data_size, ctx->out_file)
-                != (size_t)h->data_size)
-                return -1;
-        } else if (h->data_size > 0) {
-            unsigned long z;
-            unsigned char zero[4] = {0, 0, 0, 0};
-            for (z = 0; z < h->data_size; z += 4) {
-                if (fwrite(zero, 1, 4, ctx->out_file) != 4)
-                    return -1;
-            }
-        }
-        h = h->next;
-    }
-
-    /* One HUNK_RELOC32 block: (count, section_id, off1, off2, ...), ..., (0) */
-    if (!write_be32_file(ctx->out_file, HUNK_RELOC32))
-        return -1;
-    h = sec->hunk_head;
-    while (h) {
-        if (h->hunk_reloc32) {
-            rp = h->hunk_reloc32;
-            for (;;) {
-                count = read_be32(rp);
-                rp += 4;
-                if (count == 0)
-                    break;
-                sec_id = read_be32(rp);
-                if (!write_be32_file(ctx->out_file, count))
-                    return -1;
-                if (!write_be32_file(ctx->out_file, sec_id))
-                    return -1;
-                while (count--) {
-                    off = read_be32(rp);
-                    rp += 4;
-                    if (!write_be32_file(ctx->out_file, off))
-                        return -1;
-                }
-            }
-        }
-        if (h->hunk_reloc32d) {
-            rp = h->hunk_reloc32d;
-            for (;;) {
-                count = read_be32(rp);
-                rp += 4;
-                if (count == 0)
-                    break;
-                sec_id = read_be32(rp);
-                if (!write_be32_file(ctx->out_file, count))
-                    return -1;
-                if (!write_be32_file(ctx->out_file, sec_id))
-                    return -1;
-                while (count--) {
-                    off = read_be32(rp);
-                    rp += 4;
-                    if (!write_be32_file(ctx->out_file, off))
-                        return -1;
-                }
-            }
-        }
-        h = h->next;
-    }
-    if (!write_be32_file(ctx->out_file, 0UL))
-        return -1;
-
-    /* HUNK_DREL16: (count, section_id, off1, off2, ...), ..., (0) - only if any hunk has 16d */
-    h = sec->hunk_head;
-    while (h) {
-        if (h->hunk_reloc16d) {
-            if (!write_be32_file(ctx->out_file, HUNK_DREL16))
-                return -1;
-            h = sec->hunk_head;
-            while (h) {
-                if (h->hunk_reloc16d) {
-                    rp = h->hunk_reloc16d;
-                    for (;;) {
-                        count = read_be32(rp);
-                        rp += 4;
-                        if (count == 0)
-                            break;
-                        sec_id = read_be32(rp);
-                        if (!write_be32_file(ctx->out_file, count))
-                            return -1;
-                        if (!write_be32_file(ctx->out_file, sec_id))
-                            return -1;
-                        while (count--) {
-                            off = read_be32(rp);
-                            rp += 4;
-                            if (!write_be32_file(ctx->out_file, off))
-                                return -1;
-                        }
-                    }
-                }
-                h = h->next;
-            }
-            if (!write_be32_file(ctx->out_file, 0UL))
-                return -1;
-            break;
-        }
-        h = h->next;
-    }
-    /* HUNK_DREL8: same format */
-    h = sec->hunk_head;
-    while (h) {
-        if (h->hunk_reloc8d) {
-            if (!write_be32_file(ctx->out_file, HUNK_DREL8))
-                return -1;
-            h = sec->hunk_head;
-            while (h) {
-                if (h->hunk_reloc8d) {
-                    rp = h->hunk_reloc8d;
-                    for (;;) {
-                        count = read_be32(rp);
-                        rp += 4;
-                        if (count == 0)
-                            break;
-                        sec_id = read_be32(rp);
-                        if (!write_be32_file(ctx->out_file, count))
-                            return -1;
-                        if (!write_be32_file(ctx->out_file, sec_id))
-                            return -1;
-                        while (count--) {
-                            off = read_be32(rp);
-                            rp += 4;
-                            if (!write_be32_file(ctx->out_file, off))
-                                return -1;
-                        }
-                    }
-                }
-                h = h->next;
-            }
-            if (!write_be32_file(ctx->out_file, 0UL))
-                return -1;
-            break;
-        }
-        h = h->next;
-    }
-
-    if (!ctx->no_debug) {
-        unsigned char *sp;
-        unsigned long sym_len;
-        unsigned long nlen;
+    /* HUNK_BSS has a size only — no payload on disk. */
+    if ((sec->type & 0xFFFF) != HUNK_BSS) {
         h = sec->hunk_head;
         while (h) {
-            if (h->hunk_symbol) {
-                sp = h->hunk_symbol;
-                sym_len = 0;
-                for (;;) {
-                    nlen = read_be32(sp + sym_len) & 0x00FFFFFFUL;
-                    sym_len += 4;
-                    if (nlen == 0)
-                        break;
-                    sym_len += nlen * 4 + 4;
+            if (h->hunk_data && h->data_size > 0) {
+                if (fwrite(h->hunk_data, 1, (size_t)h->data_size, ctx->out_file)
+                    != (size_t)h->data_size)
+                    return -1;
+            } else if (h->data_size > 0) {
+                unsigned long z;
+                unsigned char zero[4] = {0, 0, 0, 0};
+                for (z = 0; z < h->data_size; z += 4) {
+                    if (fwrite(zero, 1, 4, ctx->out_file) != 4)
+                        return -1;
                 }
-                if (!write_be32_file(ctx->out_file, HUNK_SYMBOL))
-                    return -1;
-                if (fwrite(h->hunk_symbol, 1, (size_t)sym_len, ctx->out_file) != (size_t)sym_len)
-                    return -1;
-            }
-            if (h->hunk_debug) {
-                unsigned long dlen = read_be32(h->hunk_debug);
-                if (!write_be32_file(ctx->out_file, HUNK_DEBUG))
-                    return -1;
-                if (!write_be32_file(ctx->out_file, dlen))
-                    return -1;
-                if (fwrite(h->hunk_debug + 4, 1, (size_t)(dlen * 4), ctx->out_file) != (size_t)(dlen * 4))
-                    return -1;
             }
             h = h->next;
         }
     }
+
+    /*
+     * One HUNK_RELOC32 block: (count, section_id, off1, off2, ...), ..., (0).
+     * Offsets are section-relative (hunk base + input offset).  Besides the
+     * input RELOC32 entries (ids already remapped by correction()), every
+     * resolved EXT_REF32 to a relocatable symbol needs one too, or the
+     * loader leaves that pointer unrelocated.
+     */
+    if (write_relocs(ctx, sec) != 0)
+        return -1;
+
+    /*
+     * HUNK_DREL16/8 are resolved in correction() (relative to _LinkerDB)
+     * and need nothing at load time; LoadSeg rejects them in a load file.
+     */
+
+    if (!ctx->no_debug) {
+        unsigned char *sp;
+        unsigned long nlen, id;
+        struct DebugBlock *db;
+        int any_sym;
+
+        /*
+         * One HUNK_SYMBOL block for the output hunk: the input hunks'
+         * symbols, each value moved by the hunk's place in the section.
+         */
+        any_sym = 0;
+        for (h = sec->hunk_head; h; h = h->next) {
+            if (!h->hunk_symbol)
+                continue;
+            if (!any_sym && !write_be32_file(ctx->out_file, HUNK_SYMBOL))
+                return -1;
+            any_sym = 1;
+            sp = h->hunk_symbol;
+            for (;;) {
+                nlen = read_be32(sp) & 0x00FFFFFFUL;
+                if (nlen == 0)
+                    break;
+                if (fwrite(sp, 1, (size_t)(4 + nlen * 4), ctx->out_file) != (size_t)(4 + nlen * 4))
+                    return -1;
+                sp += 4 + nlen * 4;
+                if (!write_be32_file(ctx->out_file, read_be32(sp) + h->sec_base_offset))
+                    return -1;
+                sp += 4;
+            }
+        }
+        if (any_sym && !write_be32_file(ctx->out_file, 0UL))
+            return -1;
+
+        /*
+         * HUNK_DEBUG blocks.  SAS/C LINE and HCLN blocks start with the
+         * offset their line offsets are relative to: add the hunk's place
+         * in the section.  Other formats are copied as they are.
+         */
+        for (h = sec->hunk_head; h; h = h->next) {
+            for (db = h->hunk_debug; db; db = db->next) {
+                unsigned long dlen = read_be32(db->p);
+                unsigned long skip = 0;
+
+                if (!write_be32_file(ctx->out_file, HUNK_DEBUG))
+                    return -1;
+                if (!write_be32_file(ctx->out_file, dlen))
+                    return -1;
+                if (dlen >= 2) {
+                    id = read_be32(db->p + 8);
+                    if (id == 0x4C494E45UL || id == 0x48434C4EUL) {
+                        if (!write_be32_file(ctx->out_file,
+                                read_be32(db->p + 4) + h->sec_base_offset))
+                            return -1;
+                        skip = 1;
+                    }
+                }
+                if (fwrite(db->p + 4 + skip * 4, 1, (size_t)((dlen - skip) * 4), ctx->out_file) != (size_t)((dlen - skip) * 4))
+                    return -1;
+            }
+        }
+    }
+
+    if (ctx->addsym && write_addsym(ctx, sec) != 0)
+        return -1;
 
     if (!write_be32_file(ctx->out_file, end_marker))
         return -1;
@@ -270,7 +348,23 @@ struct overlay_ref_entry {
     unsigned long symbol_offset;
 };
 
-int write_load_file(struct LinkerContext *ctx)
+/* Set once the load file is created, so a failed open removes nothing. */
+static int out_opened;
+
+/* Close the load file; nonzero if buffered data could not be written. */
+static int close_out(struct LinkerContext *ctx)
+{
+    int r;
+
+    r = 0;
+    if (ctx->out_file) {
+        r = fclose(ctx->out_file);
+        ctx->out_file = (FILE *)0;
+    }
+    return r;
+}
+
+static int write_load_file_body(struct LinkerContext *ctx)
 {
     struct Section *sec;
     struct Hunk *h;
@@ -301,14 +395,15 @@ int write_load_file(struct LinkerContext *ctx)
     table_pos = 0;
 
     if (!ctx->out_name[0]) {
-        fprintf(stderr, "alink: no output file specified\n");
+        alink_error(ctx, "no output file specified (use TO <file>)");
         return -1;
     }
     ctx->out_file = fopen(ctx->out_name, "wb");
     if (!ctx->out_file) {
-        fprintf(stderr, "alink: cannot create '%s'\n", ctx->out_name);
+        alink_error(ctx, "cannot create '%s': %s", ctx->out_name, strerror(errno));
         return -1;
     }
+    out_opened = 1;
 
     if (ctx->overlay_mode && ctx->overlay_nodes && ctx->n_overlay_nodes > 0) {
         /* Overlay format: root header (TABLE_SIZE, FIRST_HUNK=0, LAST_HUNK, SIZES), root sections, HUNK_END,
@@ -333,8 +428,8 @@ int write_load_file(struct LinkerContext *ctx)
             sec = sec->next;
         }
         if (root_hunks == 0) {
-            fprintf(stderr, "alink: no root sections to write\n");
-            fclose(ctx->out_file);
+            alink_error(ctx, "nothing to write: the root of the overlay tree has no sections");
+            close_out(ctx);
             ctx->out_file = (FILE *)0;
             return -1;
         }
@@ -609,9 +704,7 @@ int write_load_file(struct LinkerContext *ctx)
         if (overlay_refs)
             free(overlay_refs);
         free(overlay_positions);
-        fclose(ctx->out_file);
-        ctx->out_file = (FILE *)0;
-        return 0;
+        return close_out(ctx) == 0 ? 0 : -1;
     }
 
     count = 0;
@@ -632,26 +725,59 @@ int write_load_file(struct LinkerContext *ctx)
     }
 
     if (count == 0) {
-        fprintf(stderr, "alink: no sections to write\n");
-        fclose(ctx->out_file);
+        alink_error(ctx, "nothing to write: no code, data or BSS was linked");
+        close_out(ctx);
         return -1;
     }
 
+    /* HUNK_HEADER: 0, tsize, tnum=0, tmax=tsize-1, then one size longword per segment. */
     first_id = 0;
     last_id = count - 1;
     if (!write_be32_file(ctx->out_file, HUNK_HEADER))
+        return -1;
+    if (!write_be32_file(ctx->out_file, 0UL))
+        return -1;
+    if (!write_be32_file(ctx->out_file, count))
         return -1;
     if (!write_be32_file(ctx->out_file, first_id))
         return -1;
     if (!write_be32_file(ctx->out_file, last_id))
         return -1;
-    if (!write_be32_file(ctx->out_file, count))
-        return -1;
+    sec = ctx->code_sections;
+    while (sec) {
+        size_lw = (sec->sec_size + 3) / 4;
+        size_lw |= (ctx->chip_opt ? HUNKF_CHIP : 0) | (ctx->fast_opt ? HUNKF_FAST : 0);
+        if (!write_be32_file(ctx->out_file, size_lw))
+            return -1;
+        if (ctx->chip_opt && ctx->fast_opt && !write_be32_file(ctx->out_file, 0UL))
+            return -1;
+        sec = sec->next;
+    }
+    sec = ctx->data_sections;
+    while (sec) {
+        size_lw = (sec->sec_size + 3) / 4;
+        size_lw |= (ctx->chip_opt ? HUNKF_CHIP : 0) | (ctx->fast_opt ? HUNKF_FAST : 0);
+        if (!write_be32_file(ctx->out_file, size_lw))
+            return -1;
+        if (ctx->chip_opt && ctx->fast_opt && !write_be32_file(ctx->out_file, 0UL))
+            return -1;
+        sec = sec->next;
+    }
+    sec = ctx->bss_sections;
+    while (sec) {
+        size_lw = (sec->sec_size + 3) / 4;
+        size_lw |= (ctx->chip_opt ? HUNKF_CHIP : 0) | (ctx->fast_opt ? HUNKF_FAST : 0);
+        if (!write_be32_file(ctx->out_file, size_lw))
+            return -1;
+        if (ctx->chip_opt && ctx->fast_opt && !write_be32_file(ctx->out_file, 0UL))
+            return -1;
+        sec = sec->next;
+    }
 
     sec = ctx->code_sections;
     while (sec) {
         if (write_section(ctx, sec, HUNK_END) != 0) {
-            fclose(ctx->out_file);
+            close_out(ctx);
             return -1;
         }
         sec = sec->next;
@@ -659,7 +785,7 @@ int write_load_file(struct LinkerContext *ctx)
     sec = ctx->data_sections;
     while (sec) {
         if (write_section(ctx, sec, HUNK_END) != 0) {
-            fclose(ctx->out_file);
+            close_out(ctx);
             return -1;
         }
         sec = sec->next;
@@ -667,21 +793,19 @@ int write_load_file(struct LinkerContext *ctx)
     sec = ctx->bss_sections;
     while (sec) {
         if (write_section(ctx, sec, HUNK_END) != 0) {
-            fclose(ctx->out_file);
+            close_out(ctx);
             return -1;
         }
         sec = sec->next;
     }
 
-    fclose(ctx->out_file);
-    ctx->out_file = (FILE *)0;
-    return 0;
+    return close_out(ctx) == 0 ? 0 : -1;
 fail:
     if (overlay_refs)
         free(overlay_refs);
     if (overlay_positions)
         free(overlay_positions);
-    fclose(ctx->out_file);
+    close_out(ctx);
     ctx->out_file = (FILE *)0;
     return -1;
 }
@@ -700,7 +824,7 @@ int write_map_file(struct LinkerContext *ctx)
         return 0;
     mf = fopen(ctx->map_file, "w");
     if (!mf) {
-        fprintf(stderr, "alink: cannot create map file '%s'\n", ctx->map_file);
+        alink_error(ctx, "cannot create map file '%s': %s", ctx->map_file, strerror(errno));
         return -1;
     }
     w = (unsigned int)(ctx->map_hwidth > 0 ? ctx->map_hwidth : 80);
@@ -754,7 +878,10 @@ int write_map_file(struct LinkerContext *ctx)
         sec = sec->next;
     }
     (void)w;
-    fclose(mf);
+    if (ferror(mf) | fclose(mf)) {
+        alink_error(ctx, "error writing map file '%s': %s", ctx->map_file, strerror(errno));
+        return -1;
+    }
     return 0;
 }
 
@@ -772,7 +899,7 @@ int write_xref_file(struct LinkerContext *ctx)
         return 0;
     xf = fopen(ctx->xref_file, "w");
     if (!xf) {
-        fprintf(stderr, "alink: cannot create xref file '%s'\n", ctx->xref_file);
+        alink_error(ctx, "cannot create xref file '%s': %s", ctx->xref_file, strerror(errno));
         return -1;
     }
     xref = ctx->xref_list;
@@ -796,6 +923,36 @@ int write_xref_file(struct LinkerContext *ctx)
         }
         xref = xref->next;
     }
-    fclose(xf);
+    if (ferror(xf) | fclose(xf)) {
+        alink_error(ctx, "error writing xref file '%s': %s", ctx->xref_file, strerror(errno));
+        return -1;
+    }
     return 0;
+}
+
+/*
+ * Write the load file.  On any failure the partial file is removed (a
+ * truncated executable must not look up to date to make) and, unless a
+ * more specific message was already given, the I/O error is reported.
+ */
+int write_load_file(struct LinkerContext *ctx)
+{
+    int errors_before;
+    int ret;
+    int saved_errno;
+
+    errors_before = ctx->link_errors;
+    out_opened = 0;
+    errno = 0;
+    ret = write_load_file_body(ctx);
+    if (ret == 0)
+        return 0;
+    saved_errno = errno;
+    close_out(ctx);
+    if (ctx->link_errors == errors_before)
+        alink_error(ctx, "error writing '%s': %s", ctx->out_name,
+            saved_errno ? strerror(saved_errno) : "write failed (disk full?)");
+    if (out_opened && ctx->out_name[0])
+        remove(ctx->out_name);
+    return -1;
 }

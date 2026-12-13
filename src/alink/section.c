@@ -346,10 +346,44 @@ struct Section *create_section_overlay(struct LinkerContext *ctx, unsigned long 
     if (name)
         strncpy(sec->section_name, name, ALINK_SECNAMESZ - 1);
     sec->section_name[ALINK_SECNAMESZ - 1] = '\0';
-    sec->next = *head;
+    /*
+     * Append: sections keep first-seen order so the startup object's code
+     * (the first FROM file) stays hunk 0, where AmigaDOS starts the program.
+     */
+    sec->next = (struct Section *)0;
+    while (*head)
+        head = &(*head)->next;
     *head = sec;
     return sec;
 }
+
+/* Is xdef one of the definitions in h's HUNK_EXT block? */
+static int xdef_in_hunk_ext(struct Hunk *h, struct XDEF *xdef)
+{
+    unsigned char *p;
+    unsigned long v, n, num;
+
+    p = h->hunk_extern;
+    for (;;) {
+        if (p == xdef->xdef_ptr)
+            return 1;
+        v = read_be32(p);
+        n = v & 0x00FFFFFFUL;
+        if (n == 0)
+            return 0;
+        p += 4 + n * 4;
+        if (!(v & 0x80000000UL)) {
+            p += 4;                     /* definition value */
+        } else {
+            if ((v >> 24) == (unsigned long)EXT_COMMON)
+                p += 4;                 /* common size */
+            num = read_be32(p);
+            p += 4 + num * 4;
+        }
+    }
+}
+
+static void resync_hunk_sections(struct LinkerContext *ctx);
 
 void combine_bss_onto_data(struct LinkerContext *ctx)
 {
@@ -386,6 +420,98 @@ void combine_bss_onto_data(struct LinkerContext *ctx)
     ctx->bss_sections = (struct Section *)0;
     ctx->data_len_lw = data_only / 4;
     ctx->bss_len_lw = (data_sec->sec_size - data_only) / 4;
+    resync_hunk_sections(ctx);
+}
+
+/*
+ * After hunks move to another section: units' hunk_sec[] and XDEFs
+ * defined in a moved hunk follow the hunk.
+ */
+static void resync_hunk_sections(struct LinkerContext *ctx)
+{
+    struct Unit *u;
+    struct XDEF *xdef;
+    struct Hunk *h;
+    unsigned long k;
+    int i;
+
+    for (u = ctx->units; u; u = u->next)
+        for (i = 0; i < u->num_hunks; i++)
+            if (u->hunk_ptr[i] && u->hunk_ptr[i]->hunk_section)
+                u->hunk_sec[i] = u->hunk_ptr[i]->hunk_section;
+    for (k = 0; k < ctx->hash_tab_size; k++) {
+        for (xdef = ctx->xdef_hash_tab[k]; xdef; xdef = xdef->next) {
+            u = xdef->xdef_unit;
+            if (!u || !xdef->xdef_sec)
+                continue;
+            for (i = 0; i < u->num_hunks; i++) {
+                h = u->hunk_ptr[i];
+                if (h && h->hunk_extern && xdef->xdef_ptr >= h->hunk_extern
+                    && xdef_in_hunk_ext(h, xdef)) {
+                    xdef->xdef_sec = h->hunk_section;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/*
+ * SAS/C near data: DATA and BSS sections named __MERGED are always one
+ * hunk, the BSS part after the data (vlink and slink do the same), so
+ * every d16(A4) field reaches it from _LinkerDB.  With SMALLDATA all
+ * data is one section already.
+ */
+void merge_near_data(struct LinkerContext *ctx)
+{
+    struct Section *ds, *bs, **pp;
+    struct Hunk *h;
+    unsigned long data_only;
+
+    ctx->near_sec = (struct Section *)0;
+    ctx->near_bss_off = ctx->near_bss_len = 0;
+    if (ctx->data_bas_sec) {
+        ctx->near_sec = ctx->data_bas_sec;
+        ctx->near_bss_off = ctx->data_len_lw * 4;
+        ctx->near_bss_len = ctx->bss_len_lw * 4;
+        return;
+    }
+    for (ds = ctx->data_sections; ds; ds = ds->next)
+        if (strcmp(ds->section_name, "__MERGED") == 0)
+            break;
+    for (bs = ctx->bss_sections; bs; bs = bs->next)
+        if (strcmp(bs->section_name, "__MERGED") == 0)
+            break;
+    if (!ds) {
+        if (bs) {
+            ctx->near_sec = bs;
+            ctx->near_bss_len = bs->sec_size;
+        }
+        return;
+    }
+    ctx->near_sec = ds;
+    data_only = ds->sec_size;
+    ctx->near_bss_off = data_only;
+    if (!bs)
+        return;
+    for (h = bs->hunk_head; h; h = h->next) {
+        h->hunk_section = ds;
+        ds->sec_size += h->data_size;
+    }
+    if (bs->hunk_head) {
+        if (ds->hunk_tail)
+            ds->hunk_tail->next = bs->hunk_head;
+        else
+            ds->hunk_head = bs->hunk_head;
+        ds->hunk_tail = bs->hunk_tail;
+    }
+    ctx->near_bss_len = ds->sec_size - data_only;
+    for (pp = &ctx->bss_sections; *pp; pp = &(*pp)->next)
+        if (*pp == bs) {
+            *pp = bs->next;
+            break;
+        }
+    resync_hunk_sections(ctx);
 }
 
 
@@ -606,5 +732,227 @@ void calc_hunk_offsets(struct LinkerContext *ctx)
         for (i = 0; i < u->num_hunks; i++)
             u->hunk_offset[i] = u->hunk_ptr[i]->sec_base_offset;
         u = u->next;
+    }
+}
+
+/* Offset in its section of the hunk whose HUNK_EXT holds xdef; -1 if none. */
+static long xdef_hunk_base(struct XDEF *xdef)
+{
+    struct Unit *u;
+    struct Hunk *h;
+    unsigned char *p;
+    unsigned long v, n, num;
+    int i;
+
+    u = xdef->xdef_unit;
+    if (!u)
+        return -1L;
+    for (i = 0; i < u->num_hunks; i++) {
+        h = u->hunk_ptr[i];
+        if (!h || !h->hunk_extern || h->hunk_section != xdef->xdef_sec)
+            continue;
+        p = h->hunk_extern;
+        for (;;) {
+            if (p == xdef->xdef_ptr)
+                return (long)h->sec_base_offset;
+            v = read_be32(p);
+            n = v & 0x00FFFFFFUL;
+            if (n == 0)
+                break;
+            p += 4 + n * 4;
+            if (!(v & 0x80000000UL)) {
+                p += 4;                     /* definition value */
+            } else {
+                if ((v >> 24) == (unsigned long)EXT_COMMON)
+                    p += 4;                 /* common size */
+                num = read_be32(p);
+                p += 4 + num * 4;
+            }
+        }
+    }
+    return -1L;
+}
+
+struct Ref16Stub *find_ref16_stub(struct LinkerContext *ctx, struct Hunk *h, struct XDEF *xdef)
+{
+    struct Ref16Stub *s;
+
+    for (s = ctx->ref16_stubs; s; s = s->next)
+        if (s->ref_hunk == h && s->xdef == xdef && xdef)
+            return s;
+    return (struct Ref16Stub *)0;
+}
+
+struct Ref16Stub *find_reloc16_stub(struct LinkerContext *ctx, struct Hunk *h, struct Hunk *th, long toff)
+{
+    struct Ref16Stub *s;
+
+    for (s = ctx->ref16_stubs; s; s = s->next)
+        if (s->ref_hunk == h && !s->xdef && s->tgt_hunk == th && s->tgt_off == toff)
+            return s;
+    return (struct Ref16Stub *)0;
+}
+
+/*
+ * Only a branch can go through a JMP.L stub: bra.w/bsr.w/Bcc.w, or
+ * jmp/jsr d16(PC), whose extension word is the field at off.
+ */
+int ref16_is_branch(struct Hunk *h, unsigned long off)
+{
+    unsigned int op;
+
+    if (!h->hunk_data || off < 2 || off + 2 > h->data_size)
+        return 0;
+    op = ((unsigned int)h->hunk_data[off - 2] << 8) | h->hunk_data[off - 1];
+    return (op & 0xF0FFU) == 0x6000U || op == 0x4EBAU || op == 0x4EFAU;
+}
+
+/* a new 6-byte slot in the stub hunk that follows h */
+static struct Ref16Stub *new_ref16_stub(struct LinkerContext *ctx, struct Hunk *h)
+{
+    struct Hunk *sh;
+    struct Ref16Stub *st, *sc;
+    unsigned long nsz;
+
+    sh = h->next;
+    if (!sh || sh->unit_struct || sh->hunk_extern != (unsigned char *)h) {
+        sh = (struct Hunk *)alink_alloc_clear(ctx, sizeof(struct Hunk));
+        if (!sh)
+            return (struct Ref16Stub *)0;
+        sh->hunk_section = h->hunk_section;
+        sh->unit_struct = (struct Unit *)0;
+        /* marks the owner; cleared before output */
+        sh->hunk_extern = (unsigned char *)h;
+        sh->next = h->next;
+        h->next = sh;
+        if (h->hunk_section->hunk_tail == h)
+            h->hunk_section->hunk_tail = sh;
+    }
+    st = (struct Ref16Stub *)alink_alloc_clear(ctx, sizeof(struct Ref16Stub));
+    if (!st)
+        return (struct Ref16Stub *)0;
+    st->ref_hunk = h;
+    st->stub_hunk = sh;
+    /* 6-byte stubs; the hunk stays a whole number of longwords */
+    st->stub_off = 0;
+    for (sc = ctx->ref16_stubs; sc; sc = sc->next)
+        if (sc->stub_hunk == sh)
+            st->stub_off += 6;
+    st->next = ctx->ref16_stubs;
+    ctx->ref16_stubs = st;
+    nsz = (st->stub_off + 6 + 3) & ~3UL;
+    h->hunk_section->sec_size += nsz - sh->data_size;
+    sh->data_size = nsz;
+    return st;
+}
+
+/*
+ * ALVs: give each EXT_REF16 branch that cannot reach its target a JMP.L
+ * stub right after the calling hunk (a hunk's own code is under 32K, so
+ * the stub is in reach), and the same for a RELOC16 branch within one
+ * section (an object over 32K).  Stubs move later hunks, so repeat
+ * until no new one is needed.  Call after calc_hunk_offsets; recomputes
+ * offsets.
+ */
+void prepare_ref16_stubs(struct LinkerContext *ctx)
+{
+    struct XREF *xref;
+    struct XDEF *xdef;
+    struct Unit *u;
+    struct Hunk *h, *th, *sh;
+    struct Ref16Stub *st;
+    unsigned char *p, *rp;
+    unsigned long nl, num, k, count, hunk_num, off;
+    long base, target, field, disp, toff;
+    int added, rounds, i;
+
+    ctx->ref16_stubs = (struct Ref16Stub *)0;
+    if (ctx->overlay_mode)
+        return;
+    for (rounds = 0; rounds < 32; rounds++) {
+        added = 0;
+        for (xref = ctx->xref_list; xref; xref = xref->next) {
+            xdef = xref->xref_xdef;
+            h = xref->xref_hunk;
+            if (xref->xref_type != EXT_REF16 || !xdef || !h || !h->hunk_data
+                || xref->overlay_index >= 0 || !xdef->xdef_sec
+                || xdef_type(xdef) == EXT_ABS)
+                continue;
+            if (find_ref16_stub(ctx, h, xdef))
+                continue;
+            base = xdef_hunk_base(xdef);
+            if (base < 0)
+                continue;       /* left to correction's checks */
+            target = base + (long)xdef_value(xdef);
+            p = xref->xref_ptr;
+            nl = read_be32(p) & 0x00FFFFFFUL;
+            p += 4 + nl * 4;
+            num = read_be32(p);
+            p += 4;
+            for (k = 0; k < num; k++) {
+                off = read_be32(p + k * 4);
+                field = (long)h->sec_base_offset + (long)off;
+                disp = target - field;
+                if ((xdef->xdef_sec != h->hunk_section
+                        || disp < -32768L || disp > 32767L)
+                    && ref16_is_branch(h, off))
+                    break;
+            }
+            if (k == num)
+                continue;       /* every call reaches (or cannot use a stub) */
+            st = new_ref16_stub(ctx, h);
+            if (!st)
+                return;
+            st->xdef = xdef;
+            added = 1;
+        }
+        /* RELOC16 branches inside one section that went out of reach */
+        for (u = ctx->units; u; u = u->next) {
+            for (i = 0; i < u->num_hunks; i++) {
+                h = u->hunk_ptr[i];
+                if (!h || !h->hunk_reloc16 || !h->hunk_data)
+                    continue;
+                rp = h->hunk_reloc16;
+                for (;;) {
+                    count = read_be32(rp);
+                    rp += 4;
+                    if (count == 0)
+                        break;
+                    hunk_num = read_be32(rp);
+                    rp += 4;
+                    th = u->hunk_ptr[hunk_num];
+                    for (; count; count--, rp += 4) {
+                        off = read_be32(rp);
+                        if (!th || u->hunk_sec[hunk_num] != h->hunk_section
+                            || !ref16_is_branch(h, off))
+                            continue;
+                        toff = (short)((h->hunk_data[off] << 8) | h->hunk_data[off + 1]);
+                        disp = (long)th->sec_base_offset + toff
+                            - (long)h->sec_base_offset - (long)off;
+                        if (disp >= -32768L && disp <= 32767L)
+                            continue;
+                        if (find_reloc16_stub(ctx, h, th, toff))
+                            continue;
+                        st = new_ref16_stub(ctx, h);
+                        if (!st)
+                            return;
+                        st->tgt_hunk = th;
+                        st->tgt_off = toff;
+                        added = 1;
+                    }
+                }
+            }
+        }
+        if (!added)
+            break;
+        calc_hunk_offsets(ctx);
+    }
+    /* stub hunks: data and a clean HUNK_EXT pointer */
+    for (st = ctx->ref16_stubs; st; st = st->next) {
+        sh = st->stub_hunk;
+        if (sh->hunk_extern) {
+            sh->hunk_extern = (unsigned char *)0;
+            sh->hunk_data = (unsigned char *)alink_alloc_clear(ctx, sh->data_size);
+        }
     }
 }

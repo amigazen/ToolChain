@@ -1,0 +1,29 @@
+alink - Amiga DOS object linker (C89, standard library only)
+
+Usage:
+  alink -o <output> [options] <object files...>
+
+Options:
+  -o <file>   Output load file (required)
+  -s         Small code (merge code sections)
+  -d         Small data (merge data/bss sections)
+  -e         Preserve empty sections
+
+Build (from this directory):
+  make
+
+Build from parent (TCC/src):
+  make -C alink
+
+ALVs: a 16-bit PC-relative branch (bsr/bra/Bcc.w, jsr/jmp d16(PC))
+to an XREF in another section or more than 32K away, or a RELOC16
+branch that went out of range inside one section, is sent through a
+6-byte JMP abs.l stub placed right after the calling hunk.
+
+Near data (SAS/C): DATA and BSS sections named __MERGED are one hunk,
+BSS after the data.  _LinkerDB is that hunk + $7FFE; __BSSBAS and
+__BSSLEN give the BSS part.  HUNK_DREL16 and EXT_DEXT16 fields become
+offsets from _LinkerDB (d16(A4)); a target outside __MERGED is an error.
+
+Requirements: C89 compiler, standard C library only (no Amiga APIs).
+Output is big-endian Amiga hunk format for use with LoadSeg or similar.

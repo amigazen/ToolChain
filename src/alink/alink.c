@@ -9,52 +9,120 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
 #include "alink.h"
+
+/* WITH/@ file lines: longer lines are an error, never silently split. */
+#define ALINK_LINE 1024
 
 static char* verstag = "$VER: alink 1.1 (20/2/2026)";
 static char* stack_cookie = "8192";
+
+/* A token that is only '+' or ',' joins names ("a.o + b.o"): drop it
+ * when tokenizing so no later parser can take it for a file name. */
+static int is_join_token(const char *s)
+{
+    if (!s || !*s)
+        return 0;
+    while (*s == '+' || *s == ',')
+        s++;
+    return *s == '\0';
+}
+
+/* fgets() filled the buffer without reaching end of line. */
+static int line_too_long(struct LinkerContext *ctx, const char *line, FILE *f, const char *name)
+{
+    size_t n;
+
+    n = strlen(line);
+    if (n == 0 || line[n - 1] == '\n' || feof(f))
+        return 0;
+    alink_error(ctx, "%s: line longer than %d characters", name, ALINK_LINE - 2);
+    return 1;
+}
+
+/* Case-insensitive equality for Amiga-style FROM/TO keywords. */
+static int ci_eq(const char *a, const char *b)
+{
+    unsigned char ca;
+    unsigned char cb;
+
+    if (!a || !b)
+        return 0;
+    while (*a && *b) {
+        ca = (unsigned char)*a;
+        cb = (unsigned char)*b;
+        if (ca >= 'A' && ca <= 'Z')
+            ca = (unsigned char)(ca + 32);
+        if (cb >= 'A' && cb <= 'Z')
+            cb = (unsigned char)(cb + 32);
+        if (ca != cb)
+            return 0;
+        a++;
+        b++;
+    }
+    return *a == *b;
+}
+
+/* Remember a LIBRARY argument: slink links its units only when referenced,
+ * even when the file is a plain .o. */
+static void note_lib_path(struct LinkerContext *ctx, char *p)
+{
+    char **np;
+    int ncap;
+
+    if (ctx->n_lib_paths >= ctx->lib_paths_cap) {
+        ncap = ctx->lib_paths_cap ? ctx->lib_paths_cap * 2 : 16;
+        np = (char **)realloc(ctx->lib_paths, (size_t)ncap * sizeof(char *));
+        if (!np)
+            return;  /* out of memory: the file links whole, as before */
+        ctx->lib_paths = np;
+        ctx->lib_paths_cap = ncap;
+    }
+    ctx->lib_paths[ctx->n_lib_paths++] = p;
+}
 
 static int is_slink_keyword(const char *s)
 {
     if (!s || !*s)
         return 0;
-    if (strcmp(s, "to") == 0 || strcmp(s, "from") == 0 || strcmp(s, "root") == 0)
+    if (ci_eq(s, "to") || ci_eq(s, "from") || ci_eq(s, "root"))
         return 1;
-    if (strcmp(s, "library") == 0 || strcmp(s, "lib") == 0 || strcmp(s, "with") == 0)
+    if (ci_eq(s, "library") || ci_eq(s, "lib") || ci_eq(s, "with"))
         return 1;
-    if (strcmp(s, "ver") == 0 || strcmp(s, "ovlymgr") == 0 || strcmp(s, "xref") == 0)
+    if (ci_eq(s, "ver") || ci_eq(s, "ovlymgr") || ci_eq(s, "xref"))
         return 1;
-    if (strcmp(s, "bufsize") == 0 || strcmp(s, "maxhunk") == 0)
+    if (ci_eq(s, "bufsize") || ci_eq(s, "maxhunk"))
         return 1;
-    if (strcmp(s, "smallcode") == 0 || strcmp(s, "sc") == 0)
+    if (ci_eq(s, "smallcode") || ci_eq(s, "sc"))
         return 1;
-    if (strcmp(s, "smalldata") == 0 || strcmp(s, "sd") == 0)
+    if (ci_eq(s, "smalldata") || ci_eq(s, "sd"))
         return 1;
-    if (strcmp(s, "onedata") == 0 || strcmp(s, "od") == 0)
+    if (ci_eq(s, "onedata") || ci_eq(s, "od"))
         return 1;
-    if (strcmp(s, "chip") == 0 || strcmp(s, "fast") == 0 || strcmp(s, "faster") == 0)
+    if (ci_eq(s, "chip") || ci_eq(s, "fast") || ci_eq(s, "faster"))
         return 1;
-    if (strcmp(s, "stripdebug") == 0 || strcmp(s, "nodebug") == 0 || strcmp(s, "nd") == 0)
+    if (ci_eq(s, "stripdebug") || ci_eq(s, "nodebug") || ci_eq(s, "nd"))
         return 1;
-    if (strcmp(s, "noicons") == 0 || strcmp(s, "quiet") == 0 || strcmp(s, "verbose") == 0)
+    if (ci_eq(s, "noicons") || ci_eq(s, "quiet") || ci_eq(s, "verbose"))
         return 1;
-    if (strcmp(s, "libfd") == 0 || strcmp(s, "libprefix") == 0 || strcmp(s, "libid") == 0)
+    if (ci_eq(s, "libfd") || ci_eq(s, "libprefix") || ci_eq(s, "libid"))
         return 1;
-    if (strcmp(s, "prelink") == 0 || strcmp(s, "addsym") == 0 || strcmp(s, "noalvs") == 0)
+    if (ci_eq(s, "prelink") || ci_eq(s, "addsym") || ci_eq(s, "noalvs"))
         return 1;
-    if (strcmp(s, "define") == 0 || strcmp(s, "batch") == 0 || strcmp(s, "map") == 0)
+    if (ci_eq(s, "define") || ci_eq(s, "batch") || ci_eq(s, "map"))
         return 1;
-    if (strcmp(s, "plain") == 0 || strcmp(s, "fancy") == 0)
+    if (ci_eq(s, "plain") || ci_eq(s, "fancy"))
         return 1;
-    if (strcmp(s, "hwidth") == 0 || strcmp(s, "height") == 0 || strcmp(s, "width") == 0)
+    if (ci_eq(s, "hwidth") || ci_eq(s, "height") || ci_eq(s, "width"))
         return 1;
-    if (strcmp(s, "fwidth") == 0 || strcmp(s, "pwidth") == 0 || strcmp(s, "swidth") == 0)
+    if (ci_eq(s, "fwidth") || ci_eq(s, "pwidth") || ci_eq(s, "swidth"))
         return 1;
-    if (strcmp(s, "fndatam") == 0 || strcmp(s, "newocv") == 0)
+    if (ci_eq(s, "fndatam") || ci_eq(s, "newocv"))
         return 1;
-    if (strcmp(s, "librevision") == 0 || strcmp(s, "libversion") == 0)
+    if (ci_eq(s, "librevision") || ci_eq(s, "libversion"))
         return 1;
-    if (strcmp(s, "overlay") == 0 || strcmp(s, "#") == 0)
+    if (ci_eq(s, "overlay") || strcmp(s, "#") == 0)
         return 1;
     return 0;
 }
@@ -85,6 +153,10 @@ int add_linker_xdefs(struct LinkerContext *ctx)
     add_linker_xdef(ctx, "__DATA_LEN_\0\0", 3, EXT_ABS, 0);
     add_linker_xdef(ctx, "__BSS_LEN_\0\0\0", 3, EXT_ABS, 0);
     add_linker_xdef(ctx, "__RESIDENT\0\0\0", 3, EXT_ABS, 0);
+    /* SAS/C small data: base register value, BSS part to clear */
+    add_linker_xdef(ctx, "_LinkerDB\0\0\0", 3, EXT_DEF, 0);
+    add_linker_xdef(ctx, "__BSSBAS", 2, EXT_DEF, 0);
+    add_linker_xdef(ctx, "__BSSLEN", 2, EXT_ABS, 0);
 
     d = ctx->define_list;
     while (d && d->name) {
@@ -120,6 +192,11 @@ void alink_clear(struct LinkerContext *ctx)
     struct LinkerDefine *d;
     struct LinkerDefine *next;
 
+    if (ctx->lib_paths)
+        free(ctx->lib_paths);
+    ctx->lib_paths = (char **)0;
+    ctx->n_lib_paths = 0;
+    ctx->lib_paths_cap = 0;
     ctx->units = (struct Unit *)0;
     ctx->code_sections = (struct Section *)0;
     ctx->data_sections = (struct Section *)0;
@@ -140,6 +217,15 @@ void alink_clear(struct LinkerContext *ctx)
         fclose(ctx->msg_file);
         ctx->msg_file = (FILE *)0;
     }
+    if (ctx->arg_strings) {
+        int k;
+
+        for (k = 0; k < ctx->n_arg_strings; k++)
+            free(ctx->arg_strings[k]);
+        free(ctx->arg_strings);
+        ctx->arg_strings = (char **)0;
+        ctx->n_arg_strings = 0;
+    }
     alink_free_all(ctx);
 }
 
@@ -153,7 +239,7 @@ int alink_link(struct LinkerContext *ctx, int argc, char **argv)
     int n_to_free;
     int to_free_cap;
     FILE *atf;
-    char buf[256];
+    static char buf[ALINK_LINE];
     char *p;
     char *end;
     char **new_inp;
@@ -200,7 +286,7 @@ int alink_link(struct LinkerContext *ctx, int argc, char **argv)
     expanded_cap = 256;
     expanded_argv = (char **)malloc((size_t)expanded_cap * sizeof(char *));
     if (!expanded_argv) {
-        fprintf(stderr, "alink: out of memory\n");
+        alink_error(ctx, "out of memory");
         return 1;
     }
     to_free = (char **)malloc(512 * sizeof(char *));
@@ -213,10 +299,10 @@ int alink_link(struct LinkerContext *ctx, int argc, char **argv)
     expanded_argc = 0;
     i = 1;
     while (i < argc) {
-        if (strcmp(argv[i], "with") == 0) {
+        if (ci_eq(argv[i], "with")) {
             i++;
             if (i >= argc) {
-                fprintf(stderr, "alink: with requires an argument\n");
+                alink_error(ctx, "with requires an argument");
                 for (ei = 0; ei < n_to_free; ei++)
                     free(to_free[ei]);
                 free(to_free);
@@ -224,11 +310,27 @@ int alink_link(struct LinkerContext *ctx, int argc, char **argv)
                 return 1;
             }
             atf = fopen(argv[i], "r");
+            if (!atf) {
+                alink_error(ctx, "cannot open with-file '%s': %s", argv[i], strerror(errno));
+                for (ei = 0; ei < n_to_free; ei++)
+                    free(to_free[ei]);
+                free(to_free);
+                free(expanded_argv);
+                return 1;
+            }
             if (atf) {
-                char line2[256];
+                static char line2[ALINK_LINE];
                 char *q;
                 char *end2;
                 while (fgets(buf, (int)sizeof(buf), atf) && n_to_free < to_free_cap) {
+                    if (line_too_long(ctx, buf, atf, argv[i])) {
+                        fclose(atf);
+                        for (ei = 0; ei < n_to_free; ei++)
+                            free(to_free[ei]);
+                        free(to_free);
+                        free(expanded_argv);
+                        return 1;
+                    }
                     p = buf;
                     while (*p == ' ' || *p == '\t')
                         p++;
@@ -271,6 +373,10 @@ int alink_link(struct LinkerContext *ctx, int argc, char **argv)
                         if (p > start) {
                             save = *p;
                             *p = '\0';
+                            if (is_join_token(start)) {
+                                *p = save;
+                                continue;
+                            }
                             if (expanded_argc >= expanded_cap) {
                                 expanded_cap *= 2;
                                 new_inp = (char **)realloc(expanded_argv, (size_t)expanded_cap * sizeof(char *));
@@ -299,6 +405,14 @@ int alink_link(struct LinkerContext *ctx, int argc, char **argv)
         }
         if (argv[i][0] == '@') {
             atf = fopen(argv[i] + 1, "r");
+            if (!atf) {
+                alink_error(ctx, "cannot open response file '%s': %s", argv[i] + 1, strerror(errno));
+                for (ei = 0; ei < n_to_free; ei++)
+                    free(to_free[ei]);
+                free(to_free);
+                free(expanded_argv);
+                return 1;
+            }
             if (atf) {
                 while (fgets(buf, (int)sizeof(buf), atf) && n_to_free < to_free_cap) {
                     p = buf;
@@ -319,6 +433,10 @@ int alink_link(struct LinkerContext *ctx, int argc, char **argv)
                         if (p > start) {
                             save = *p;
                             *p = '\0';
+                            if (is_join_token(start)) {
+                                *p = save;
+                                continue;
+                            }
                             if (expanded_argc >= expanded_cap) {
                                 expanded_cap *= 2;
                                 new_inp = (char **)realloc(expanded_argv, (size_t)expanded_cap * sizeof(char *));
@@ -376,10 +494,10 @@ int alink_link(struct LinkerContext *ctx, int argc, char **argv)
 
     i = 0;
     while (i < ac) {
-        if (strcmp(av[i], "to") == 0) {
+        if (ci_eq(av[i], "to")) {
             i++;
             if (i >= ac) {
-                fprintf(stderr, "alink: to requires an argument\n");
+                alink_error(ctx, "to requires an argument");
                 free(to_free);
                 free(inputs);
                 free(expanded_argv);
@@ -390,7 +508,7 @@ int alink_link(struct LinkerContext *ctx, int argc, char **argv)
             i++;
             continue;
         }
-        if (strcmp(av[i], "from") == 0 || strcmp(av[i], "root") == 0) {
+        if (ci_eq(av[i], "from") || ci_eq(av[i], "root")) {
             i++;
             while (i < ac && !is_slink_keyword(av[i]) && av[i][0] != '-') {
                 p = av[i];
@@ -432,7 +550,7 @@ int alink_link(struct LinkerContext *ctx, int argc, char **argv)
                         cap *= 2;
                         new_inp = (char **)realloc(inputs, (size_t)(cap + 1) * sizeof(char *));
                         if (!new_inp) {
-                            fprintf(stderr, "alink: out of memory\n");
+                            alink_error(ctx, "out of memory");
                             for (ei = 0; ei < n_to_free; ei++)
                                 free(to_free[ei]);
                             free(to_free);
@@ -447,7 +565,7 @@ int alink_link(struct LinkerContext *ctx, int argc, char **argv)
             }
             continue;
         }
-        if (strcmp(av[i], "library") == 0 || strcmp(av[i], "lib") == 0) {
+        if (ci_eq(av[i], "library") || ci_eq(av[i], "lib")) {
             i++;
             while (i < ac && !is_slink_keyword(av[i]) && av[i][0] != '-') {
                 p = av[i];
@@ -477,6 +595,7 @@ int alink_link(struct LinkerContext *ctx, int argc, char **argv)
                                     inputs = new_inp;
                                 }
                                 inputs[ninputs++] = seg;
+                                note_lib_path(ctx, seg);
                             }
                         }
                         if (*q)
@@ -498,12 +617,13 @@ int alink_link(struct LinkerContext *ctx, int argc, char **argv)
                         }
                         inputs = new_inp;
                     }
+                    note_lib_path(ctx, av[i]);
                     inputs[ninputs++] = av[i++];
                 }
             }
             continue;
         }
-        if (strcmp(av[i], "overlay") == 0) {
+        if (ci_eq(av[i], "overlay")) {
             ctx->overlay_mode = 1;
             i++;
             overlay_spec_cap = 256;
@@ -529,61 +649,61 @@ int alink_link(struct LinkerContext *ctx, int argc, char **argv)
                     }
                     i++;
                 }
-                if (i < ac && strcmp(av[i], "#") == 0)
+                if (i < ac && ci_eq(av[i], "#"))
                     i++;
             }
             continue;
         }
-        if (strcmp(av[i], "smallcode") == 0 || strcmp(av[i], "sc") == 0) {
+        if (ci_eq(av[i], "smallcode") || ci_eq(av[i], "sc")) {
             ctx->small_code = 1;
             i++;
             continue;
         }
-        if (strcmp(av[i], "smalldata") == 0 || strcmp(av[i], "sd") == 0) {
+        if (ci_eq(av[i], "smalldata") || ci_eq(av[i], "sd")) {
             ctx->small_data = 1;
             i++;
             continue;
         }
-        if (strcmp(av[i], "chip") == 0) {
+        if (ci_eq(av[i], "chip")) {
             ctx->chip_opt = 1;
             ctx->fast_opt = 0;
             i++;
             continue;
         }
-        if (strcmp(av[i], "fast") == 0) {
+        if (ci_eq(av[i], "fast")) {
             ctx->fast_opt = 1;
             ctx->chip_opt = 0;
             i++;
             continue;
         }
-        if (strcmp(av[i], "faster") == 0) {
+        if (ci_eq(av[i], "faster")) {
             i++;
             continue;
         }
-        if (strcmp(av[i], "stripdebug") == 0 || strcmp(av[i], "nodebug") == 0 || strcmp(av[i], "nd") == 0) {
+        if (ci_eq(av[i], "stripdebug") || ci_eq(av[i], "nodebug") || ci_eq(av[i], "nd")) {
             ctx->no_debug = 1;
             i++;
             continue;
         }
-        if (strcmp(av[i], "verbose") == 0) {
+        if (ci_eq(av[i], "verbose")) {
             ctx->verbose = 1;
             i++;
             continue;
         }
-        if (strcmp(av[i], "quiet") == 0) {
+        if (ci_eq(av[i], "quiet")) {
             ctx->quiet = 1;
             i++;
             continue;
         }
-        if (strcmp(av[i], "onedata") == 0 || strcmp(av[i], "od") == 0) {
+        if (ci_eq(av[i], "onedata") || ci_eq(av[i], "od")) {
             ctx->small_data = 1;
             i++;
             continue;
         }
-        if (strcmp(av[i], "ver") == 0) {
+        if (ci_eq(av[i], "ver")) {
             i++;
             if (i >= ac) {
-                fprintf(stderr, "alink: ver requires an argument\n");
+                alink_error(ctx, "ver requires an argument");
                 for (i = 0; i < n_to_free; i++)
                     free(to_free[i]);
                 free(to_free);
@@ -595,10 +715,10 @@ int alink_link(struct LinkerContext *ctx, int argc, char **argv)
             i++;
             continue;
         }
-        if (strcmp(av[i], "ovlymgr") == 0) {
+        if (ci_eq(av[i], "ovlymgr")) {
             i++;
             if (i >= ac) {
-                fprintf(stderr, "alink: ovlymgr requires an argument\n");
+                alink_error(ctx, "ovlymgr requires an argument");
                 for (i = 0; i < n_to_free; i++)
                     free(to_free[i]);
                 free(to_free);
@@ -610,10 +730,10 @@ int alink_link(struct LinkerContext *ctx, int argc, char **argv)
             i++;
             continue;
         }
-        if (strcmp(av[i], "xref") == 0) {
+        if (ci_eq(av[i], "xref")) {
             i++;
             if (i >= ac) {
-                fprintf(stderr, "alink: xref requires an argument\n");
+                alink_error(ctx, "xref requires an argument");
                 for (i = 0; i < n_to_free; i++)
                     free(to_free[i]);
                 free(to_free);
@@ -625,10 +745,10 @@ int alink_link(struct LinkerContext *ctx, int argc, char **argv)
             i++;
             continue;
         }
-        if (strcmp(av[i], "bufsize") == 0) {
+        if (ci_eq(av[i], "bufsize")) {
             i++;
             if (i >= ac) {
-                fprintf(stderr, "alink: bufsize requires an argument\n");
+                alink_error(ctx, "bufsize requires an argument");
                 for (i = 0; i < n_to_free; i++)
                     free(to_free[i]);
                 free(to_free);
@@ -637,15 +757,17 @@ int alink_link(struct LinkerContext *ctx, int argc, char **argv)
                 return 1;
             }
             lval = strtol(av[i], &endp, 0);
-            if (endp != av[i] && lval >= 0)
+            if (endp != av[i] && *endp == '\0' && lval >= 0)
                 ctx->bufsize_val = (unsigned long)lval;
+            else
+                alink_warning(ctx, "ignoring bad BUFSIZE value '%s'", av[i]);
             i++;
             continue;
         }
-        if (strcmp(av[i], "maxhunk") == 0) {
+        if (ci_eq(av[i], "maxhunk")) {
             i++;
             if (i >= ac) {
-                fprintf(stderr, "alink: maxhunk requires an argument\n");
+                alink_error(ctx, "maxhunk requires an argument");
                 for (i = 0; i < n_to_free; i++)
                     free(to_free[i]);
                 free(to_free);
@@ -654,40 +776,42 @@ int alink_link(struct LinkerContext *ctx, int argc, char **argv)
                 return 1;
             }
             lval = strtol(av[i], &endp, 0);
-            if (endp != av[i] && lval > 0)
+            if (endp != av[i] && *endp == '\0' && lval > 0)
                 ctx->maxhunk_val = (unsigned long)lval;
+            else
+                alink_warning(ctx, "ignoring bad MAXHUNK value '%s'", av[i]);
             i++;
             continue;
         }
-        if (strcmp(av[i], "noicons") == 0) {
+        if (ci_eq(av[i], "noicons")) {
             ctx->noicons = 1;
             i++;
             continue;
         }
-        if (strcmp(av[i], "prelink") == 0) {
+        if (ci_eq(av[i], "prelink")) {
             ctx->prelink = 1;
             i++;
             continue;
         }
-        if (strcmp(av[i], "addsym") == 0) {
+        if (ci_eq(av[i], "addsym")) {
             ctx->addsym = 1;
             i++;
             continue;
         }
-        if (strcmp(av[i], "noalvs") == 0) {
+        if (ci_eq(av[i], "noalvs")) {
             ctx->noalvs = 1;
             i++;
             continue;
         }
-        if (strcmp(av[i], "batch") == 0) {
+        if (ci_eq(av[i], "batch")) {
             ctx->batch = 1;
             i++;
             continue;
         }
-        if (strcmp(av[i], "define") == 0) {
+        if (ci_eq(av[i], "define")) {
             i++;
             if (i >= ac) {
-                fprintf(stderr, "alink: define requires an argument\n");
+                alink_error(ctx, "define requires an argument");
                 for (i = 0; i < n_to_free; i++)
                     free(to_free[i]);
                 free(to_free);
@@ -709,10 +833,10 @@ int alink_link(struct LinkerContext *ctx, int argc, char **argv)
             i++;
             continue;
         }
-        if (strcmp(av[i], "map") == 0) {
+        if (ci_eq(av[i], "map")) {
             i++;
             if (i >= ac) {
-                fprintf(stderr, "alink: map requires an argument\n");
+                alink_error(ctx, "map requires an argument");
                 for (i = 0; i < n_to_free; i++)
                     free(to_free[i]);
                 free(to_free);
@@ -730,19 +854,19 @@ int alink_link(struct LinkerContext *ctx, int argc, char **argv)
             }
             continue;
         }
-        if (strcmp(av[i], "plain") == 0) {
+        if (ci_eq(av[i], "plain")) {
             ctx->map_plain = 1;
             ctx->map_fancy = 0;
             i++;
             continue;
         }
-        if (strcmp(av[i], "fancy") == 0) {
+        if (ci_eq(av[i], "fancy")) {
             ctx->map_fancy = 1;
             ctx->map_plain = 0;
             i++;
             continue;
         }
-        if (strcmp(av[i], "hwidth") == 0) {
+        if (ci_eq(av[i], "hwidth")) {
             i++;
             if (i < ac) {
                 lval = strtol(av[i], &endp, 0);
@@ -752,7 +876,7 @@ int alink_link(struct LinkerContext *ctx, int argc, char **argv)
             }
             continue;
         }
-        if (strcmp(av[i], "height") == 0) {
+        if (ci_eq(av[i], "height")) {
             i++;
             if (i < ac) {
                 lval = strtol(av[i], &endp, 0);
@@ -762,7 +886,7 @@ int alink_link(struct LinkerContext *ctx, int argc, char **argv)
             }
             continue;
         }
-        if (strcmp(av[i], "width") == 0) {
+        if (ci_eq(av[i], "width")) {
             i++;
             if (i < ac) {
                 lval = strtol(av[i], &endp, 0);
@@ -772,7 +896,7 @@ int alink_link(struct LinkerContext *ctx, int argc, char **argv)
             }
             continue;
         }
-        if (strcmp(av[i], "fwidth") == 0) {
+        if (ci_eq(av[i], "fwidth")) {
             i++;
             if (i < ac) {
                 lval = strtol(av[i], &endp, 0);
@@ -782,7 +906,7 @@ int alink_link(struct LinkerContext *ctx, int argc, char **argv)
             }
             continue;
         }
-        if (strcmp(av[i], "pwidth") == 0) {
+        if (ci_eq(av[i], "pwidth")) {
             i++;
             if (i < ac) {
                 lval = strtol(av[i], &endp, 0);
@@ -792,7 +916,7 @@ int alink_link(struct LinkerContext *ctx, int argc, char **argv)
             }
             continue;
         }
-        if (strcmp(av[i], "swidth") == 0) {
+        if (ci_eq(av[i], "swidth")) {
             i++;
             if (i < ac) {
                 lval = strtol(av[i], &endp, 0);
@@ -802,17 +926,17 @@ int alink_link(struct LinkerContext *ctx, int argc, char **argv)
             }
             continue;
         }
-        if (strcmp(av[i], "fndatam") == 0) {
+        if (ci_eq(av[i], "fndatam")) {
             ctx->fndatam = 1;
             i++;
             continue;
         }
-        if (strcmp(av[i], "newocv") == 0) {
+        if (ci_eq(av[i], "newocv")) {
             ctx->newocv = 1;
             i++;
             continue;
         }
-        if (strcmp(av[i], "libfd") == 0) {
+        if (ci_eq(av[i], "libfd")) {
             i++;
             if (i < ac) {
                 ctx->libfd_file = av[i];
@@ -820,7 +944,7 @@ int alink_link(struct LinkerContext *ctx, int argc, char **argv)
             }
             continue;
         }
-        if (strcmp(av[i], "libprefix") == 0) {
+        if (ci_eq(av[i], "libprefix")) {
             i++;
             if (i < ac) {
                 ctx->libprefix_str = av[i];
@@ -828,7 +952,7 @@ int alink_link(struct LinkerContext *ctx, int argc, char **argv)
             }
             continue;
         }
-        if (strcmp(av[i], "libid") == 0) {
+        if (ci_eq(av[i], "libid")) {
             i++;
             if (i < ac) {
                 ctx->libid_str = av[i];
@@ -836,7 +960,7 @@ int alink_link(struct LinkerContext *ctx, int argc, char **argv)
             }
             continue;
         }
-        if (strcmp(av[i], "librevision") == 0) {
+        if (ci_eq(av[i], "librevision")) {
             i++;
             if (i < ac) {
                 lval = strtol(av[i], &endp, 0);
@@ -846,7 +970,7 @@ int alink_link(struct LinkerContext *ctx, int argc, char **argv)
             }
             continue;
         }
-        if (strcmp(av[i], "libversion") == 0) {
+        if (ci_eq(av[i], "libversion")) {
             i++;
             if (i < ac) {
                 lval = strtol(av[i], &endp, 0);
@@ -859,7 +983,7 @@ int alink_link(struct LinkerContext *ctx, int argc, char **argv)
         if (strcmp(av[i], "-o") == 0) {
             i++;
             if (i >= ac) {
-                fprintf(stderr, "alink: -o requires an argument\n");
+                alink_error(ctx, "-o requires an argument");
                 for (i = 0; i < n_to_free; i++)
                     free(to_free[i]);
                 free(to_free);
@@ -919,6 +1043,15 @@ int alink_link(struct LinkerContext *ctx, int argc, char **argv)
         }
         if (av[i][0] == '@') {
             atf = fopen(av[i] + 1, "r");
+            if (!atf) {
+                alink_error(ctx, "cannot open response file '%s': %s", av[i] + 1, strerror(errno));
+                for (ei = 0; ei < n_to_free; ei++)
+                    free(to_free[ei]);
+                free(to_free);
+                free(expanded_argv);
+                free(inputs);
+                return 1;
+            }
             if (atf) {
                 while (fgets(buf, (int)sizeof(buf), atf) && ninputs < cap && n_to_free < to_free_cap) {
                     p = buf;
@@ -941,8 +1074,12 @@ int alink_link(struct LinkerContext *ctx, int argc, char **argv)
             i++;
             continue;
         }
+        if (is_join_token(av[i])) {
+            i++;
+            continue;
+        }
         if (av[i][0] == '-') {
-            fprintf(stderr, "alink: unknown option '%s'\n", av[i]);
+            alink_error(ctx, "unknown option '%s' (see alink without arguments for usage)", av[i]);
             for (i = 0; i < n_to_free; i++)
                 free(to_free[i]);
             free(to_free);
@@ -954,7 +1091,7 @@ int alink_link(struct LinkerContext *ctx, int argc, char **argv)
             cap *= 2;
             new_inp = (char **)realloc(inputs, (size_t)(cap + 1) * sizeof(char *));
             if (!new_inp) {
-                fprintf(stderr, "alink: out of memory\n");
+                alink_error(ctx, "out of memory");
                 for (i = 0; i < n_to_free; i++)
                     free(to_free[i]);
                 free(to_free);
@@ -970,16 +1107,18 @@ int alink_link(struct LinkerContext *ctx, int argc, char **argv)
     inputs[ninputs] = (char *)0;
 
     if (ninputs == 0) {
-        fprintf(stderr, "alink: no input files\n");
+        alink_error(ctx, "no input files (give FROM <objects> or object names)");
         free(to_free);
         free(expanded_argv);
         free(inputs);
         return 1;
     }
 
+    /* VER file gets a copy of every message; the console keeps them too. */
     if (ctx->verify_file) {
-        if (freopen(ctx->verify_file, "w", stderr) == (FILE *)0) {
-            fprintf(stderr, "alink: cannot open verify file '%s'\n", ctx->verify_file);
+        ctx->msg_file = fopen(ctx->verify_file, "w");
+        if (ctx->msg_file == (FILE *)0) {
+            alink_error(ctx, "cannot create VER file '%s': %s", ctx->verify_file, strerror(errno));
             free(to_free);
             free(expanded_argv);
             free(inputs);
@@ -1061,9 +1200,12 @@ int alink_link(struct LinkerContext *ctx, int argc, char **argv)
             free(overlay_spec_paths);
         ret = read_units(ctx, inputs, (const int *)0, ninputs);
     }
-    for (i = 0; i < n_to_free; i++)
-        free(to_free[i]);
-    free(to_free);
+    /*
+     * Keyword values (MAP, XREF, LIBFD, ...) point into these strings and
+     * are used until the end: alink_clear frees them.
+     */
+    ctx->arg_strings = to_free;
+    ctx->n_arg_strings = n_to_free;
     free(expanded_argv);
     free(inputs);
     if (ret != 0)
@@ -1074,10 +1216,12 @@ int alink_link(struct LinkerContext *ctx, int argc, char **argv)
     kill_zero_sections(ctx);
     resolve_common(ctx);
     combine_bss_onto_data(ctx);
+    merge_near_data(ctx);
     prepare_overlay_stubs(ctx);
     prepare_jump_stubs(ctx);
     set_section_ids(ctx);
     calc_hunk_offsets(ctx);
+    prepare_ref16_stubs(ctx);
     set_lnk_xdef(ctx);
     correction(ctx);
 
@@ -1093,6 +1237,19 @@ int alink_link(struct LinkerContext *ctx, int argc, char **argv)
             return 1;
     }
 
+    /*
+     * A load file with unresolved or bad references must not survive:
+     * make would see it as newer than its objects and never relink.
+     */
+    if (ctx->link_errors) {
+        if (ctx->out_name[0])
+            remove(ctx->out_name);
+        alink_note(ctx, "%d error%s, '%s' not written", ctx->link_errors,
+            ctx->link_errors == 1 ? "" : "s",
+            ctx->out_name[0] ? ctx->out_name : "(no output)");
+        ctx->return_code = 10;
+        return 10;
+    }
     ctx->return_code = 0;
     return 0;
 }
