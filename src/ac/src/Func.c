@@ -177,6 +177,8 @@ param_layout(fn)
         lc_auto = 0;
     if (fn == NULL || fn->tp == NULL)
         return;
+    if (IS_SRET(fn->tp->btp))
+        poffset = 12;   /* 8(A5): the caller's result pointer (SAS/C) */
     for (sp1 = fn->tp->lst.head; sp1 != NULL; sp1 = sp1->next) {
         if (use_ra && fn_param_reg(fn, sp1) >= 0)
             param_set_spill(sp1);
@@ -482,6 +484,15 @@ inl_seq(a, b)
  * lists still to run when a list ends).  NULL when the body has any
  * other statement, or a value function can end without a return.
  */
+/*
+ * Copying the statements after an if into both arms doubles the work per
+ * if: a body with a run of ifs (any large function) took gigabytes before
+ * the cost check could refuse it.  Only small bodies are inlined, so give
+ * up after this many steps.
+ */
+#define INL_SEXPR_BUDGET 400
+static int      inl_budget;
+
 static struct enode *
 inl_sexpr(st, conts, ncont, isvoid)
     struct snode   *st;
@@ -491,6 +502,9 @@ inl_sexpr(st, conts, ncont, isvoid)
     struct snode   *c2[INL_MAXCONT];
     struct enode   *a, *b, *e;
     int             i;
+
+    if (--inl_budget < 0)
+        return NULL;
 
     while (st != NULL && st->stype == st_expr && st->exp == NULL)
         st = st->next;
@@ -648,6 +662,7 @@ inline_offer(sp, stmt)
         /* if/else and void bodies: the whole body as one expression */
         struct enode   *be;
 
+        inl_budget = INL_SEXPR_BUDGET;
         be = inl_sexpr(stmt, (struct snode **) NULL, 0, isvoid);
         /*
          * AC types void as long: a "value" function with no return is a
@@ -656,6 +671,7 @@ inline_offer(sp, stmt)
          */
         if (be == NULL && !isvoid && !inl_has_value_return(stmt)) {
             isvoid = 1;
+            inl_budget = INL_SEXPR_BUDGET;
             be = inl_sexpr(stmt, (struct snode **) NULL, 0, 1);
         }
         cost = 0;

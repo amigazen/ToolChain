@@ -8,7 +8,8 @@
 * clobbered.  -math=inline emits the library calls in place instead.
 *
 *   .FDadd .FDsub .FDmul .FDdiv   D0:D1 op (A0)
-*   .FDcmp                        D0 = -1/0/1, flags set
+*   .FDcmp                        D0 = -1/0/1, 2 if either is a NaN
+*                                 (unordered); flags set
 *   .FDneg                        D0:D1 = -D0:D1
 *   .Fl2d   D0 (long) -> D0:D1     .Fd2l  D0:D1 -> D0 (truncated)
 *   .Fd2s   D0:D1 -> D0 (single, round to nearest even; results below
@@ -27,10 +28,10 @@
 	XDEF	.FDsub
 	XDEF	.FDmul
 	XDEF	.FDdiv
-	XDEF	.FDcmp
 	XDEF	.FDneg
 	XDEF	.Fl2d
 	XDEF	.Fd2l
+	XDEF	.FDcmp
 	XDEF	.Fd2s
 	XDEF	.Fs2d
 	XDEF	_fabs
@@ -72,14 +73,6 @@
 	movem.l	(A7)+,D2-D3/A6
 	rts
 
-.FDcmp:
-	movem.l	D2-D3/A6,-(A7)
-	movem.l	(A0),D2-D3
-	movea.l	_MathIeeeDoubBasBase,A6
-	jsr	-42(A6)
-	movem.l	(A7)+,D2-D3/A6
-	rts
-
 .FDneg:
 	move.l	A6,-(A7)
 	movea.l	_MathIeeeDoubBasBase,A6
@@ -100,6 +93,73 @@
 	jsr	-30(A6)
 	movea.l	(A7)+,A6
 	rts
+
+* .FDcmp: D0:D1 vs (A0) in integer code, no library call: IEEE
+* doubles order as sign-magnitude integers.  A NaN on either side (high
+* word << 1 above $FFE00000, or equal with a non-zero low word) returns
+* 2, unordered; +0 and -0 are equal (checked only when the signs
+* differ: same-sign zeros are equal as integers).
+.FDcmp:
+	move.l	D2,A1
+	move.l	D0,D2
+	add.l	D2,D2
+	cmpi.l	#$FFE00000,D2
+	bcs.s	FDcmp_l
+	bhi.s	FDcmp_nan
+	tst.l	D1
+	bne.s	FDcmp_nan
+FDcmp_l:
+	move.l	(A0),D2
+	add.l	D2,D2
+	cmpi.l	#$FFE00000,D2
+	bcs.s	FDcmp_r
+	bhi.s	FDcmp_nan
+	tst.l	4(A0)
+	bne.s	FDcmp_nan
+FDcmp_r:
+	move.l	(A0),D2
+	eor.l	D0,D2
+	bmi.s	FDcmp_sgn
+	cmp.l	(A0),D0
+	bne.s	FDcmp_ne
+	cmp.l	4(A0),D1
+	beq.s	FDcmp_eq
+FDcmp_ne:
+	bcs.s	FDcmp_lo
+	moveq	#1,D2
+	bra.s	FDcmp_fix
+FDcmp_lo:
+	moveq	#-1,D2
+FDcmp_fix:
+	tst.l	D0
+	bpl.s	FDcmp_out
+	neg.l	D2
+FDcmp_out:
+	move.l	D2,D0
+	move.l	A1,D2
+	tst.l	D0
+	rts
+FDcmp_sgn:
+	move.l	D0,D2
+	add.l	D2,D2
+	or.l	D1,D2
+	or.l	4(A0),D2
+	bne.s	FDcmp_ns
+	move.l	(A0),D2
+	add.l	D2,D2
+	beq.s	FDcmp_eq
+FDcmp_ns:
+	moveq	#1,D2
+	tst.l	D0
+	bpl.s	FDcmp_out
+	moveq	#-1,D2
+	bra.s	FDcmp_out
+FDcmp_eq:
+	moveq	#0,D2
+	bra.s	FDcmp_out
+FDcmp_nan:
+	moveq	#2,D2
+	bra.s	FDcmp_out
 
 _fabs:
 ___LIBCALL_fabs:

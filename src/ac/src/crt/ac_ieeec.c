@@ -1,7 +1,8 @@
 /*
  * crt/ac_ieeec.c - the C89 <math.h> functions the IEEE libraries lack:
- * atan2, frexp, ldexp, modf, fmod.  Part of crt/ac_ieee.lib with the
- * library glue (ac_ieeedb.s, ac_ieeedt.s, ac_ieeefd.s, ac_ieeesb.s).
+ * atan2, frexp, ldexp, modf, fmod, and C99 sqrtf and fabsf.  Part of
+ * crt/ac_ieee.lib with the library glue (ac_ieeedb.s, ac_ieeedt.s,
+ * ac_ieeefd.s, ac_ieeesb.s).
  *
  * frexp, ldexp, modf and fmod work on the bits and are exact; atan2
  * uses atan from mathieeedoubtrans.  Doubles are big-endian: w[0]
@@ -216,4 +217,152 @@ atan2(y, x)
     if (!sx)
         return a;
     return sy ? a - PI : a + PI;
+}
+
+/*
+ * C99 float functions.  Prototype definitions: a float argument arrives
+ * as a float (4 bytes), not promoted, and the result is a float in D0.
+ * sqrtf rounds the double square root once, which gives the correctly
+ * rounded float result; fabsf clears the sign bit.
+ */
+typedef union {
+    float           f;
+    unsigned long   w;
+} ac_fbits;
+
+float
+sqrtf(float x)
+{
+    return (float) sqrt((double) x);
+}
+
+float
+fabsf(float x)
+{
+    ac_fbits        u;
+
+    u.f = x;
+    u.w &= ~SIGN;
+    return u.f;
+}
+
+/*
+ * Integer <-> double conversions the compiler calls by name (Force.c
+ * conv_call): long long, unsigned long long and unsigned long, which
+ * the signed 32-bit IEEEDPFlt / IEEEDPFix cannot do alone.  Results are
+ * correctly rounded (one rounding, in the final add) or truncated
+ * toward zero as C requires.  Out-of-range double -> integer is
+ * undefined in C; these saturate.
+ */
+typedef union {
+    long long       ll;
+    unsigned long   w[2];               /* w[0] high, w[1] low */
+} ac_llbits;
+
+#define TWO31       2147483648.0
+#define TWO32       4294967296.0
+#define TWO63       9223372036854775808.0
+#define TWO64       18446744073709551616.0
+
+double
+__ac_ultod(u)
+    unsigned long   u;
+{
+    /* one conversion; only values >= 2^31 need the 2^32 correction */
+    if ((long) u >= 0)
+        return (double) (long) u;
+    return (double) (long) u + TWO32;
+}
+
+double
+__ac_lltod(x)
+    long long       x;
+{
+    ac_llbits       b;
+
+    b.ll = x;
+    return (double) (long) b.w[0] * TWO32 + __ac_ultod(b.w[1]);
+}
+
+double
+__ac_ulltod(x)
+    unsigned long long x;
+{
+    ac_llbits       b;
+
+    b.ll = (long long) x;
+    return __ac_ultod(b.w[0]) * TWO32 + __ac_ultod(b.w[1]);
+}
+
+unsigned long
+__ac_dtoul(d)
+    double          d;
+{
+    if (!(d > -1.0))
+        return d < 0.0 ? (unsigned long) (long) d : 0;  /* negative, NaN */
+    if (d < TWO31)
+        return (unsigned long) (long) d;
+    if (d >= TWO32)
+        return 0xFFFFFFFFUL;
+    return (unsigned long) (long) (d - TWO31) + 0x80000000UL;
+}
+
+/* |d| < 2^64, d >= 0: truncated to a 64-bit pattern */
+static void
+ac_dtou64(d, b)
+    double          d;
+    ac_llbits      *b;
+{
+    unsigned long   hi;
+
+    hi = __ac_dtoul(d * (1.0 / TWO32));
+    b->w[0] = hi;
+    b->w[1] = __ac_dtoul(d - __ac_ultod(hi) * TWO32);
+}
+
+unsigned long long
+__ac_dtoull(d)
+    double          d;
+{
+    ac_llbits       b;
+
+    if (!(d >= 1.0)) {                  /* < 1, NaN */
+        b.w[0] = b.w[1] = 0;
+    } else if (d >= TWO64) {
+        b.w[0] = b.w[1] = 0xFFFFFFFFUL;
+    } else
+        ac_dtou64(d, &b);
+    return (unsigned long long) b.ll;
+}
+
+long long
+__ac_dtoll(d)
+    double          d;
+{
+    ac_llbits       b;
+    int             neg;
+
+    if (d != d) {
+        b.w[0] = b.w[1] = 0;
+        return b.ll;
+    }
+    neg = d < 0.0;
+    if (neg)
+        d = -d;
+    if (d >= TWO63) {                   /* saturate */
+        b.w[0] = neg ? 0x80000000UL : 0x7FFFFFFFUL;
+        b.w[1] = neg ? 0 : 0xFFFFFFFFUL;
+        return b.ll;
+    }
+    if (d < 1.0)
+        b.w[0] = b.w[1] = 0;
+    else
+        ac_dtou64(d, &b);
+    if (neg) {
+        b.w[0] = ~b.w[0];
+        b.w[1] = ~b.w[1] + 1;
+        if (b.w[1] == 0)
+            b.w[0]++;
+    }
+    return b.ll;
 }

@@ -19,6 +19,7 @@ struct Section {
     unsigned long section_id;
     unsigned long sec_size;
     unsigned long last_reloc32;
+    unsigned long memflags;     /* HUNKF_CHIP / HUNKF_FAST of its input hunks */
     struct Hunk *hunk_head;
     struct Hunk *hunk_tail;
     char section_name[ALINK_SECNAMESZ];

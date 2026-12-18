@@ -53,7 +53,7 @@ OBJS=	Analyze.o Expr.o Init.o Optimize.o Register.o Func.o Force.o \
 		Intexpr.o Outcode.o Searchkw.o GenCode.o GenFloat.o List.o \
 		Peepgen.o Stmt.o Cmain.o FrontEnd.o ParseCc.o GenStmt.o Memmgt.o \
 		Precomp.o Preproc.o Pptoken.o Decl.o Getsym.o Symbol.o Builtins.o \
-		RegArgs.o
+		RegArgs.o ErrRexx.o Link.o
 OBJSS=  Cglbdef.o
 
 # The following files, along with 'config.h' are required in order to use Manx
@@ -164,6 +164,14 @@ Builtins.o: Builtins.c
 
 RegArgs.o: RegArgs.c
 	sc $(DEBUG) RegArgs.c
+
+# SAS/C ERRORREXX support (scmsg); AmigaOS only.
+ErrRexx.o: ErrRexx.c ErrRexx.h
+	sc $(DEBUG) ErrRexx.c
+
+# AC LINK / CCLIB: run A68k and ALink after compiling.
+Link.o: Link.c
+	sc $(DEBUG) Link.c
 
 Cglbdef.o: Cglbdef.c 
 	sc $(DEBUG) Cglbdef.c

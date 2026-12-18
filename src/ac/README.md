@@ -43,6 +43,10 @@ AC aims to be a compiler for that SAS/C code which also accepts the C99-C23 feat
 - **Library bases** - A library base can be a local variable, which is how code that serves several tasks or library openers calls a shared library through its own base (`struct Library *SocketBase = conn->base;`).
 - **Predefined macros** - `__SASC`, `_SASC`, `__SASC__`, `__VERSION__` (4) and `__REVISION__` (1), `_AMIGA`, `__AMIGA__`, `amiga`, `__amigaos__`, and `_M68000` ... `_M68040` according to `-cpu=`.
 - **Options** - SAS/C-style spellings such as `CPU=68020`, `CODE=FAR` and `MATH=INLINE` are accepted.
+- **`__chip` and `__attribute__((chip))`** - chip-memory data goes in CHIP-flagged hunks; GCC attributes `chip`, `far`, `near`, `fast` map to the SAS/C keywords, other attributes are ignored.
+- **GCC keyword spellings** - `typeof`/`__typeof__` (C23), `__inline__`, `__const__`, `__volatile__`, `__signed__`, `__restrict__`, `__alignof__` and `__extension__` are accepted; AC does not define `__GNUC__`.
+- **Implicit declarations** - a call to an undeclared function warns; `-Wno-implicit-function-declaration` turns that off.
+- **`ERRORREXX`** - On AmigaOS, `AC ERRORREXX file.c` sends every error and warning to the `acmsg` message browser (`src/acmsg`; as `newbld` / `newmsg` commands to its `SC_SCMSG` ARexx port, the port and commands of SAS/C's `scmsg`), so editors, IDEs and debuggers that work with `sc` and `scmsg` (TurboText, CygnusEd, GoldED, SE and others) can step through AC's diagnostics. The message numbers are AC's own. `acmsg` is started on the first message if it is not running (SAS/C's `scmsg` is used if that is all there is). The messages are still printed on the console. The POSIX host build accepts the option and ignores it.
 
 ### Code generation
 - **CPUs** - 68000 to 68040 (`-cpu=`). 68020+ code uses 32-bit `muls.l`/`divs.l`/`divsl.l` and 32x32->64 multiplies.
@@ -97,20 +101,61 @@ Usage: AC [options] file...
     -W column|no-column
                       Show column numbers in messages, or not
     -W commentnest    Enable SAS/C nested block comments
+    LINK              Assemble with A68k and link with ALink after
+                      compiling; -o names the program (also -link)
+    CCLIB             Use the cclib.library runtime instead of ac.lib;
+                      defines __CCLIB__ (also -cclib)
+    errorrexx         Send diagnostics to the acmsg message browser
+                      (SAS/C ERRORREXX; AmigaOS build; also errrexx,
+                      -errorrexx; noerrorrexx turns it off)
     @file             Read more options from a file
     -?                This help information
 ```
 
 `-L` and `-s` are accepted but not implemented. A failed compile exits with 20 (RETURN_FAIL) on AmigaOS and 1 on POSIX hosts. Messages use the GCC format `file:line:column: error: message` by default. When the compiler is invoked as `cc`, it takes gcc-style options.
 
+### Runtimes and linking
+
+AC has two C runtimes. Both use the same standard headers in `AC:Include`.
+
+- **ac.lib** (the default) is a small static C99 library that is part of AC. Its start-up, `AC:lib/c.o`, works like SAS/C's `c.o`: CLI arguments, Workbench start, `exit` and `atexit`. It has no other start-up features. Programs need no shared library. Only AC can use it.
+- **cclib.library** (`CCLIB` / `-cclib`) is the shared C library, which SAS/C and gcc programs can use too. AC links `AC:lib/cc.o` and `AC:lib/cclib.lib` (the start-up, the stack stubs for every cclib function, and the compiler helpers). `__CCLIB__` is defined, and the headers then declare cclib's functions and types.
+
+`LINK` compiles each C file, assembles it, and links the program. It deletes the `.s` files it writes.
+
+```
+AC LINK hello.c                       ; -> hello, ac.lib runtime
+AC LINK CCLIB -o tool main.c util.o   ; -> tool, cclib.library runtime
+cc -o hello hello.c                   ; the cc front end links unless -c or -E
+```
+
+The link line is `ALink FROM AC:lib/c.o (or cc.o) objects TO program LIB user-libraries [AC:lib/ma.lib] AC:lib/ac.lib (or cclib.lib) [AC:lib/amiga.lib]`. `ma.lib` and `amiga.lib` are used only when they are present (`make dist` builds `ma.lib` from the ma.lib repository next to TCC). Inputs ending in `.o` or `.lib` go straight to the linker. `.s` inputs are assembled. With `cc`, `-lNAME` adds `AC:lib/NAME.lib`. On a POSIX host, `AC_LIBDIR`, `AC_A68K` and `AC_ALINK` override the library directory and tools; the defaults are `build/dist/AC/lib` and `build/host-tools`.
+
+### Installing on the Amiga
+
+`make dist` (on the host) builds the distribution in `build/dist/AC`:
+
+| Directory | Contents |
+|---|---|
+| `AC:C/` | `AC`, `A68k`, `ALink` |
+| `AC:lib/` | `c.o`, `ac.lib`, `cc.o`, `cclib.lib` |
+| `AC:Include/` | the standard C headers, and cclib.library's own headers (`proto/`, `clib/`, `pragmas/`, `libraries/`, POSIX headers) |
+
+Copy it to the Amiga. `AC:` is the only assign. In `S:SDK-Startup` (ToolKit's AC section) or `S:User-Startup`:
+
+```
+Assign >NIL: AC: Dev:AC
+Path >NIL: AC:C ADD
+```
+
 ### Headers and builtins
 
 `src/include` holds AC's own headers. Including `<string.h>`, `<stdlib.h>` or `<math.h>` maps `memcpy`, `memset`, `abs`, `labs` and `fabs` to inline builtins, and the `<math.h>` functions to direct library calls. Define `AC_NO_BUILTINS` or `AC_NO_MATH_PRAGMAS` to turn these off.
 
 On the Amiga, headers are searched in this order:
-1. The cclib headers, `compinc/` and `include/`.
-2. The `-I` directories, in order.
-3. `include:`.
+1. The `-I` directories, in order.
+2. `AC:Include/`.
+3. `include:` (the NDK). It is always searched last, even when it is given with `-I`, so that another compiler's `stdio.h` there never shadows AC's.
 
 ## Building AC
 
@@ -124,13 +169,17 @@ make test           # ASCII check + unit tests
 make host-tools     # A68k 4.x, m68krun and Alink for the host
 make test-exec      # run generated code on a 68000 and 68020 emulator
 make selfhost       # AC compiles itself; the output is checked
+make test-aclib     # ac.lib programs on m68krun, compared with the host libc
+make dist           # build/dist/AC: AC:C, AC:lib, AC:Include for the Amiga
+make test-link      # AC LINK end to end, both runtimes
+make test-malib     # <math.h> accuracy (ma.lib + ac_ieee.lib) against Python
 ```
 
 ### On the Amiga
 
 From `src/`:
 1. Build `ac` with SAS/C: `smake -f smakefile all`.
-2. Build the runtime: `make cclib-crt`.
+2. Build the runtime: `make cclib-crt`. AC itself runs on cclib.library and is compiled with `-cclib`.
 3. Self-host with GNU make:
    - `make selfhost-ac` (`ac` -> `ac-self`).
    - `make selfhost-self` (`ac-self` -> `ac-self2`).

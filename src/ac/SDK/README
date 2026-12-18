@@ -67,9 +67,10 @@ them:
      list of the functions provided in PDC.lib and Math.lib can be found in
      the file MANIFEST in the LibSrc directory on the Libs and Utils disk. 
 
-* Math.lib:
+* Math.lib:  (retired - now in archive/pdc-math; AC uses crt/ac_ieee.lib
+  for the core functions and ma.lib for C99 <math.h>)
 
-     Math.lib contains library and runtime support functions for performing
+     Math.lib contained library and runtime support functions for performing
      floating point math.  Currently, PDC supports only IEEE double precision
      math via the Amiga's shared libraries, ieeedoubbas.library and
      ieeedoubtrans.library.  As you may realize, this default requires that

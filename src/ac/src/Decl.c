@@ -71,6 +71,7 @@ static void     tent_note(), tent_defined(), tent_flush();
 extern void     doinit_bss();       /* Init.c */
 extern void     near_label();       /* OutCode.c: -data=near */
 extern int      near_far_type();
+extern TYP     *expression();    /* Expr.c: typeof (expr) */
 void    decl1(void);
 void    decl_callconv(void);
 void    parse_alignas(void);
@@ -331,6 +332,7 @@ maketype(enum e_bt bt, int siz)
     tp->qualifiers = 0;  /* Initialize qualifiers to none */
     tp->mem_section = 0; /* Initialize memory section to none */
     tp->kr_func = 0;
+    tp->cplx = 0;
     return tp;
 }
 
@@ -359,6 +361,60 @@ copy_type(tp)
  * struct or union stays shared - a copy would miss the members of one
  * completed later - so "volatile struct S" still marks S everywhere.
  */
+/*
+ * C99 _Complex: the declaration's float or double base type becomes the
+ * complex type, laid out as struct { T re; T im; } (cplx 1 float, 2
+ * double; long double is double).  Expressions on it are calls of the
+ * crt/ac_complex.c helpers (Expr.c); values are returned in registers.
+ */
+TYP            *
+complex_type(kind)
+    int             kind;
+{
+    TYP            *tp, *bt;
+    SYM            *re, *im;
+    int             n;
+
+    n = (kind == 1) ? 4 : 8;
+    bt = maketype(kind == 1 ? bt_float : bt_double, n);
+    tp = maketype(bt_struct, 2 * n);
+    tp->val_flag = 1;
+    tp->cplx = (char) kind;
+    tp->sname = (kind == 1) ? "float _Complex" : "double _Complex";
+    re = (SYM *) xalloc(SZ_SYM);
+    im = (SYM *) xalloc(SZ_SYM);
+    re->name = "__re";
+    re->storage_class = sc_member;
+    re->storage_type = sc_member;
+    re->value.i = 0;
+    re->tp = bt;
+    re->next = im;
+    im->name = "__im";
+    im->storage_class = sc_member;
+    im->storage_type = sc_member;
+    im->value.i = n;
+    im->tp = bt;
+    im->next = NULL;
+    tp->lst.head = re;
+    tp->lst.tail = im;
+    return tp;
+}
+
+void
+complex_head()
+{
+    int             q;
+
+    if (head == NULL || (head->type != bt_float && head->type != bt_double)) {
+        error(ERR_SYNTAX, "_Complex needs float, double or long double");
+        return;
+    }
+    q = head->qualifiers;
+    head = complex_type(head->type == bt_float ? 1 : 2);
+    head->qualifiers = (char) q;
+    tail = head;
+}
+
 static void
 qualify_head(q)
     int             q;
@@ -374,6 +430,30 @@ qualify_head(q)
         head = np;
     }
     head->qualifiers |= (char) q;
+}
+
+/*
+ * __chip / __far / __near / __fast on the declaration's base type: mark a
+ * copy, as qualify_head does, or "UWORD __chip a[]" made every later
+ * UWORD variable chip data (and "struct Image __chip i" every Image).  A
+ * struct or union is copied only once complete (size known): members
+ * added later would be missed by a copy.
+ */
+static void
+mem_head(m)
+    int             m;
+{
+    TYP            *np;
+
+    if (head == NULL || head->mem_section == m)
+        return;
+    if ((head->type != bt_struct && head->type != bt_union) || head->size > 0) {
+        np = copy_type(head);
+        if (tail == head)
+            tail = np;
+        head = np;
+    }
+    head->mem_section = (char) m;
 }
 
 TYP            *
@@ -595,6 +675,12 @@ decl(TABLE *table)
         decl(table);
         qualify_head(QUAL_VOLATILE);
         break;
+    case kw_complex:
+        /* _Complex double, _Complex float, _Complex long double */
+        getsym();
+        decl(table);
+        complex_head();
+        break;
     case kw_restrict:
     case kw_inline:
     case kw_noreturn:
@@ -611,26 +697,22 @@ decl(TABLE *table)
     case kw_chip:
         getsym();
         decl(table);
-        if (head != NULL)
-            head->mem_section = MEM_CHIP;
+        mem_head(MEM_CHIP);
         break;
     case kw_far:
         getsym();
         decl(table);
-        if (head != NULL)
-            head->mem_section = MEM_FAR;
+        mem_head(MEM_FAR);
         break;
     case kw_near:
         getsym();
         decl(table);
-        if (head != NULL)
-            head->mem_section = MEM_NEAR;
+        mem_head(MEM_NEAR);
         break;
     case kw_fast:
         getsym();
         decl(table);
-        if (head != NULL)
-            head->mem_section = MEM_FAST;
+        mem_head(MEM_FAST);
         break;
     case kw_interrupt:
         getsym();
@@ -765,6 +847,59 @@ decl(TABLE *table)
         getsym();
         is_class_error();
         break;
+    case kw_typeof:
+        /*
+         * C23 typeof ( expression | type-name ), GCC __typeof__: the type,
+         * as if from a typedef.  The expression is parsed for its type
+         * only, never evaluated (as for sizeof).  typeof_unqual drops
+         * const/volatile/restrict.
+         */
+        {
+            int             unqual;
+            TYP            *save_head, *save_tail, *ttp;
+            char           *save_declid;
+            struct enode   *ep;
+
+            /* typeof_unqual / __typeof_unqual__: the name ends "unqual" */
+            {
+                int             n;
+
+                n = (int) strlen(lastid);
+                unqual = n >= 6
+                    && strcmp(lastid + n - 6, "unqual") == 0;
+                if (!unqual && n >= 8)
+                    unqual = strcmp(lastid + n - 8, "unqual__") == 0;
+            }
+            getsym();
+            needpunc(openpa);
+            ttp = NULL;
+            if (castbegin(lastst)) {
+                save_head = head;
+                save_tail = tail;
+                save_declid = declid;
+                head = tail = NULL;
+                declid = NULL;
+                decl(NULL);
+                decl1();
+                ttp = head;
+                head = save_head;
+                tail = save_tail;
+                declid = save_declid;
+            }
+            else
+                ttp = expression(&ep);
+            needpunc(closepa);
+            if (ttp == NULL) {
+                error(ERR_IDEXPECT, "typeof needs an expression or a type");
+                ttp = maketype(bt_long, 4);
+            }
+            if (unqual && ttp->qualifiers != 0) {
+                ttp = copy_type(ttp);
+                ttp->qualifiers = 0;
+            }
+            head = tail = ttp;
+        }
+        break;
     case id:        /* no type declarator, or could be a typedef  */
         if ((tp = istypedef(table)) != NULL) {
             head = tail = tp;
@@ -804,11 +939,17 @@ decl(TABLE *table)
      * "char const *p" or "S volatile v".  Same effect as leading ones.
      */
     while (lastst == kw_const || lastst == kw_volatile
-           || lastst == kw_restrict) {
+           || lastst == kw_restrict || lastst == kw_complex) {
         if (lastst == kw_const)
             qualify_head(QUAL_CONST);
         else if (lastst == kw_volatile)
             qualify_head(QUAL_VOLATILE);
+        else if (lastst == kw_complex) {
+            /* double _Complex, float _Complex, long double _Complex */
+            getsym();
+            complex_head();
+            continue;
+        }
         getsym();
     }
 }
@@ -843,10 +984,9 @@ decl_callconv(void)
      */
     while (lastst == kw_chip || lastst == kw_far || lastst == kw_near
            || lastst == kw_fast) {
-        if (head != NULL)
-            head->mem_section = (lastst == kw_chip) ? MEM_CHIP
-                : (lastst == kw_far) ? MEM_FAR
-                : (lastst == kw_near) ? MEM_NEAR : MEM_FAST;
+        mem_head((lastst == kw_chip) ? MEM_CHIP
+                 : (lastst == kw_far) ? MEM_FAR
+                 : (lastst == kw_near) ? MEM_NEAR : MEM_FAST);
         getsym();
     }
     /* alignas may appear after the type: int alignas(8) x; */
@@ -2035,6 +2175,7 @@ dodecl(defclass)
         case kw_mode_t:
         case kw_time_t:
         case kw_size_t:
+        case kw_typeof:
         case kw_restrict:
         case kw_inline:
         case kw_noreturn:
@@ -2054,6 +2195,7 @@ dodecl(defclass)
         case kw_void:
         case kw_float:
         case kw_double:
+        case kw_complex:
     do_decl:    if (defclass == sc_global)
                 lc_static +=
                     declare(&gsyms, sc_global, lc_static, bt_struct, defclass);

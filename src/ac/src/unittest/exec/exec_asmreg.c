@@ -224,3 +224,35 @@ long t_lb_param(long x, long y)
     LvBase = (char *) 0;        /* must not be used */
     return lb_param(lv_make(), x, y);
 }
+
+/*
+ * Library Open vector shape: __asm parameter in A6 used both as
+ * base->field and as return base.  voidauto used to drop the A6 CSE so
+ * the body read A0 instead (AmiTLS OpenLib / AvailMem memlist smash).
+ */
+struct AsmLib {
+    long            pad[8];
+    short           open;
+};
+
+struct AsmLib *__asm as_open(register __a6 struct AsmLib *base)
+{
+    base->open++;
+    return base;
+}
+
+long t_as_open(long x, long y)
+{
+    struct AsmLib   lib;
+    struct AsmLib  *r;
+    int             i;
+
+    (void) y;
+    for (i = 0; i < 8; i++)
+        lib.pad[i] = 0;
+    lib.open = (short) x;
+    r = as_open(&lib);
+    if (r != &lib)
+        return -1;
+    return lib.open;
+}

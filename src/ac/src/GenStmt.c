@@ -972,6 +972,60 @@ genreturn(stmt)
                          makedreg((enum e_am) 1));
             }
         }
+        else if (IS_CPLX(lastfunc->tp->btp)) {
+            /*
+             * C99 complex: returned in registers (float: D0 re, D1 im;
+             * double: D0:D1 re, A0:A1 im), not as a pointer to a frame
+             * that unlk frees.  The value expression is its address.
+             */
+            ap = gen_expr(ep, F_AREG, 4);
+            make_legal(ap, F_AREG, 4);
+            if ((int) ap->preg != 0)
+                gen_code(op_move, 4, ap, makeareg((enum e_am) 0));
+            freeop(ap);
+            ap = makeareg((enum e_am) 0);
+            ap->mode = am_ind;
+            gen_code(op_move, 4, ap, makedreg((enum e_am) 0));
+            gen_code(op_move, 4, make_delta(copy_addr(ap), 4),
+                     makedreg((enum e_am) 1));
+            if (type_size(lastfunc->tp->btp) > 8) {
+                gen_code(op_move, 4, make_delta(copy_addr(ap), 12),
+                         makeareg((enum e_am) 1));
+                gen_code(op_move, 4, make_delta(copy_addr(ap), 8),
+                         makeareg((enum e_am) 0));
+            }
+        }
+        else if (IS_SRET(lastfunc->tp->btp)) {
+            /*
+             * SAS/C struct return: copy the value to the caller's space,
+             * whose address the caller pushed last (8(A5)), and leave
+             * that address in D0.  Nothing points into this frame.
+             */
+            struct enode   *dst, *sz;
+            long            n;
+
+            n = (long) type_size(lastfunc->tp->btp);
+            if (ep->nodetype == en_m_ref)
+                ep = ep->v.p[0];
+            dst = makenode(en_l_ref, (long) makenode(en_autocon, 8L,
+                                                       (struct enode *) NULL),
+                           (struct enode *) NULL);
+            sz = makenode(en_icon, n, (struct enode *) NULL);
+            ep = makenode(en_assign,
+                          (long) makenode(en_m_ref, (long) dst, sz),
+                          makenode(en_m_ref, (long) ep,
+                                   makenode(en_icon, n,
+                                            (struct enode *) NULL)));
+            ap = gen_expr(ep, F_ALL, 4);
+            freeop(ap);
+            ap = gen_expr(makenode(en_l_ref,
+                                   (long) makenode(en_autocon, 8L,
+                                                   (struct enode *) NULL),
+                                   (struct enode *) NULL), F_ALL, 4);
+            if (ap->mode != am_dreg || ap->preg != am_none)
+                gen_code(op_move, 4, ap, makedreg(am_dreg));
+            freeop(ap);
+        }
         else if (lastfunc->tp->btp->type == bt_longlong
                  || lastfunc->tp->btp->type == bt_ulonglong) {
             /* Return hi in D0, lo in D1 (m68k two-word convention). */
@@ -1028,6 +1082,14 @@ genreturn(stmt)
             call_library( ".exit" );
         }
 
+        /*
+         * SAS/C __interrupt: the condition codes on return follow D0
+         * (Exec interrupt servers: Z set ends the chain).  The register
+         * restore above may have set them from something else.
+         */
+        if (lastfunc != NULL && lastfunc->tp != NULL
+            && (lastfunc->tp->qualifiers & QUAL_INTERRUPT))
+            gen_code(op_tst, 4, makedreg((enum e_am) 0), NULL);
         gen_code(op_rts, 0, NULL, NULL);
     }
     else

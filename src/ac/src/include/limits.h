@@ -57,6 +57,9 @@
 
 /* Maximum value for unsigned long int */
 #define ULONG_MAX 4294967295UL
+#define LLONG_MIN (-9223372036854775807LL - 1LL)
+#define LLONG_MAX 9223372036854775807LL
+#define ULLONG_MAX 18446744073709551615ULL
 
 /* Non-ANSI extensions */
 #define BITSPERBYTE CHAR_BIT

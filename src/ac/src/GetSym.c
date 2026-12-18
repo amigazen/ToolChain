@@ -44,6 +44,7 @@
 #include    "Gen.h"
 #include    "Cglbdec.h"
 #include    "FrontEnd.h"
+#include    "ErrRexx.h"
 
 #define LINDEPTH    20
 
@@ -129,6 +130,8 @@ int             in_comment = FALSE;
  * at the first star-slash (C89 / GCC).  Enable with -Wcommentnest.
  */
 int             comment_nesting = 0;
+/* warn when a call makes an implicit extern int f() (-Wno-implicit-...) */
+int             warn_implicit = 1;
 int             total_errors = 0;
 int             total_warnings = 0;
 int             join_line = FALSE;
@@ -503,6 +506,7 @@ void
 pp_tail_getline(listflag)
     int             listflag;
 {
+    oneline = FALSE;    /* the directive is done, whichever path ended it */
     pp_next_line = listflag ? 2 : 1;
 }
 
@@ -706,6 +710,51 @@ joinch()
 }
 
 /*
+ * ERRORREXX: send a diagnostic to the acmsg message browser (ErrRexx.c).
+ * The text is what the console shows after the position: the message and,
+ * in brackets, the error class errmsg[n]; n outside 0..MAXERR (-1 for
+ * messages that have no class) adds no class.  The message number sent is
+ * n + 1 (AC's own numbering, 0 for no class).  An empty message with no
+ * class is sent as plain "error" / "warning".  Does nothing unless
+ * ERRORREXX was asked for.
+ */
+#define RXTEXT_MSG  600
+#define RXTEXT_MAX  700
+
+static void
+diag_rexx(is_error, n, msg, filename, line)
+    int             is_error;
+    int             n;
+    char           *msg;
+    char           *filename;
+    int             line;
+{
+    char            text[RXTEXT_MAX];
+    int             len;
+
+    if (!errrexx_active())
+        return;
+    if (msg != NULL && msg[0] != '\0') {
+        len = (int) strlen(msg);
+        if (len > RXTEXT_MSG)
+            len = RXTEXT_MSG;
+        memcpy(text, msg, (size_t) len);
+        text[len] = '\0';
+        if (n >= 0 && n <= MAXERR) {
+            strcat(text, " (");
+            strcat(text, errmsg[n]);
+            strcat(text, ")");
+        }
+    } else if (n >= 0 && n <= MAXERR) {
+        strcpy(text, errmsg[n]);
+    } else {
+        strcpy(text, is_error ? "error" : "warning");
+    }
+    errrexx_message(is_error, (n >= 0 && n <= MAXERR) ? (long) n + 1 : 0L,
+                    filename != NULL ? filename : curfile, line, text);
+}
+
+/*
  * error - print error information
  */
 
@@ -715,6 +764,9 @@ fatal_error(n, msg)
     char           *msg;
 {
     fatal = TRUE;
+
+    /* Queued for the next line's report; ERRORREXX hears of it now. */
+    diag_rexx(1, n, msg, curfile, lineno);
 
     if (numerrs < MAX_ERRORS) {
         errno[numerrs] = n;
@@ -747,6 +799,7 @@ error(n, msg)
                     "%s:%d:%d: error: repeated error, aborting\n",
                     curfile != NULL ? curfile : "", lineno,
                     current_column);
+            diag_rexx(1, -1, "repeated error, aborting", curfile, lineno);
             ++total_errors;
             return;
         }
@@ -809,6 +862,8 @@ error_at_line(n, msg, filename, line, column)
     if (frontend_mode == FE_CC)
         fmt = 0;
 
+    diag_rexx(1, n, msg, filename, line);
+
     switch (fmt) {
     case 0: /* GCC format */
         if (Options.ShowColumn) {
@@ -854,7 +909,9 @@ warning_at_line(n, msg, filename, line, column)
     fmt = Options.OutputFormat;
     if (frontend_mode == FE_CC)
         fmt = 0;
-    
+
+    diag_rexx(0, n, msg, filename, line);
+
     switch (fmt) {
     case 0: /* GCC format */
         if (Options.ShowColumn) {
@@ -1082,10 +1139,11 @@ getbase(b)
             c = (p0 >> 16) + (p1 & 0xffffUL);
             lo = (p0 & 0xffffUL) | ((c & 0xffffUL) << 16);
             c = (c >> 16) + (p1 >> 16) + p2;
-            hi = hi * base + c;
-            lo += (unsigned long) j;
+            hi = (hi * base + c) & 0xffffffffUL;
+            /* 32-bit halves even where the host long is 64 bits */
+            lo = (lo + (unsigned long) j) & 0xffffffffUL;
             if (lo < (unsigned long) j)
-                hi++;
+                hi = (hi + 1) & 0xffffffffUL;
             getch();
         }
         else
@@ -1419,8 +1477,8 @@ getnumber()
             }
         }
         ival_unsigned = have_u;
-        if (nlong >= 2)
-            lastst = llconst;
+        if (nlong >= 2 || ival_hi != 0)
+            lastst = llconst;   /* C99 6.4.4.1: too big for long */
         else if (nlong == 1)
             lastst = lconst;
     } else
@@ -1485,6 +1543,8 @@ charmsg( ch )
  * 
  * getsym should be called for all your input needs...
  */
+
+static void     attribute_token();
 
 void
 getsym()
@@ -1933,8 +1993,111 @@ restart:            /* we come back here after comments */
             goto restart;   /* get a real token */
         }
 
-    if (lastst == id)
+    if (lastst == id) {
         searchkw();
+        if (lastst == id && (strcmp(lastid, "__attribute__") == 0
+                             || strcmp(lastid, "__attribute") == 0))
+            attribute_token();
+        /* GCC __extension__ only silences -pedantic: no token at all */
+        else if (lastst == id && strcmp(lastid, "__extension__") == 0)
+            getsym();
+    }
+}
+
+/*
+ * GCC __attribute__((list)): consumed here, in the scanner, so it is
+ * accepted wherever the SAS/C keyword it stands for is.  chip, far, near
+ * and fast (also __chip__ etc.) and section("...chip...") become the
+ * __chip / __far / __near / __fast token; every other attribute (aligned,
+ * packed, unused, noreturn, ...) has no effect and the next real token is
+ * returned instead.
+ */
+static int
+attr_kw(name)
+    char           *name;
+{
+    if (strcmp(name, "chip") == 0 || strcmp(name, "__chip__") == 0
+        || strcmp(name, "__chip") == 0)
+        return (int) kw_chip;
+    if (strcmp(name, "far") == 0 || strcmp(name, "__far__") == 0
+        || strcmp(name, "__far") == 0)
+        return (int) kw_far;
+    if (strcmp(name, "near") == 0 || strcmp(name, "__near__") == 0
+        || strcmp(name, "__near") == 0)
+        return (int) kw_near;
+    if (strcmp(name, "fast") == 0 || strcmp(name, "__fast__") == 0
+        || strcmp(name, "__fast") == 0)
+        return (int) kw_fast;
+    return 0;
+}
+
+/* does a section("...") name ask for chip memory (.datachip, chip_data)? */
+static int
+attr_chip_section(s)
+    char           *s;
+{
+    for (; *s != '\0'; s++)
+        if ((s[0] == 'c' || s[0] == 'C') && (s[1] == 'h' || s[1] == 'H')
+            && (s[2] == 'i' || s[2] == 'I') && (s[3] == 'p' || s[3] == 'P'))
+            return 1;
+    return 0;
+}
+
+static void
+attribute_token()
+{
+    int             kw, k, depth, top;
+    char            name[40];
+
+    kw = 0;
+    getsym();
+    if (lastst != openpa) {
+        error(ERR_PUNCT, "( expected after __attribute__");
+        return;
+    }
+    getsym();
+    if (lastst != openpa) {
+        error(ERR_PUNCT, "(( expected after __attribute__");
+        return;
+    }
+    getsym();
+    depth = 2;
+    while (depth > 0 && lastst != eof) {
+        top = depth == 2;
+        if (lastst == openpa)
+            depth++;
+        else if (lastst == closepa)
+            depth--;
+        else if (top && lastst != comma) {
+            /* an attribute name (an identifier or a keyword spelling) */
+            strncpy(name, lastid, sizeof name - 1);
+            name[sizeof name - 1] = '\0';
+            k = attr_kw(name);
+            if (k != 0 && kw == 0)
+                kw = k;
+            if (strcmp(name, "section") == 0
+                || strcmp(name, "__section__") == 0) {
+                getsym();
+                if (lastst == openpa) {
+                    getsym();
+                    if (lastst == sconst && attr_chip_section(laststr)
+                        && kw == 0)
+                        kw = (int) kw_chip;
+                    while (lastst != closepa && lastst != eof)
+                        getsym();
+                }
+                else
+                    continue;   /* look at this token again */
+            }
+        }
+        if (depth > 0)
+            getsym();
+    }
+    if (kw != 0) {
+        lastst = (enum e_sym) kw;   /* the )) read as __chip etc. */
+        return;
+    }
+    getsym();                   /* nothing to keep: the next real token */
 }
 
 void
@@ -1946,4 +2109,109 @@ needpunc(p)
     else {
         error(ERR_PUNCT, NULL);
     }
+}
+
+/*
+ * -E: preprocess only.  Print the token stream getsym() produces (macros
+ * expanded, directives consumed), one output line per source line, with
+ * '# n "file"' markers when the file changes or lines are skipped.
+ * Pragmas are consumed by the preprocessor and do not appear.
+ */
+static void
+pp_str(FILE *fp, const char *s, int len, int q)
+{
+    int             i, c;
+
+    putc(q, fp);
+    for (i = 0; i < len; i++) {
+        c = (unsigned char) s[i];
+        if (c == q || c == '\\')
+            fprintf(fp, "\\%c", c);
+        else if (c == '\n')
+            fputs("\\n", fp);
+        else if (c == '\t')
+            fputs("\\t", fp);
+        else if (c < 32 || c >= 127)
+            fprintf(fp, "\\%03o", c);
+        else
+            putc(c, fp);
+    }
+    putc(q, fp);
+}
+
+void
+pp_dump(FILE *fp)
+{
+    static const char *const punct[] = {
+        "&", "&=", "/=", "^=", "<<=", 0, "-=", "%=",
+        "|=", "+=", ">>=", "=", "*=", "--", "++", "{",
+        0, "]", ")", ":", ",", "~", "/", ".", "}",
+        "...", "==", ">=", ">", "?", 0, 0, "&&", 0, 0, "<=", "||",
+        "<<", "<", "^", "-", "%", "!=", "!", "[", "(", "|", "+",
+        "->", 0, ">>", 0, ";", "*", "^"
+    };
+    char           *file = NULL;
+    int             line = 0, col = 0;
+    char            c;
+
+    while (lastst != eof) {
+        if (curfile != file || lineno < line || lineno > line + 8) {
+            if (col)
+                putc('\n', fp);
+            fprintf(fp, "# %d \"%s\"\n", lineno, curfile ? curfile : "");
+            file = curfile;
+            line = lineno;
+            col = 0;
+        }
+        while (line < lineno) {
+            putc('\n', fp);
+            line++;
+            col = 0;
+        }
+        if (col)
+            putc(' ', fp);
+        col = 1;
+        switch (lastst) {
+        case iconst:
+        case lconst:
+            fprintf(fp, ival_unsigned ? "%luU" : "%ld", ival);
+            if (lastst == lconst)
+                putc('L', fp);
+            break;
+        case llconst:
+            if (ival_hi == 0 && ival >= 0)
+                fprintf(fp, "%ldLL", ival);
+            else
+                fprintf(fp, "0x%08lx%08lxLL",
+                        (unsigned long) ival_hi, (unsigned long) ival);
+            break;
+        case cconst:
+            c = (char) ival;
+            pp_str(fp, &c, 1, '\'');
+            break;
+        case sconst:
+            pp_str(fp, laststr, laststr_len, '"');
+            break;
+        case rconst:
+            fprintf(fp, "%.17g", rval);
+            if (rval_float_suffix == 1)
+                putc('f', fp);
+            else if (rval_float_suffix == 2)
+                putc('L', fp);
+            break;
+        case asmconst:
+            fputs(laststr, fp);
+            break;
+        default:
+            if ((int) lastst < (int) (sizeof(punct) / sizeof(punct[0]))
+                && punct[lastst] != 0)
+                fputs(punct[lastst], fp);
+            else
+                fputs(lastid, fp);
+            break;
+        }
+        getsym();
+    }
+    if (col)
+        putc('\n', fp);
 }

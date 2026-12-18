@@ -1,27 +1,13 @@
 /*
- * Libraries and headers for PDC release 3.3 (C) 1989 Lionel Hummel.
- * PDC Software Distribution (C) 1989 Lionel Hummel and Paul Petersen.
- * PDC I/O Library (C) 1987 by J.A. Lydiatt.
- *
- * This code is freely redistributable upon the conditions that this 
- * notice remains intact and that modified versions of this file not
- * be included as part of the PDC Software Distribution without the
- * express consent of the copyright holders.  No warrantee of any
- * kind is provided with this code.  For further information, contact:
- *
- *  PDC Software Distribution    Internet:                     BIX:
- *  P.O. Box 4006             or hummel@cs.uiuc.edu            lhummel
- *  Urbana, IL  61801-8801       petersen@uicsrd.csrd.uiuc.edu
+ * locale.h - AC standard C header.  ac.lib knows only the "C" locale.
  */
-
-/* locale.h - ANSI C locale handling */
-
 #ifndef LOCALE_H
-#define LOCALE_H
+#define LOCALE_H 1
 
 #include <stddef.h>
 
-/* ANSI C required types */
+#ifndef CCLIB_LCONV_TYPE
+#define CCLIB_LCONV_TYPE 1
 struct lconv {
     char *decimal_point;
     char *thousands_sep;
@@ -42,8 +28,8 @@ struct lconv {
     char p_sign_posn;
     char n_sign_posn;
 };
+#endif
 
-/* ANSI C required constants */
 #define LC_ALL      0
 #define LC_COLLATE  1
 #define LC_CTYPE    2
@@ -51,8 +37,13 @@ struct lconv {
 #define LC_NUMERIC  4
 #define LC_TIME     5
 
-/* ANSI C required functions */
+#ifdef __CCLIB__
+#ifndef PROTO_CCLIB_H
+#include <proto/cclib.h>
+#endif
+#else
 char *setlocale(int category, const char *locale);
 struct lconv *localeconv(void);
+#endif
 
 #endif /* LOCALE_H */

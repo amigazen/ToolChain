@@ -10,6 +10,4 @@ CD /StdLib
 Make clean
 CD /Misc
 Make clean
-CD /Math
-Make clean
 CD /

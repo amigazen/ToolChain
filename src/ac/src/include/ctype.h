@@ -1,27 +1,25 @@
 /*
- * Libraries and headers for PDC release 3.3 (C) 1989 Lionel Hummel.
- * PDC Software Distribution (C) 1989 Lionel Hummel and Paul Petersen.
- * PDC I/O Library (C) 1987 by J.A. Lydiatt.
+ * ctype.h - AC standard C header.
  *
- * This code is freely redistributable upon the conditions that this 
- * notice remains intact and that modified versions of this file not
- * be included as part of the PDC Software Distribution without the
- * express consent of the copyright holders.  No warrantee of any
- * kind is provided with this code.  For further information, contact:
- *
- *  PDC Software Distribution    Internet:                     BIX:
- *  P.O. Box 4006             or hummel@cs.uiuc.edu            lhummel
- *  Urbana, IL  61801-8801       petersen@uicsrd.csrd.uiuc.edu
+ * The classification macros index a 257-byte table at (c)+1, so EOF (-1)
+ * works; the bits are cclib.library's.  ac.lib's table is __ctype,
+ * cclib's (-cclib) is the pointer "type" it sets up at startup.
  */
-
-/* ctype.h - ANSI C character classification and conversion functions */
-
 #ifndef CTYPE_H
-#define CTYPE_H
+#define CTYPE_H 1
 
-/* Character classification functions */
+#ifdef __CCLIB__
+extern char *type;
+#define __CTYPE type
+#ifndef PROTO_CCLIB_H
+#include <proto/cclib.h>
+#endif
+#else
+extern const unsigned char __ctype[];
+#define __CTYPE __ctype
 int isalnum(int c);
 int isalpha(int c);
+int isblank(int c);
 int iscntrl(int c);
 int isdigit(int c);
 int isgraph(int c);
@@ -31,48 +29,34 @@ int ispunct(int c);
 int isspace(int c);
 int isupper(int c);
 int isxdigit(int c);
-
-/* Character conversion functions */
 int tolower(int c);
 int toupper(int c);
+#endif
 
-/* Non-ANSI extensions (for compatibility) */
-extern char _ctype[256];
+#define __CT_UPPER  0x01
+#define __CT_LOWER  0x02
+#define __CT_DIGIT  0x04
+#define __CT_XDIGIT 0x08
+#define __CT_SPACE  0x10
+#define __CT_CNTRL  0x20
+#define __CT_PUNCT  0x40
+#define __CT_BLANK  0x80        /* the space character */
 
-#define _UPPER       (1)
-#define _LOWER       (1 << 1)
-#define _HEXIT       (1 << 2)
-#define _DIGIT       (1 << 3)
-#define _SPACE       (1 << 4)
-#define _CNTRL       (1 << 5)
-#define _PUNCT       (1 << 6)
-#define _OCTIT       (1 << 7)
-
-/* Macro implementations for efficiency */
-#define isupper(x)   (_ctype[(x)&0xff] & _UPPER)
-#define islower(x)   (_ctype[(x)&0xff] & _LOWER)
-#define isxdigit(x)  (_ctype[(x)&0xff] & _HEXIT)
-#define isdigit(x)   (_ctype[(x)&0xff] & _DIGIT)
-#define isspace(x)   (_ctype[(x)&0xff] & _SPACE)
-#define iscntrl(x)   (_ctype[(x)&0xff] & _CNTRL)
-#define ispunct(x)   (_ctype[(x)&0xff] & _PUNCT)
-
-#define isalpha(x)   (_ctype[(x)&0xff] & (_UPPER | _LOWER))
-#define isalnum(x)   (_ctype[(x)&0xff] & (_UPPER | _LOWER | _DIGIT))
-
-#define isprint(x)   (!(_ctype[(x)&0xff] & _CNTRL))
-#define isgraph(x)   ((!(_ctype[(x)&0xff] & _CNTRL)) && ((x) != ' '))
-
-/* Non-ANSI extensions */
-#define iswhite(x)   (_ctype[(x)&0xff] & _SPACE)
-#define isascii(x)   ((x) >= 0 && (x) < 128)
-#define iscsym(x)    ((_ctype[(x)&0xff] & (_UPPER | _LOWER | _DIGIT)) || ((x) == '_') || ((x) == '$'))
-#define isodigit(x)  (_ctype[(x)&0xff] & _OCTIT)
-
-#define tolower(x)  ((x) | 32)
-#define toupper(x)  ((x) & ~32)
-#define tocntrl(x)  (((((x)+1)&~96)-1)&127)
-#define toascii(x)  ((x) & 127)
-#define toint(x)    ((int)((_ctype[(x)&0xff]&_DIGIT)?((x)-'0'):(((x)|32)-'a'+10)))
+#define isalpha(c)  (__CTYPE[(c)+1] & 0x03)
+#define isupper(c)  (__CTYPE[(c)+1] & 0x01)
+#define islower(c)  (__CTYPE[(c)+1] & 0x02)
+#define isdigit(c)  (__CTYPE[(c)+1] & 0x04)
+#define isxdigit(c) (__CTYPE[(c)+1] & 0x08)
+#define isalnum(c)  (__CTYPE[(c)+1] & 0x07)
+#define isspace(c)  (__CTYPE[(c)+1] & 0x10)
+#define ispunct(c)  (__CTYPE[(c)+1] & 0x40)
+#define iscntrl(c)  (__CTYPE[(c)+1] & 0x20)
+#define isprint(c)  (__CTYPE[(c)+1] & 0xc7)
+#define isgraph(c)  (__CTYPE[(c)+1] & 0x47)
+#define isblank(c)  ((c) == ' ' || (c) == '\t')
+#define isascii(c)  (!((c) & ~0x7f))
+#define toascii(c)  ((c) & 0x7f)
+#define _tolower(c) ((c) | 0x20)
+#define _toupper(c) ((c) & 0x5f)
 
 #endif /* CTYPE_H */

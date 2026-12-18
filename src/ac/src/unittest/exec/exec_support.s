@@ -5,6 +5,9 @@
 * and memset are byte loops for the calls __builtin_memcpy/_memset
 * do not expand (exec_builtin.c); cclib has the real ones.
 *
+* AllocVec trampolines live in emu_alloc.s (linked with this file from
+* crt_objects()) so TLS builds that bring their own memcpy stay clean.
+*
 	SECTION	1,CODE
 
 	XDEF	_atexit

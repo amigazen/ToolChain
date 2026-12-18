@@ -44,9 +44,25 @@ FILE *stdin;
 FILE *stdout;
 FILE *stderr;
 
-FILE _fdevtab[4] = {
+FILE _fdevtab[20] = {
 	{ &_fdevtab[1], 0L, NULL, NULL, 0L, NULL, 0, 0, 0 },
 	{ &_fdevtab[2], 0L, NULL, NULL, 0L, NULL, 0, 0, 0 },
 	{ &_fdevtab[3], 0L, NULL, NULL, 0L, NULL, 0, 0, 0 },
+	{ &_fdevtab[4], 0L, NULL, NULL, 0L, NULL, 0, 0, 0 },
+	{ &_fdevtab[5], 0L, NULL, NULL, 0L, NULL, 0, 0, 0 },
+	{ &_fdevtab[6], 0L, NULL, NULL, 0L, NULL, 0, 0, 0 },
+	{ &_fdevtab[7], 0L, NULL, NULL, 0L, NULL, 0, 0, 0 },
+	{ &_fdevtab[8], 0L, NULL, NULL, 0L, NULL, 0, 0, 0 },
+	{ &_fdevtab[9], 0L, NULL, NULL, 0L, NULL, 0, 0, 0 },
+	{ &_fdevtab[10], 0L, NULL, NULL, 0L, NULL, 0, 0, 0 },
+	{ &_fdevtab[11], 0L, NULL, NULL, 0L, NULL, 0, 0, 0 },
+	{ &_fdevtab[12], 0L, NULL, NULL, 0L, NULL, 0, 0, 0 },
+	{ &_fdevtab[13], 0L, NULL, NULL, 0L, NULL, 0, 0, 0 },
+	{ &_fdevtab[14], 0L, NULL, NULL, 0L, NULL, 0, 0, 0 },
+	{ &_fdevtab[15], 0L, NULL, NULL, 0L, NULL, 0, 0, 0 },
+	{ &_fdevtab[16], 0L, NULL, NULL, 0L, NULL, 0, 0, 0 },
+	{ &_fdevtab[17], 0L, NULL, NULL, 0L, NULL, 0, 0, 0 },
+	{ &_fdevtab[18], 0L, NULL, NULL, 0L, NULL, 0, 0, 0 },
+	{ &_fdevtab[19], 0L, NULL, NULL, 0L, NULL, 0, 0, 0 },
 	{         NULL, 0L, NULL, NULL, 0L, NULL, 0, 0, 0 }
 };

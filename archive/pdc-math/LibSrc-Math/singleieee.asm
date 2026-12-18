@@ -167,7 +167,7 @@ Lcmps3
 *
 *	Convert single to long : Input in D0
 *
-	XDEF    .Fd2l
+	XDEF    .Fs2l
 .Fs2l:
                jsr .Fs2d
                jmp .Fd2l

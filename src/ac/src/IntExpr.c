@@ -46,6 +46,143 @@ extern void    *remlit();
  * arithmetic stays (d16,An); data initializers and intexpr still
  * need the long result.
  */
+/*
+ * Force.c turns 64-bit / unsigned long <-> floating conversions into
+ * calls of crt/ac_ieeec.c helpers.  A constant argument folds here, so
+ * static initialisers such as double d = 5LL or unsigned long u = 3e9
+ * still work.  conv_helper gives the helper's index and its argument.
+ */
+static int      fconst_value();
+
+static const char *const conv_names[] = {
+    "__ac_lltod", "__ac_ulltod", "__ac_ultod",
+    "__ac_dtoll", "__ac_dtoull", "__ac_dtoul"
+};
+#define CV_LLTOD    0
+#define CV_ULLTOD   1
+#define CV_ULTOD    2
+#define CV_DTOLL    3
+#define CV_DTOULL   4
+#define CV_DTOUL    5
+#define TWO31       2147483648.0
+#define TWO32       4294967296.0
+
+static int
+conv_helper(node, arg)
+    struct enode   *node;
+    struct enode  **arg;
+{
+    struct enode   *fn, *info;
+    int             i;
+
+    if (node == NULL || node->nodetype != en_fcall)
+        return -1;
+    fn = node->v.p[0];
+    info = node->v.p[1];
+    if (fn == NULL || fn->nodetype != en_nacon || info == NULL
+        || info->nodetype != en_info || info->v.p[0] == NULL)
+        return -1;
+    for (i = 0; i < 6; i++)
+        if (strcmp(fn->v.sp, conv_names[i]) == 0) {
+            *arg = info->v.p[0]->v.p[0];
+            return i;
+        }
+    return -1;
+}
+
+/* truncate 0 <= a < 2^32 to an unsigned long, on any host */
+static unsigned long
+fold_dtoul(a)
+    double          a;
+{
+    if (a < TWO31)
+        return (unsigned long) (long) a;
+    return (unsigned long) (long) (a - TWO31) + 0x80000000UL;
+}
+
+/*
+ * A folded floating constant converted to a (64-bit) integer: *hi and
+ * the returned low half.  Saturates out of range, as the helpers do.
+ */
+static long
+fold_dtoll(a, hi, uns)
+    double          a;
+    long           *hi;
+    int             uns;
+{
+    unsigned long   h, l;
+    int             neg;
+
+    if (a != a) {
+        *hi = 0;
+        return 0;
+    }
+    neg = a < 0.0;
+    if (neg)
+        a = -a;
+    if (uns && neg) {
+        *hi = 0;
+        return 0;
+    }
+    if (a >= (uns ? TWO32 * TWO32 : TWO32 * TWO31)) {
+        if (uns) {
+            *hi = -1L;
+            return -1L;
+        }
+        *hi = neg ? (long) 0x80000000UL : 0x7FFFFFFFL;
+        return neg ? 0L : -1L;
+    }
+    h = fold_dtoul(a / TWO32);          /* a / 2^32 is exact */
+    l = fold_dtoul(a - ((double) (long) (h >> 1) * 2.0
+                        + (double) (long) (h & 1)) * TWO32);
+    if (neg) {
+        h = U32(~h);
+        l = U32(~l + 1);
+        if (l == 0)
+            h = U32(h + 1);
+    }
+    *hi = (long) h;
+    return (long) l;
+}
+
+/*
+ * A constant floating expression under an integer conversion (en_cdl,
+ * en_cfl or a dto* helper call): 1 with the value, else 0.
+ */
+static int
+fold_real_int(node, hi, lo)
+    struct enode   *node;
+    long           *hi, *lo;
+{
+    struct enode   *arg;
+    double          a;
+    int             k;
+
+    if (node == NULL)
+        return 0;
+    if (node->nodetype == en_cdl || node->nodetype == en_cfl) {
+        if (!fconst_value(node->v.p[0], &a))
+            return 0;
+        if (a != a || a >= TWO31 || a <= -TWO31 - 1.0)
+            *lo = a < 0.0 ? (long) 0x80000000UL : 0x7FFFFFFFL;
+        else
+            *lo = (long) a;
+        *hi = *lo < 0 ? -1L : 0L;
+        return 1;
+    }
+    k = conv_helper(node, &arg);
+    if (k < CV_DTOLL || !fconst_value(arg, &a))
+        return 0;
+    if (k == CV_DTOUL) {
+        *lo = (long) (a != a || a <= -1.0 ? 0UL
+                      : a >= TWO32 ? 0xFFFFFFFFUL : fold_dtoul(a < 0 ? 0 : a));
+        *hi = 0;
+        return 1;
+    }
+    *lo = fold_dtoll(a, hi, k == CV_DTOULL);
+    return 1;
+}
+
 int
 icon_const_value(node, out)
     struct enode   *node;
@@ -205,6 +342,169 @@ icon_const_value(node, out)
     }
 }
 
+/*
+ * A constant 64-bit integer expression as 32-bit halves (*hi, *lo),
+ * for long long initialisers (1ULL << 40, 3LL * 1000000000).  Uses only
+ * 32-bit arithmetic: the compiler is C89 and self-hosts without long
+ * long.  Division is not folded.  Returns 1 if constant.
+ */
+static void
+ll_mul(ah, al, bh, bl, hi, lo)
+    unsigned long   ah, al, bh, bl, *hi, *lo;
+{
+    unsigned long   a0, a1, b0, b1, p0, p1, p2, p3, c;
+
+    a0 = al & 0xffffUL;
+    a1 = (al >> 16) & 0xffffUL;
+    b0 = bl & 0xffffUL;
+    b1 = (bl >> 16) & 0xffffUL;
+    p0 = a0 * b0;
+    p1 = a0 * b1;
+    p2 = a1 * b0;
+    p3 = a1 * b1;
+    c = (p0 >> 16) + (p1 & 0xffffUL) + (p2 & 0xffffUL);
+    *lo = U32((p0 & 0xffffUL) | ((c & 0xffffUL) << 16));
+    *hi = U32((c >> 16) + (p1 >> 16) + (p2 >> 16) + p3
+              + U32(ah * bl) + U32(al * bh));
+}
+
+int
+ll_const_value(node, hi, lo)
+    struct enode   *node;
+    long           *hi, *lo;
+{
+    unsigned long   ah, al, bh, bl, rh, rl;
+    long            h, l, v;
+    int             n;
+
+    if (node == NULL)
+        return 0;
+    switch (node->nodetype) {
+    case en_icon:
+        if (node->size == 8 && node->v.p[1] != NULL
+            && node->v.p[1]->nodetype == en_icon)
+            *hi = node->v.p[1]->v.i;
+        else
+            *hi = (node->signedflag && node->v.i < 0) ? -1L : 0L;
+        *lo = node->v.i;
+        return 1;
+    case en_clll:
+    case en_cull:
+        if (!icon_const_value(node->v.p[0], &v))
+            return 0;
+        *lo = v;
+        *hi = (node->nodetype == en_clll && v < 0) ? -1L : 0L;
+        return 1;
+    case en_uminus:
+    case en_compl:
+        if (!ll_const_value(node->v.p[0], &h, &l))
+            return 0;
+        rh = U32(~h);
+        rl = U32(~l);
+        if (node->nodetype == en_uminus) {
+            rl = U32(rl + 1);
+            if (rl == 0)
+                rh = U32(rh + 1);
+        }
+        *hi = (long) rh;
+        *lo = (long) rl;
+        return 1;
+    case en_lladd: case en_ulladd: case en_llsub: case en_ullsub:
+    case en_llmul: case en_ullmul: case en_and: case en_or: case en_xor:
+        if (!ll_const_value(node->v.p[0], &h, &l))
+            return 0;
+        ah = U32(h);
+        al = U32(l);
+        if (!ll_const_value(node->v.p[1], &h, &l))
+            return 0;
+        bh = U32(h);
+        bl = U32(l);
+        switch (node->nodetype) {
+        case en_lladd: case en_ulladd:
+            rl = U32(al + bl);
+            rh = U32(ah + bh + (rl < al));
+            break;
+        case en_llsub: case en_ullsub:
+            rl = U32(al - bl);
+            rh = U32(ah - bh - (al < bl));
+            break;
+        case en_llmul: case en_ullmul:
+            ll_mul(ah, al, bh, bl, &rh, &rl);
+            break;
+        case en_and:
+            rh = ah & bh; rl = al & bl;
+            break;
+        case en_or:
+            rh = ah | bh; rl = al | bl;
+            break;
+        default:
+            rh = ah ^ bh; rl = al ^ bl;
+            break;
+        }
+        *hi = (long) rh;
+        *lo = (long) rl;
+        return 1;
+    case en_lsh:
+    case en_rsh:
+        if (!ll_const_value(node->v.p[0], &h, &l)
+            || !icon_const_value(node->v.p[1], &v) || v < 0 || v > 63)
+            return 0;
+        ah = U32(h);
+        al = U32(l);
+        n = (int) v;
+        if (node->nodetype == en_lsh) {
+            if (n >= 32) {
+                rh = U32(al << (n - 32));
+                rl = 0;
+            } else if (n > 0) {
+                rh = U32((ah << n) | (al >> (32 - n)));
+                rl = U32(al << n);
+            } else {
+                rh = ah; rl = al;
+            }
+        } else {
+            unsigned long   fill;
+
+            fill = (node->signedflag && (ah & 0x80000000UL)) ? 0xffffffffUL : 0;
+            if (n >= 32) {
+                rl = n == 32 ? ah : U32((ah >> (n - 32)) | (fill << (64 - n)));
+                rh = fill;
+            } else if (n > 0) {
+                rl = U32((al >> n) | (ah << (32 - n)));
+                rh = U32((ah >> n) | (fill << (32 - n)));
+            } else {
+                rh = ah; rl = al;
+            }
+        }
+        *hi = (long) rh;
+        *lo = (long) rl;
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/*
+ * A constant floating expression, or one under an integer conversion,
+ * as a 64-bit integer (hi, lo): for integer initialisers such as
+ * unsigned long u = 3e9 or long long n = -1e15.  The low half is right
+ * for any 32-bit destination, signed or unsigned, in range.
+ */
+int
+fold_real_const(node, hi, lo)
+    struct enode   *node;
+    long           *hi, *lo;
+{
+    double          a;
+
+    if (fold_real_int(node, hi, lo))
+        return 1;
+    if (!fconst_value(node, &a))
+        return 0;
+    *lo = fold_dtoll(a, hi, a >= TWO32 * TWO31);
+    return 1;
+}
+
 long
 intexpr()
 {
@@ -227,6 +527,12 @@ intexpr()
         /* 32*1024 and similar: opt0 keeps the mul (result > 32767). */
         if (icon_const_value(node, &val))
             return val;
+        {
+            long            hi;
+
+            if (fold_real_const(node, &hi, &val))
+                return val;
+        }
     }
     error(ERR_SYNTAX,NULL);
     return 0;
@@ -259,6 +565,8 @@ intexpr_ll(hi)
             *hi = val < 0 ? -1L : 0L;
             return val;
         }
+        if (fold_real_const(node, hi, &val))
+            return val;
     }
     error(ERR_SYNTAX, NULL);
     return 0;
@@ -299,41 +607,280 @@ addrexpr()
     return NULL;
 }
 
+/*
+ * double -> float rounding of a folded constant.  Out of range it is
+ * an infinity (IEEE), made by overflowing a double, as the C cast is
+ * undefined there and the compiler may itself run on any host.
+ */
+static double
+to_single(a)
+    double          a;
+{
+    double          big;
+
+    big = 1e300;
+    if (a >= 3.4028235677973366e+38)
+        return big * big;
+    if (a <= -3.4028235677973366e+38)
+        return -big * big;
+    return (double) (float) a;
+}
+
+static int
+fconst_value(node, val)
+    struct enode   *node;
+    double         *val;
+
+/*
+ * Value of a constant floating expression for a static initialiser.
+ * opt4 folds double arithmetic; float arithmetic, negation and the
+ * float/double/int conversions of constants are folded here, so
+ * float f = -1.5f, (float) 2.5 or -INFINITY initialise.  Returns 1
+ * with *val set, or 0 if node is not constant.
+ */
+{
+    double          a, b;
+    int             lab;
+
+    if (node == NULL)
+        return 0;
+    switch (node->nodetype) {
+    case en_icon:
+        *val = (double) node->v.i;
+        return 1;
+    case en_fcon:
+        *val = node->v.f;
+        return 1;
+    case en_d_ref:
+    case en_f_ref:
+        /* a pooled literal (OutCode.c floatlits) */
+        if (node->v.p[0] == NULL || node->v.p[0]->nodetype != en_labcon)
+            return 0;
+        lab = (int) node->v.p[0]->v.i;
+        if (node->nodetype == en_d_ref) {
+            double         *dp;
+
+            dp = (double *) remlit(lab);
+            if (dp == NULL)
+                return 0;
+            *val = *dp;
+        }
+        else {
+            float          *fp;
+
+            fp = (float *) remlit(lab);
+            if (fp == NULL)
+                return 0;
+            *val = (double) *fp;
+        }
+        return 1;
+    case en_cdf:
+        if (!fconst_value(node->v.p[0], &a))
+            return 0;
+        *val = to_single(a);
+        return 1;
+    case en_cfd:
+    case en_cld:
+    case en_clf:
+        if (!fconst_value(node->v.p[0], &a))
+            return 0;
+        *val = a;
+        if (node->nodetype == en_clf)
+            *val = to_single(a);
+        return 1;
+    case en_fcall:
+        {
+            struct enode   *arg;
+            long            hi, lo;
+            int             k;
+            extern long     llcon_hi();
+
+            k = conv_helper(node, &arg);
+            if (k < 0 || k > CV_ULTOD || arg == NULL)
+                return 0;
+            if (ll_const_value(arg, &hi, &lo)) {
+                if (arg->nodetype == en_icon && arg->size != 8)
+                    hi = lo < 0 ? -1L : 0L;
+            } else if ((arg->nodetype == en_clll || arg->nodetype == en_cull)
+                       && icon_const_value(arg->v.p[0], &lo))
+                hi = (arg->nodetype == en_clll && lo < 0) ? -1L : 0L;
+            else if (icon_const_value(arg, &lo))
+                hi = lo < 0 ? -1L : 0L;
+            else
+                return 0;
+            if (k == CV_ULTOD)
+                hi = 0;
+            /* 32-bit halves, whatever the host's long */
+            *val = (k == CV_LLTOD
+                    ? (double) (long) (U32(hi) >= 0x80000000UL
+                                       ? -(long) (0xFFFFFFFFUL - U32(hi)) - 1
+                                       : (long) U32(hi))
+                    : (double) (long) (U32(hi) >> 1) * 2.0
+                      + (double) (hi & 1)) * TWO32
+                + ((double) (long) (U32(lo) >> 1) * 2.0
+                   + (double) (lo & 1));   /* exact; one rounding */
+            return 1;
+        }
+    case en_uminus:
+    case en_fnegs:
+    case en_fnegd:
+        if (!fconst_value(node->v.p[0], &a))
+            return 0;
+        *val = -a;
+        return 1;
+    case en_fadds:
+    case en_fsubs:
+    case en_fmuls:
+    case en_fdivs:
+    case en_faddd:
+    case en_fsubd:
+    case en_fmuld:
+    case en_fdivd:
+        if (!fconst_value(node->v.p[0], &a) || !fconst_value(node->v.p[1], &b))
+            return 0;
+        switch (node->nodetype) {
+        case en_fadds:
+        case en_faddd:
+            *val = a + b;
+            break;
+        case en_fsubs:
+        case en_fsubd:
+            *val = a - b;
+            break;
+        case en_fmuls:
+        case en_fmuld:
+            *val = a * b;
+            break;
+        default:
+            *val = a / b;
+            break;
+        }
+        if (node->nodetype == en_fadds || node->nodetype == en_fsubs
+            || node->nodetype == en_fmuls || node->nodetype == en_fdivs)
+            *val = to_single(*val);
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/*
+ * A constant complex expression: the tree of crt/ac_complex.c helper
+ * calls Force.c builds (__ac_zmake, __ac_zadd, ... __ac_ztof) on
+ * constant operands, folded to its parts, for static initialisers
+ * (double complex z = 1.0 + 2.0 * I).  Returns 1 if constant.
+ */
+static struct enode *
+call_arg(node, i, n)
+    struct enode   *node;
+    int             i, n;
+{
+    struct enode   *l;
+    int             k;
+
+    /* the en_void list holds the last argument first */
+    if (node->v.p[1] == NULL || node->v.p[1]->nodetype != en_info)
+        return NULL;
+    l = node->v.p[1]->v.p[0];
+    for (k = n - 1; k > i && l != NULL; k--)
+        l = l->v.p[1];
+    if (l == NULL)
+        return NULL;
+    l = l->v.p[0];
+    if (l != NULL && l->nodetype == en_m_ref)
+        l = l->v.p[0];
+    return l;
+}
+
+int
+cconst_value(node, re, im)
+    struct enode   *node;
+    double         *re, *im;
+{
+    struct enode   *fn;
+    char           *nm;
+    double          ar, ai, br, bi, q, d;
+
+    if (node == NULL)
+        return 0;
+    if (node->nodetype == en_m_ref)
+        node = node->v.p[0];
+    if (node->nodetype != en_fcall || (fn = node->v.p[0]) == NULL
+        || fn->nodetype != en_nacon)
+        return 0;
+    nm = fn->v.sp;
+    if (strncmp(nm, "__ac_z", 6) != 0 && strcmp(nm, "__ac_ftoz") != 0)
+        return 0;
+    if (strcmp(nm, "__ac_zmake") == 0)
+        return fconst_value(call_arg(node, 0, 2), re)
+            && fconst_value(call_arg(node, 1, 2), im);
+    if (strcmp(nm, "__ac_ftoz") == 0 || strcmp(nm, "__ac_ztof") == 0
+        || strcmp(nm, "__ac_zneg") == 0) {
+        if (!cconst_value(call_arg(node, 0, 1), &ar, &ai))
+            return 0;
+        if (nm[6] == 'n') {
+            ar = -ar;
+            ai = -ai;
+        }
+        else if (nm[5] == 'z') {        /* __ac_ztof: round each part */
+            ar = to_single(ar);
+            ai = to_single(ai);
+        }
+        *re = ar;
+        *im = ai;
+        return 1;
+    }
+    if (!cconst_value(call_arg(node, 0, 2), &ar, &ai)
+        || !cconst_value(call_arg(node, 1, 2), &br, &bi))
+        return 0;
+    if (strcmp(nm, "__ac_zadd") == 0) {
+        *re = ar + br;
+        *im = ai + bi;
+    } else if (strcmp(nm, "__ac_zsub") == 0) {
+        *re = ar - br;
+        *im = ai - bi;
+    } else if (strcmp(nm, "__ac_zmul") == 0) {
+        *re = ar * br - ai * bi;
+        *im = ar * bi + ai * br;
+    } else if (strcmp(nm, "__ac_zdiv") == 0) {
+        if (br == 0.0 && bi == 0.0)
+            return 0;
+        if ((br < 0 ? -br : br) >= (bi < 0 ? -bi : bi)) {
+            q = bi / br;
+            d = br + bi * q;
+            *re = (ar + ai * q) / d;
+            *im = (ai - ar * q) / d;
+        } else {
+            q = br / bi;
+            d = br * q + bi;
+            *re = (ar * q + ai) / d;
+            *im = (ai * q - ar) / d;
+        }
+    } else
+        return 0;
+    return 1;
+}
+
 double
 floatexpr()
 {
     TYP            *tp;
-    int             lab;
-    double         *ptr;
     struct enode   *node;
+    double          v;
 
     tp = exprnc(&node);
     if (tp != NULL) {
-        opt4(&node);
+        /* 64-bit or unsigned integer: the Force.c helper call, folded */
+        if (tp->type == bt_longlong || tp->type == bt_ulonglong
+            || tp->type == bt_unsigned || tp->type == bt_ulong) {
+            extern TYP      stddouble;
+            extern TYP     *asforcefit();
 
-        if (node != NULL) {
-            if (node->nodetype == en_icon)
-                return((double) node->v.i);
-            if (node->nodetype == en_fcon)
-                return (node->v.f);
-            if (node->nodetype == en_d_ref) {
-                if (node->v.p[0]->nodetype == en_labcon) {
-                    lab = node->v.p[0]->v.i;
-                    ptr = (double *) remlit(lab);
-                    if (ptr != NULL)
-                        return (*ptr);
-                }
-            }
-            /* 1.0f: a pooled single (OutCode.c floatlits) */
-            if (node->nodetype == en_f_ref
-                && node->v.p[0]->nodetype == en_labcon) {
-                float          *fp;
-
-                fp = (float *) remlit((int) node->v.p[0]->v.i);
-                if (fp != NULL)
-                    return ((double) *fp);
-            }
+            asforcefit(NULL, &stddouble, &node, tp);
         }
+        opt4(&node);
+        if (fconst_value(node, &v))
+            return v;
     }
     error(ERR_SYNTAX, NULL);
     return 0;

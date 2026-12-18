@@ -1,15 +1,15 @@
 /*
  * ac_feature_demo.c - runnable AC 4.0 post-PDC feature demonstration.
  *
- * Build (AmigaOS, ccx on path, PDCIncDirs / PDCLibs assigned):
- *   ccx -I.. -I../src/include ac_feature_demo.c ac_feature_demo_pragmas.c
+ * Build (AmigaOS, AC: assigned):
+ *   AC LINK -I../include ac_feature_demo.c ac_feature_demo_pragmas.c
  *
  * Exit status: number of failed runtime checks (0 means all passed).
  * Compile-time features are proven by a successful link plus #warning output.
  */
 
 #include <stdio.h>
-#include "../stdbool.h"
+#include <stdbool.h>
 #include "ac_feature_demo.h"
 #include "ac_feature_demo.h" /* second include: #pragma once must guard */
 
@@ -30,7 +30,7 @@ __stdargs long demo_stdargs_add(long a, long b)
     return a + b;
 }
 
-__interrupt static void demo_isr(void);
+static __interrupt void demo_isr(void);
 
 static int demo_failures;
 
@@ -229,7 +229,7 @@ static void demo_print_banner(void)
     printf("  __STDC__=0\n");
 #endif
 #if defined(__STDC_VERSION__)
-    printf("  __STDC_VERSION__=%s\n", DEMO_STR(__STDC_VERSION__));
+    printf("  __STDC_VERSION__=%ld\n", (long) __STDC_VERSION__);
 #else
     printf("  __STDC_VERSION__=(undefined)\n");
 #endif
@@ -259,7 +259,7 @@ static void demo_print_compile_features(void)
     printf("\n");
 }
 
-__interrupt static void demo_isr(void)
+static __interrupt void demo_isr(void)
 {
     /* Declared and compiled; must not be called from normal task context. */
 }

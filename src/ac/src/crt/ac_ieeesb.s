@@ -9,7 +9,8 @@
 *
 *   .FSadd .FSsub .FSmul .FSdiv   D0 = D0 op D1
 *   .FSneg .Fl2s .Fs2l            D0 = f(D0)
-*   .FScmp                        D0 = -1/0/1 (D0 vs D1), flags set
+*   .FScmp                        D0 = -1/0/1 (D0 vs D1), 2 if either is
+*                                 a NaN (unordered); flags set
 *
 * Assemble: A68k -ocrt/ac_ieeesb.o crt/ac_ieeesb.s
 *
@@ -187,11 +188,53 @@ SBreal:
 	movea.l	(A7)+,A6
 	rts
 
+* .FScmp: D0 vs D1 in integer code, no library call: IEEE singles
+* order as sign-magnitude integers.  A NaN on either side (bits << 1
+* above $FF000000) returns 2, unordered; +0 and -0 are equal.
 .FScmp:
-	move.l	A6,-(A7)
-	movea.l	_MathIeeeSingBasBase,A6
-	jsr	-42(A6)
-	movea.l	(A7)+,A6
+	move.l	D2,A1
+	move.l	D0,D2
+	add.l	D2,D2
+	cmpi.l	#$FF000000,D2
+	bhi.s	FScmp_nan
+	move.l	D1,D2
+	add.l	D2,D2
+	cmpi.l	#$FF000000,D2
+	bhi.s	FScmp_nan
+	move.l	D0,D2
+	eor.l	D1,D2
+	bmi.s	FScmp_sgn
+	cmp.l	D1,D0
+	beq.s	FScmp_eq
+	bcs.s	FScmp_lo
+	moveq	#1,D2
+	bra.s	FScmp_fix
+FScmp_lo:
+	moveq	#-1,D2
+FScmp_fix:
+	tst.l	D0
+	bpl.s	FScmp_out
+	neg.l	D2
+FScmp_out:
+	move.l	D2,D0
+	move.l	A1,D2
+	tst.l	D0
 	rts
+FScmp_sgn:
+	move.l	D0,D2
+	or.l	D1,D2
+	add.l	D2,D2
+	beq.s	FScmp_eq
+	moveq	#1,D2
+	tst.l	D0
+	bpl.s	FScmp_out
+	moveq	#-1,D2
+	bra.s	FScmp_out
+FScmp_eq:
+	moveq	#0,D2
+	bra.s	FScmp_out
+FScmp_nan:
+	moveq	#2,D2
+	bra.s	FScmp_out
 
 	END

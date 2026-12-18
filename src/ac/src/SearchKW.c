@@ -45,9 +45,10 @@ struct kwblk {
 
 static struct kwblk keywords[] = {
     {"_Alignas", kw_alignas},
+    {"_Complex", kw_complex},
+    {"__complex__", kw_complex},
     {"_Alignof", kw_alignof},
     {"_Bool", kw_bool},
-    {"_Noreturn", kw_noreturn},
     {"_Static_assert", kw_static_assert},
     {"__a0", kw_a0},
     {"__a1", kw_a1},
@@ -70,6 +71,27 @@ static struct kwblk keywords[] = {
     {"__far", kw_far},
     {"__fast", kw_fast},
     {"__inline", kw_inline},
+    /*
+     * GCC spellings that are de facto standard C: the same keywords.
+     * __extension__ is dropped in the scanner (GetSym.c).
+     */
+    {"__inline__", kw_inline},
+    {"__typeof", kw_typeof},
+    {"__typeof__", kw_typeof},
+    {"typeof", kw_typeof},
+    {"typeof_unqual", kw_typeof},
+    {"__typeof_unqual__", kw_typeof},
+    {"__volatile", kw_volatile},
+    {"__volatile__", kw_volatile},
+    {"__const", kw_const},
+    {"__const__", kw_const},
+    {"__restrict", kw_restrict},
+    {"__restrict__", kw_restrict},
+    {"__signed", kw_signed},
+    {"__signed__", kw_signed},
+    {"__alignof", kw_alignof},
+    {"__alignof__", kw_alignof},
+    {"_Noreturn", kw_noreturn},
     {"__interrupt", kw_interrupt},
     {"__near", kw_near},
     {"__regargs", kw_regargs},

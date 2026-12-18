@@ -17,13 +17,17 @@
  *   addr SYM             -> addr XXXXXXXX
  *   peek SYM|ADDR N      -> peek HEX...
  *   poke SYM|ADDR HEX... -> ok
+ *   run [ARG ...]        start the program at hunk 0, A0/D0 = "ARG ...\n"
+ *       -> (its output) then exit rc=N cycles=N sp=ok|BAD heap=BYTES
+ *          (heap: exec memory still allocated when it returned)
  *   quit
  *
  * ARG, ADDR: decimal, 0x hex, or @SYM for a symbol's address.
  * Cycles count from the first instruction of SYM to its final rts,
  * inclusive.
  *
- * No AmigaOS: library calls through A6 are not emulated.
+ * Exec fakes AllocMem/FreeMem/AllocVec/FreeVec with canary guards: a write
+ * into a guard zone aborts with the faulting PC (see Host/README.md).
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -151,20 +155,25 @@ static void watch(unsigned int a, int n, unsigned int v)
                 m68k_get_reg(NULL, M68K_REG_PPC), a, n, v);
 }
 
+static void heap_check_write(unsigned int a, int n);
+
 void m68k_write_memory_8(unsigned int a, unsigned int v)
 {
     watch(a, 1, v);
+    heap_check_write(a, 1);
     mem[ADDR(a)] = (unsigned char) v;
 }
 void m68k_write_memory_16(unsigned int a, unsigned int v)
 {
     watch(a, 2, v);
+    heap_check_write(a, 2);
     mem[ADDR(a)] = (unsigned char) (v >> 8);
     mem[ADDR(a + 1)] = (unsigned char) v;
 }
 void m68k_write_memory_32(unsigned int a, unsigned int v)
 {
     watch(a, 4, v);
+    heap_check_write(a, 4);
     mem[ADDR(a)] = (unsigned char) (v >> 24);
     mem[ADDR(a + 1)] = (unsigned char) (v >> 16);
     mem[ADDR(a + 2)] = (unsigned char) (v >> 8);
@@ -184,16 +193,312 @@ void m68k_write_memory_32(unsigned int a, unsigned int v)
 #define LIB_DOUBTRANS   2
 #define LIB_SINGBAS     3
 #define LIB_HOSTNET     4       /* test-only: TCP to 127.0.0.1 (TLS tests) */
-#define NLIBS           5
-#define LIB_SLOTS       100
+#define LIB_DOS         5       /* files, console, DateStamp, GetVar */
+#define NLIBS           6
+/* Slots per library: AllocVec is LVO -684 = slot 114. */
+#define LIB_SLOTS       160     /* up to LVO -960 (GetVar is -906) */
 #define FAKE_LIB(l)     (0x00F40000UL + (unsigned long) (l) * 0x1000UL)
 #define TRAP_BASE       0x00F80000UL
-#define TRAP(l, slot)   (TRAP_BASE + ((unsigned long) (l) * 128 + (slot)) * 2)
+#define TRAP(l, slot)   (TRAP_BASE + ((unsigned long) (l) * 256 + (slot)) * 2)
+
+/* Guest heap below the stack; canaries catch the first overwrite. */
+#define HEAP_BASE       0x00400000UL
+#define HEAP_END        0x00E00000UL
+#define HEAP_CANARY     0xCACA1A70UL
+#define HEAP_MAX_BLOCKS 65536
+
+/*
+ * Block: [canary][size][user bytes...][canary]
+ * AllocVec returns user; FreeVec reads size from the long before user
+ * (Amiga layout).  AllocMem/FreeMem use the same store; FreeMem also
+ * checks the caller's size argument.
+ */
+struct heap_block {
+    unsigned long   base;       /* address of first canary */
+    unsigned long   user;       /* returned pointer */
+    unsigned long   size;       /* user byte count */
+    unsigned long   total;      /* bytes of heap the block spans */
+    unsigned long   pool;       /* CreatePool() id, 0 for AllocMem/AllocVec */
+    int             live;
+};
+/*
+ * Blocks (live and dead) in address order, tiling [heap_start, heap_brk).
+ * A free merges a block with dead neighbours and gives a dead top block
+ * back to heap_brk; an allocation takes fresh memory, else the first dead
+ * block that fits, splitting off what it does not need.
+ */
+static struct heap_block heap_blocks[HEAP_MAX_BLOCKS];
+static int          heap_nblocks;
+static unsigned long heap_brk = HEAP_BASE;
+static unsigned long heap_used;
+static int          heap_silent;    /* 1 while installing canaries */
+/* one byte per heap longword: nonzero for a canary word */
+static unsigned char heap_guard[(HEAP_END - HEAP_BASE) / 4];
+
+static void heap_die(const char *why, unsigned long addr, unsigned long user)
+{
+    struct sym     *s;
+    unsigned int    pc;
+
+    pc = m68k_get_reg(NULL, M68K_REG_PPC);
+    s = sym_for(pc);
+    fprintf(stderr, "m68krun: heap %s pc=%08x", why, pc);
+    if (s != NULL)
+        fprintf(stderr, " %s+0x%lx", s->name, (unsigned long) pc - s->value);
+    if (addr != 0)
+        fprintf(stderr, " addr=%08lx", addr);
+    if (user != 0)
+        fprintf(stderr, " block=%08lx", user);
+    fprintf(stderr, "\n");
+    exit(3);
+}
+
+static void heap_raw32(unsigned long a, unsigned long v)
+{
+    heap_silent = 1;
+    m68k_write_memory_32((unsigned int) a, (unsigned int) v);
+    heap_silent = 0;
+}
+
+static unsigned long heap_get32(unsigned long a)
+{
+    return m68k_read_memory_32((unsigned int) a);
+}
+
+static void heap_mark(unsigned long a, int on)
+{
+    if (a >= HEAP_BASE && a < HEAP_END)
+        heap_guard[(a - HEAP_BASE) >> 2] = (unsigned char) on;
+}
+
+/* the block whose span holds a (binary search), or -1 */
+static int heap_index(unsigned long a)
+{
+    int lo, hi, mid;
+
+    lo = 0;
+    hi = heap_nblocks - 1;
+    while (lo <= hi) {
+        mid = (lo + hi) / 2;
+        if (a < heap_blocks[mid].base)
+            hi = mid - 1;
+        else if (a >= heap_blocks[mid].base + heap_blocks[mid].total)
+            lo = mid + 1;
+        else
+            return mid;
+    }
+    return -1;
+}
+
+static void heap_check_write(unsigned int a, int n)
+{
+    unsigned long   lo, hi, w;
+    int             k;
+
+    if (heap_silent || mem == NULL)
+        return;
+    lo = ADDR(a);
+    hi = lo + (unsigned long) n;
+    if (hi <= HEAP_BASE || lo >= HEAP_END)
+        return;
+    for (w = lo & ~3UL; w < hi; w += 4) {
+        if (w < HEAP_BASE || w >= HEAP_END || !heap_guard[(w - HEAP_BASE) >> 2])
+            continue;
+        k = heap_index(w);
+        heap_die(k >= 0 && heap_blocks[k].base == w ? "guard write (head)"
+                 : "guard write (tail)", lo,
+                 k >= 0 ? heap_blocks[k].user : 0);
+    }
+}
+
+/* make room for an entry at index k (shifting the rest up) */
+static int heap_insert(int k)
+{
+    if (heap_nblocks >= HEAP_MAX_BLOCKS)
+        return 0;
+    memmove(&heap_blocks[k + 1], &heap_blocks[k],
+            (size_t) (heap_nblocks - k) * sizeof heap_blocks[0]);
+    heap_nblocks++;
+    return 1;
+}
+
+static void heap_remove(int k)
+{
+    memmove(&heap_blocks[k], &heap_blocks[k + 1],
+            (size_t) (heap_nblocks - k - 1) * sizeof heap_blocks[0]);
+    heap_nblocks--;
+}
+
+static unsigned long heap_alloc(unsigned long bytes, unsigned long flags)
+{
+    unsigned long   need, base, user, rounded;
+    int             i, k;
+    struct heap_block *b;
+
+    if (bytes == 0)
+        bytes = 4;
+    rounded = (bytes + 3UL) & ~3UL;
+    need = 4 + 4 + rounded + 4;     /* canary, size, user, canary */
+    k = -1;
+    if (heap_brk + need <= HEAP_END && heap_nblocks < HEAP_MAX_BLOCKS) {
+        k = heap_nblocks++;
+        heap_blocks[k].base = heap_brk;
+        heap_blocks[k].total = need;
+        heap_brk += need;
+    } else {
+        for (i = 0; i < heap_nblocks; i++)
+            if (!heap_blocks[i].live && heap_blocks[i].total >= need) {
+                k = i;
+                break;
+            }
+        if (k < 0)
+            return 0;
+        /* split: the rest stays a dead block of its own */
+        if (heap_blocks[k].total - need >= 16 && heap_insert(k + 1)) {
+            heap_blocks[k + 1].base = heap_blocks[k].base + need;
+            heap_blocks[k + 1].total = heap_blocks[k].total - need;
+            heap_blocks[k + 1].live = 0;
+            heap_blocks[k + 1].user = 0;
+            heap_blocks[k + 1].size = 0;
+            heap_blocks[k].total = need;
+        }
+    }
+    b = &heap_blocks[k];
+    base = b->base;
+    user = base + 8;
+    heap_used += rounded;
+    heap_raw32(base, HEAP_CANARY);
+    heap_raw32(base + 4, bytes);
+    heap_raw32(base + 8 + rounded, HEAP_CANARY);
+    heap_mark(base, 1);
+    heap_mark(base + 8 + rounded, 1);
+    if (flags & 0x10000UL) {        /* MEMF_CLEAR */
+        heap_silent = 1;
+        for (i = 0; (unsigned long) i < rounded; i += 4)
+            m68k_write_memory_32((unsigned int) (user + i), 0);
+        heap_silent = 0;
+    }
+    b->user = user;
+    b->size = bytes;
+    b->pool = 0;
+    b->live = 1;
+    return user;
+}
+
+static void heap_free(unsigned long user, unsigned long size, int have_size)
+{
+    struct heap_block *b;
+    unsigned long   stored, rounded;
+    int             k;
+
+    if (user == 0)
+        return;
+    k = heap_index(user - 8);
+    if (k < 0 || !heap_blocks[k].live || heap_blocks[k].user != user)
+        heap_die("free of unknown block", 0, user);
+    b = &heap_blocks[k];
+    if (heap_get32(b->base) != HEAP_CANARY)
+        heap_die("head canary smashed before free", b->base, user);
+    rounded = (b->size + 3UL) & ~3UL;
+    if (heap_get32(b->base + 8 + rounded) != HEAP_CANARY)
+        heap_die("tail canary smashed before free", b->base + 8 + rounded, user);
+    stored = heap_get32(b->base + 4);
+    if (stored != b->size)
+        heap_die("size word corrupted", b->base + 4, user);
+    if (have_size && size != b->size)
+        heap_die("FreeMem size mismatch", size, user);
+    heap_mark(b->base, 0);
+    heap_mark(b->base + 8 + rounded, 0);
+    b->live = 0;
+    if (heap_used >= rounded)
+        heap_used -= rounded;
+    /* merge with dead neighbours; a dead top block goes back to heap_brk */
+    if (k + 1 < heap_nblocks && !heap_blocks[k + 1].live) {
+        heap_blocks[k].total += heap_blocks[k + 1].total;
+        heap_remove(k + 1);
+    }
+    if (k > 0 && !heap_blocks[k - 1].live) {
+        heap_blocks[k - 1].total += heap_blocks[k].total;
+        heap_remove(k);
+        k--;
+    }
+    if (k == heap_nblocks - 1) {
+        heap_brk = heap_blocks[k].base;
+        heap_nblocks--;
+    }
+}
+
+/* exec memory pools: each pooled block is an ordinary guarded block */
+static unsigned long pool_next = 0x00F31000UL;  /* fake pool headers */
+
+static void pool_delete(unsigned long pool)
+{
+    int             k;
+
+    for (k = 0; k < heap_nblocks; k++)
+        if (heap_blocks[k].live && heap_blocks[k].pool == pool) {
+            heap_free(heap_blocks[k].user, 0, 0);
+            k = -1;                     /* merging shifted the table */
+        }
+}
+
+static void exec_mem_trap(unsigned long lvo)
+{
+    unsigned long   d0, d1, a0, a1, p;
+    int             k;
+
+    d0 = m68k_get_reg(NULL, M68K_REG_D0);
+    d1 = m68k_get_reg(NULL, M68K_REG_D1);
+    a0 = m68k_get_reg(NULL, M68K_REG_A0);
+    a1 = m68k_get_reg(NULL, M68K_REG_A1);
+    switch (lvo) {
+    case 696:                                   /* CreatePool(d0,d1,d2) */
+        m68k_set_reg(M68K_REG_D0, (unsigned int) (pool_next += 16));
+        break;
+    case 702:                                   /* DeletePool(a0) */
+        pool_delete(a0);
+        break;
+    case 708:                                   /* AllocPooled(a0,d0) */
+        p = heap_alloc(d0, 0);
+        if (p != 0) {
+            k = heap_index(p - 8);
+            heap_blocks[k].pool = a0;
+        }
+        m68k_set_reg(M68K_REG_D0, (unsigned int) p);
+        break;
+    case 714:                                   /* FreePooled(a0,a1,d0) */
+        k = heap_index(a1 - 8);
+        if (k >= 0 && heap_blocks[k].live && heap_blocks[k].pool != a0)
+            heap_die("FreePooled to the wrong pool", a0, a1);
+        heap_free(a1, d0, 1);
+        break;
+    case 198:                                   /* AllocMem(d0,d1) */
+        p = heap_alloc(d0, d1);
+        m68k_set_reg(M68K_REG_D0, (unsigned int) p);
+        break;
+    case 210:                                   /* FreeMem(a1,d0) */
+        heap_free(a1, d0, 1);
+        break;
+    case 216:                                   /* AvailMem(d1) */
+        m68k_set_reg(M68K_REG_D0, (unsigned int) (HEAP_END - heap_brk));
+        break;
+    case 684:                                   /* AllocVec(d0,d1) */
+        p = heap_alloc(d0, d1);
+        m68k_set_reg(M68K_REG_D0, (unsigned int) p);
+        break;
+    case 690:                                   /* FreeVec(a1) */
+        heap_free(a1, 0, 0);
+        break;
+    default:
+        fprintf(stderr, "m68krun: exec LVO -%lu not faked\n", lvo);
+        exit(2);
+    }
+}
 
 static const char *lib_names[NLIBS] = {
     "exec.library", "mathieeedoubbas.library",
     "mathieeedoubtrans.library", "mathieeesingbas.library",
-    "m68krun-hostnet.library"
+    "m68krun-hostnet.library", "dos.library"
 };
 static long     lib_opens[NLIBS];       /* OpenLibrary successes */
 static long     lib_closes[NLIBS];
@@ -347,6 +652,208 @@ static void hostnet_trap(unsigned long slot)
     m68k_set_reg(M68K_REG_D0, (unsigned int) r);
 }
 
+/*
+ * dos.library: enough for a C runtime (ac.lib) to run whole programs.
+ * Handles are small numbers: 1 is Input() (the file named by
+ * M68KRUN_STDIN, else empty), 2 is Output() (host stdout), 3 the
+ * standard error stream (host stderr); Open() hands out the rest.
+ */
+#define DOS_FILES       32
+#define FAKE_PROC       0x00F30000UL    /* struct Process */
+#define FAKE_CLI        0x00F30400UL    /* struct CommandLineInterface */
+#define FAKE_CMDNAME    0x00F30500UL    /* BSTR command name */
+#define FAKE_ARGS       0x00F30600UL    /* "args\\n" for run */
+static FILE    *dos_fh[DOS_FILES];
+static long     dos_ioerr;
+
+static void read_cstr(unsigned long a, char *buf, unsigned long n)
+{
+    unsigned long   i;
+
+    for (i = 0; i + 1 < n; i++)
+        if ((buf[i] = (char) m68k_read_memory_8((unsigned int) (a + i))) == 0)
+            break;
+    buf[i] = 0;
+}
+
+static FILE *dos_file(unsigned long h)
+{
+    if (h == 0 || h >= DOS_FILES)
+        return NULL;
+    if (h == 1 && dos_fh[1] == NULL) {
+        const char     *in = getenv("M68KRUN_STDIN");
+
+        dos_fh[1] = fopen(in != NULL ? in : "/dev/null", "rb");
+    }
+    return dos_fh[h];
+}
+
+static void dos_trap(unsigned long slot)
+{
+    unsigned long   d1, d2, d3, i;
+    long            r;
+    char            name[512], name2[512];
+    FILE           *f;
+    time_t          now;
+
+    d1 = m68k_get_reg(NULL, M68K_REG_D1);
+    d2 = m68k_get_reg(NULL, M68K_REG_D2);
+    d3 = m68k_get_reg(NULL, M68K_REG_D3);
+    r = 0;
+    switch (slot * 6) {
+    case 30:                                    /* Open(name, mode) */
+        read_cstr(d1, name, sizeof name);
+        if (strcmp(name, "*") == 0 || strcmp(name, "CONSOLE:") == 0) {
+            r = 2;
+            break;
+        }
+        for (i = 4; i < DOS_FILES && dos_fh[i] != NULL; i++)
+            ;
+        f = NULL;
+        if (i < DOS_FILES) {
+            if (d2 == 1006)                     /* MODE_NEWFILE */
+                f = fopen(name, "w+b");
+            else {
+                f = fopen(name, "r+b");
+                if (f == NULL && d2 == 1005)
+                    f = fopen(name, "rb");
+                if (f == NULL && d2 == 1004)    /* MODE_READWRITE */
+                    f = fopen(name, "w+b");
+            }
+        }
+        if (f == NULL) {
+            dos_ioerr = 205;                    /* ERROR_OBJECT_NOT_FOUND */
+            break;
+        }
+        dos_fh[i] = f;
+        r = (long) i;
+        break;
+    case 36:                                    /* Close(fh) */
+        if (d1 >= 4 && d1 < DOS_FILES && dos_fh[d1] != NULL) {
+            fclose(dos_fh[d1]);
+            dos_fh[d1] = NULL;
+        }
+        r = -1;
+        break;
+    case 42:                                    /* Read(fh, buf, len) */
+        f = dos_file(d1);
+        if (f == NULL) {
+            r = -1;
+            break;
+        }
+        for (i = 0; i < d3; i++) {
+            int             c = getc(f);
+
+            if (c == EOF)
+                break;
+            m68k_write_memory_8((unsigned int) (d2 + i), (unsigned int) c);
+        }
+        r = (long) i;
+        break;
+    case 48:                                    /* Write(fh, buf, len) */
+        f = dos_file(d1);
+        if (f == NULL) {
+            r = -1;
+            break;
+        }
+        for (i = 0; i < d3; i++)
+            putc((int) m68k_read_memory_8((unsigned int) (d2 + i)), f);
+        fflush(f);
+        r = (long) d3;
+        break;
+    case 54:                                    /* Input() */
+        r = 1;
+        break;
+    case 60:                                    /* Output() */
+        r = 2;
+        break;
+    case 66:                                    /* Seek(fh, pos, mode) */
+        f = dos_file(d1);
+        if (f == NULL || d1 < 4) {
+            dos_ioerr = 212;                    /* ERROR_OBJECT_WRONG_TYPE */
+            r = -1;
+            break;
+        }
+        r = ftell(f);
+        if (fseek(f, (long) (int) d2, (int) d3 == -1 ? SEEK_SET
+                  : (int) d3 == 1 ? SEEK_END : SEEK_CUR) != 0) {
+            dos_ioerr = 219;                    /* ERROR_SEEK_ERROR */
+            r = -1;
+        }
+        break;
+    case 72:                                    /* DeleteFile(name) */
+        read_cstr(d1, name, sizeof name);
+        r = remove(name) == 0 ? -1 : 0;
+        if (r == 0)
+            dos_ioerr = 205;
+        break;
+    case 78:                                    /* Rename(old, new) */
+        read_cstr(d1, name, sizeof name);
+        read_cstr(d2, name2, sizeof name2);
+        r = rename(name, name2) == 0 ? -1 : 0;
+        if (r == 0)
+            dos_ioerr = 205;
+        break;
+    case 132:                                   /* IoErr() */
+        r = dos_ioerr;
+        break;
+    case 192:                                   /* DateStamp(ds) */
+        now = time(NULL) - 252460800L;          /* 1978-01-01 epoch */
+        m68k_write_memory_32((unsigned int) d1, (unsigned int) (now / 86400));
+        m68k_write_memory_32((unsigned int) d1 + 4, (unsigned int) (now % 86400 / 60));
+        m68k_write_memory_32((unsigned int) d1 + 8, (unsigned int) (now % 60 * 50));
+        r = (long) d1;
+        break;
+    case 198:                                   /* Delay(ticks) */
+        break;
+    case 216:                                   /* IsInteractive(fh) */
+        r = 0;
+        break;
+    case 906:                                   /* GetVar(name, buf, size, flags) */
+        {
+            const char     *v;
+
+            read_cstr(d1, name, sizeof name);
+            v = getenv(name);
+            if (v == NULL || d3 == 0) {
+                dos_ioerr = 205;
+                r = -1;
+                break;
+            }
+            for (i = 0; v[i] && i + 1 < d3; i++)
+                m68k_write_memory_8((unsigned int) (d2 + i), (unsigned char) v[i]);
+            m68k_write_memory_8((unsigned int) (d2 + i), 0);
+            r = (long) i;
+        }
+        break;
+    default:
+        fprintf(stderr, "m68krun: dos LVO -%lu not faked\n", slot * 6);
+        exit(2);
+    }
+    if (getenv("M68KRUN_DOSTRACE") != NULL)
+        fprintf(stderr, "dos -%lu(%lx,%lx,%lx) = %ld\n", slot * 6, d1, d2, d3, r);
+    m68k_set_reg(M68K_REG_D0, (unsigned int) r);
+}
+
+static void fake_process_init(void)
+{
+    static const char cmd[] = "prog";
+    unsigned long   i;
+
+    for (i = 0; i < 0x700; i++)
+        m68k_write_memory_8((unsigned int) (FAKE_PROC + i), 0);
+    m68k_write_memory_32(FAKE_PROC + 172, FAKE_CLI >> 2);      /* pr_CLI */
+    m68k_write_memory_32(FAKE_PROC + 156, 1);                  /* pr_CIS */
+    m68k_write_memory_32(FAKE_PROC + 160, 2);                  /* pr_COS */
+    m68k_write_memory_32(FAKE_PROC + 224, 3);                  /* pr_CES */
+    m68k_write_memory_32(FAKE_CLI + 16, FAKE_CMDNAME >> 2);    /* cli_CommandName */
+    m68k_write_memory_8(FAKE_CMDNAME, (unsigned int) strlen(cmd));
+    for (i = 0; cmd[i]; i++)
+        m68k_write_memory_8((unsigned int) (FAKE_CMDNAME + 1 + i), (unsigned char) cmd[i]);
+    dos_fh[2] = stdout;
+    dos_fh[3] = stderr;
+}
+
 static void lib_trap(unsigned long l, unsigned long slot)
 {
     double          a, b;
@@ -377,6 +884,26 @@ static void lib_trap(unsigned long l, unsigned long slot)
                 if (m68k_get_reg(NULL, M68K_REG_A1) == FAKE_LIB(i))
                     lib_closes[i]++;
         }
+        else if (slot == 198 / 6 || slot == 210 / 6 || slot == 216 / 6
+                 || slot == 684 / 6 || slot == 690 / 6
+                 || (slot >= 696 / 6 && slot <= 714 / 6)) {
+            exec_mem_trap(slot * 6);
+        }
+        else if (slot == 294 / 6)               /* FindTask(a1) */
+            m68k_set_reg(M68K_REG_D0, FAKE_PROC);
+        else if (slot == 306 / 6)               /* SetSignal(d0,d1): none */
+            m68k_set_reg(M68K_REG_D0, 0);
+        else if (slot == 132 / 6 || slot == 138 / 6) /* Forbid/Permit */
+            ;
+        else if (slot == 624 / 6) {             /* CopyMem(a0,a1,d0) */
+            unsigned long s0 = m68k_get_reg(NULL, M68K_REG_A0);
+            unsigned long d0 = m68k_get_reg(NULL, M68K_REG_A1);
+            unsigned long n0 = m68k_get_reg(NULL, M68K_REG_D0);
+
+            for (i = 0; i < n0; i++)
+                m68k_write_memory_8((unsigned int) (d0 + i),
+                                    m68k_read_memory_8((unsigned int) (s0 + i)));
+        }
         else {
             fprintf(stderr, "m68krun: exec LVO -%lu not faked\n", slot * 6);
             exit(2);
@@ -384,6 +911,10 @@ static void lib_trap(unsigned long l, unsigned long slot)
     }
     else if (l == LIB_HOSTNET) {
         hostnet_trap(slot);
+        dres = 0;
+    }
+    else if (l == LIB_DOS) {
+        dos_trap(slot);
         dres = 0;
     }
     else if (l == LIB_DOUBBAS) {
@@ -476,7 +1007,7 @@ void m68krun_instr_hook(unsigned int pc)
         pc_last = pc;
     }
     if (pc >= TRAP_BASE && pc < TRAP(NLIBS, 0)) {
-        lib_trap((pc - TRAP_BASE) / 2 / 128, (pc - TRAP_BASE) / 2 % 128);
+        lib_trap((pc - TRAP_BASE) / 2 / 256, (pc - TRAP_BASE) / 2 % 256);
         return;                 /* then the rts there returns */
     }
     if (pc == RET_SENTINEL) {
@@ -979,6 +1510,59 @@ static void do_call(char **tok, int ntok)
            m68k_get_reg(NULL, M68K_REG_A7) == sp + 4 ? "ok" : "BAD");
 }
 
+/*
+ * run [ARG ...]: start the program as AmigaDOS does, at the first code
+ * hunk with A0 = the argument line ("ARG ARG\n") and D0 its length.
+ * Its Output() is this program's stdout; the answer line follows it.
+ */
+static void do_run(char **tok, int ntok)
+{
+    unsigned long   sp, len, i;
+    long            cycles;
+    int             k;
+    const char     *a;
+
+    len = 0;
+    for (k = 1; k < ntok; k++) {
+        if (k > 1)
+            m68k_write_memory_8((unsigned int) (FAKE_ARGS + len++), ' ');
+        for (a = tok[k]; *a && len < 0x700; a++)
+            m68k_write_memory_8((unsigned int) (FAKE_ARGS + len++), (unsigned char) *a);
+    }
+    m68k_write_memory_8((unsigned int) (FAKE_ARGS + len++), '\n');
+    m68k_write_memory_8((unsigned int) (FAKE_ARGS + len), 0);
+
+    sp = STACK_TOP - 4;
+    m68k_write_memory_32(sp, RET_SENTINEL);
+    m68k_set_reg(M68K_REG_SR, 0x0000);
+    for (i = 0; i < 8; i++)
+        m68k_set_reg((m68k_register_t) (M68K_REG_D0 + i), 0xD0D0D0D0UL + i);
+    for (i = 0; i < 7; i++)
+        m68k_set_reg((m68k_register_t) (M68K_REG_A0 + i), 0xA0A0A0A0UL + i);
+    m68k_set_reg(M68K_REG_A0, FAKE_ARGS);
+    m68k_set_reg(M68K_REG_D0, (unsigned int) len);
+    m68k_set_reg(M68K_REG_A6, FAKE_LIB(LIB_EXEC));
+    m68k_set_reg(M68K_REG_A7, sp);
+    m68k_set_reg(M68K_REG_PC, hunk_base[0]);
+
+    stop_reason = 0;
+    cycles = 0;
+    while (stop_reason == 0 && cycles < cycle_limit)
+        cycles += m68k_execute(1000000);
+    fflush(stdout);
+    if (stop_reason == 0)
+        printf("timeout cycles=%ld\n", cycles);
+    else if (stop_reason == 2)
+        printf("exception %u pc=%08x cycles=%ld\n",
+               (unsigned) ((stop_pc - EXC_BASE) / 2),
+               m68k_read_memory_32(m68k_get_reg(NULL, M68K_REG_A7) + 2), cycles);
+    else
+        printf("exit rc=%d cycles=%ld sp=%s heap=%lu\n",
+               (int) m68k_get_reg(NULL, M68K_REG_D0), cycles,
+               m68k_get_reg(NULL, M68K_REG_A7) == sp + 4 ? "ok" : "BAD",
+               heap_used);
+}
+
 static void do_peek(char **tok, int ntok)
 {
     unsigned long   a, n, i;
@@ -1084,11 +1668,25 @@ int main(int argc, char **argv)
     }
     if (resolve_refs())
         return 1;
+    /* Heap starts after the loaded image (page-aligned), below HEAP_END. */
+    {
+        unsigned long h;
+
+        h = (load_ptr + 0xFFFFUL) & ~0xFFFFUL;
+        if (h < HEAP_BASE)
+            h = HEAP_BASE;
+        if (h >= HEAP_END) {
+            fprintf(stderr, "m68krun: no room for heap after image\n");
+            return 1;
+        }
+        heap_brk = h;
+    }
 
     m68k_init();
     m68k_set_cpu_type(cpu);
     m68k_pulse_reset();
     fake_os_init();
+    fake_process_init();
     m68k_write_memory_32(4, FAKE_LIB(LIB_EXEC));        /* SysBase */
 
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -1101,6 +1699,8 @@ int main(int argc, char **argv)
             continue;
         if (strcmp(tok[0], "call") == 0 && ntok >= 2)
             do_call(tok, ntok);
+        else if (strcmp(tok[0], "run") == 0)
+            do_run(tok, ntok);
         else if (strcmp(tok[0], "addr") == 0 && ntok == 2) {
             s = find_sym(tok[1]);
             if (s == NULL)

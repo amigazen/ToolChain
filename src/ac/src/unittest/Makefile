@@ -78,7 +78,7 @@ dirs:
 LIVE_ASM = $(OUTDIR)/test_live_param.s
 
 check: check-pass check-bss check-frame check-live-param check-lmath-helper \
-	check-fail check-cli check-regargs
+	check-fail check-cli check-regargs check-memkw
 	@echo "--- unittest OK with $(CC) -> $(OUTDIR) ---"
 
 check-pass: dirs $(PASS_ASM)
@@ -155,6 +155,9 @@ check-cli: dirs
 	$(CC) $(QUIET) -c -rb -o $(CLI_DIR)/probe_rb.s $(DEMODIR)/test_parms_modes.c
 	$(CC) $(QUIET) -c -parms=register -o $(CLI_DIR)/probe_parmsr.s $(DEMODIR)/test_parms_modes.c
 	$(CC) $(QUIET) -c -parms=both -o $(CLI_DIR)/probe_parmsb.s $(DEMODIR)/test_parms_modes.c
+	$(CC) $(QUIET) -c errorrexx -o $(CLI_DIR)/probe_errrexx.s -DCLI_MUST_BE_SET=42 -I$(CLI_INCDIR) $(CLI_PROBE)
+	$(CC) $(QUIET) -c ERRREXX -o $(CLI_DIR)/probe_errrexx2.s -DCLI_MUST_BE_SET=42 -I$(CLI_INCDIR) $(CLI_PROBE)
+	$(CC) $(QUIET) -c errorrexx noerrorrexx -o $(CLI_DIR)/probe_noerrrexx.s -DCLI_MUST_BE_SET=42 -I$(CLI_INCDIR) $(CLI_PROBE)
 	- $(CC) -?
 	@echo "--- CLI option smoke OK ---"
 
@@ -163,6 +166,25 @@ CCONV_ASM = $(OUTDIR)/test_calling_conventions.s
 PARMS_STACK = $(OUTDIR)/test_parms_modes.s
 PARMS_REG = $(OUTDIR)/test_parms_register.s
 PARMS_BOTH = $(OUTDIR)/test_parms_both.s
+
+MEMKW_ASM = $(OUTDIR)/test_memkw.s
+
+$(MEMKW_ASM): $(DEMODIR)/test_memkw.c
+	@mkdir -p $(OUTDIR)
+	$(CC) $(QUIET) -c -data=near -o $@ $(DEMODIR)/test_memkw.c
+
+# __chip/__fast/__far data in their own hunks, addressed absolutely; the
+# keyword marks a copy of a typedef/struct type; __interrupt sets CC.
+check-memkw: $(MEMKW_ASM)
+	@echo "  check SAS/C __chip / __fast / __far / __interrupt"
+	@awk '/SECTION/{s=$$0} /^_mk_chip:|^_mk_attr:|^_mk_img:/{if (s !~ /DATA,CHIP/) {print "FAIL: " $$0 " not in chip data"; exit 1}}' $(MEMKW_ASM)
+	@awk '/SECTION/{s=$$0} /^_mk_chipbss:/{if (s !~ /BSS,CHIP/) {print "FAIL: chip bss"; exit 1}}' $(MEMKW_ASM)
+	@awk '/SECTION/{s=$$0} /^_mk_fast:/{if (s !~ /DATA,FAST/) {print "FAIL: fast data"; exit 1}}' $(MEMKW_ASM)
+	@awk '/SECTION/{s=$$0} /^_mk_plain:|^_mk_img2:/{if (s ~ /CHIP/) {print "FAIL: " $$0 " wrongly chip (typedef/struct marked)"; exit 1}}' $(MEMKW_ASM)
+	@if grep -Eq '_mk_(chip|attr|fast|far|chipbss|img)\(A4\)' $(MEMKW_ASM); then \
+		echo "FAIL: chip/fast/far data addressed A4-relative"; exit 1; fi
+	@awk '/^_mk_server:/{f=1} f&&/rts/{if (p !~ /tst.l[[:space:]]*D0/) {print "FAIL: __interrupt without tst.l D0"; exit 1}; f=0} {p=$$0}' $(MEMKW_ASM)
+	@echo "  ok SAS/C memory keywords"
 
 check-regargs: $(CCONV_ASM)
 	@echo "  check SAS/C __regargs @name / __stdargs _name"

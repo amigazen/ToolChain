@@ -327,6 +327,15 @@ dbl_is_one(d)
     return (u[0] == 0x3ff00000UL && u[1] == 0UL);
 }
 
+/* A 64-bit (long long) constant: see dooper. */
+static int
+icon64(ep)
+    struct enode   *ep;
+{
+    return ep != NULL && ep->nodetype == en_icon && ep->size == 8
+        && ep->v.p[1] != NULL && ep->v.p[1]->nodetype == en_icon;
+}
+
 void
 dooper(node)
 
@@ -340,6 +349,39 @@ dooper(node)
     double          rval;
 
     ep = *node;
+    /*
+     * A 64-bit constant is an en_icon of size 8 with its high word in an
+     * en_icon at v.p[1] (Expr.c llconst).  The folds below are 32-bit and
+     * would drop the high word (-5LL became a 4-byte -5 argument), so
+     * only - and ~ are folded here, in 64 bits; the rest is left alone.
+     */
+    if (icon64(ep->v.p[0]) || ((ep->nodetype != en_uminus
+                                && ep->nodetype != en_not
+                                && ep->nodetype != en_compl)
+                               && icon64(ep->v.p[1]))) {
+        struct enode   *c = ep->v.p[0];
+        unsigned long   lo, hi;
+
+        if (ep->nodetype != en_uminus && ep->nodetype != en_compl)
+            return;
+        lo = (unsigned long) c->v.i & 0xFFFFFFFFUL;
+        hi = (unsigned long) c->v.p[1]->v.i & 0xFFFFFFFFUL;
+        hi = ~hi & 0xFFFFFFFFUL;
+        lo = ~lo & 0xFFFFFFFFUL;
+        if (ep->nodetype == en_uminus) {
+            lo = (lo + 1) & 0xFFFFFFFFUL;
+            if (lo == 0)
+                hi = (hi + 1) & 0xFFFFFFFFUL;
+        }
+        ep->nodetype = en_icon;
+        ep->v.i = icon_wrap32((long) lo);
+        ep->v.p[1] = makenode(en_icon, icon_wrap32((long) hi), NULL);
+        ep->v.p[1]->constflag = 1;
+        ep->size = 8;
+        ep->constflag = 1;
+        ep->signedflag = c->signedflag;
+        return;
+    }
     switch (ep->nodetype) {
     case en_uminus:
         {

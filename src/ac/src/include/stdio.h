@@ -1,133 +1,128 @@
 /*
- * Libraries and headers for PDC release 3.3 (C) 1989 Lionel Hummel.
- * PDC Software Distribution (C) 1989 Lionel Hummel and Paul Petersen.
- * PDC I/O Library (C) 1987 by J.A. Lydiatt.
+ * stdio.h - AC standard C header.
  *
- * This code is freely redistributable upon the conditions that this 
- * notice remains intact and that modified versions of this file not
- * be included as part of the PDC Software Distribution without the
- * express consent of the copyright holders.  No warrantee of any
- * kind is provided with this code.  For further information, contact:
- *
- *  PDC Software Distribution    Internet:                     BIX:
- *  P.O. Box 4006             or hummel@cs.uiuc.edu            lhummel
- *  Urbana, IL  61801-8801       petersen@uicsrd.csrd.uiuc.edu
+ * One header for both runtimes.  FILE is laid out as cclib.library's, so
+ * the macros below work on either; with -cclib (__CCLIB__) the functions
+ * come from cclib.library through <proto/cclib.h>, otherwise from ac.lib.
  */
-
-/* stdio.h - ANSI C input/output functions */
-
 #ifndef STDIO_H
-#define STDIO_H
+#define STDIO_H 1
 
 #include <stddef.h>
 #include <stdarg.h>
 
-#ifndef NULL
-#define NULL ((void *)0)
+#ifndef CCLIB_FILE_TYPE
+#define CCLIB_FILE_TYPE 1
+typedef struct
+{
+    long _unit;                 /* dos.library file handle */
+    char *_bp;                  /* next byte in the buffer */
+    char *_bend;                /* end of the bytes read / buffer space */
+    char *_buff;                /* the buffer */
+    char _flags;                /* _BUSY ... below */
+    char _bytbuf;               /* one-byte buffer (unbuffered streams) */
+    short _buflen;
+    char *_tmpname;             /* tmpfile(): removed on fclose */
+} FILE;
 #endif
 
-/* File structure */
-struct _iobuf {
-   struct _iobuf *next;	        /* Link to next buffer in chain	          */
-   int   _fileunit;             /* File descriptor                        */
-   char *_filecpos;		/* Current position in buffer		  */
-   char *_fileend;		/* Last position in buffer		  */
-   long  _filelen;		/* Buffer size				  */
-   char *_filebufp;           	/* za buffer                              */
-   char  _filebyte;		/* Instant one-byte buffer                */
-   char  _padbyte;
-   unsigned short _fileflag;    /* Condition flags                        */
-};
-
-typedef struct _iobuf FILE;
-
-/* Type definitions */
+#ifndef __FPOS_T
+#define __FPOS_T 1
 typedef long fpos_t;
+#endif
 
-/* ANSI C required constants */
-#define BUFSIZ 1024
-#define EOF (-1)
-#define FOPEN_MAX 20
-#define FILENAME_MAX 255
-#define L_tmpnam 255
-#define TMP_MAX 32767
+#define EOF             (-1)
+#define BUFSIZ          1024
+#define FOPEN_MAX       20
+#define FILENAME_MAX    107
+#define L_tmpnam        30
+#define TMP_MAX         32767
 
-/* File positioning constants */
-#define SEEK_CUR 1
-#define SEEK_END 2
-#define SEEK_SET 0
+#define _BUSY           (1<<0)
+#define _ALLBUF         (1<<1)
+#define _DIRTY          (1<<2)
+#define _EOF            (1<<3)
+#define _IOERR          (1<<4)
+#define _TEMP           (1<<5)
 
-/* Internal flags */
-#define _FILEACTIVE	0x01
-#define _FILEISDIRTY	0x02
-#define _FILEATEOF	0x04
-#define _FILEBAD	0x08
-#define _FILEISDYNA	0x10
-#define _FILEISTTY	0x20
+#define _IOFBF          1
+#define _IOLBF          2
+#define _IONBF          3
 
-#define _IOREAD         0x1
-#define _IOWRT          0x2
-#define _IOEOF          0x10
-#define _IOERR          0x20
-#define _IORW           0x100
+#define SEEK_SET        0
+#define SEEK_CUR        1
+#define SEEK_END        2
 
-/* ANSI C required macros - using function calls instead of macros for SAS/C compatibility */
+extern FILE *stdin, *stdout, *stderr;
 
-/* Macros removed to avoid conflicts with function declarations */
-
-/* Standard streams */
-extern FILE *stdin;
-extern FILE *stdout;
-extern FILE *stderr;
-
-/* ANSI C required functions */
-void clearerr(FILE *);
-int fclose(FILE *);
-int feof(FILE *);
-int ferror(FILE *);
-int fflush(FILE *);
-int fgetc(FILE *);
-int fgetpos(FILE *, fpos_t *);
-char *fgets(char *, int, FILE *);
-FILE *fopen(const char *, const char *);
-int fprintf(FILE *, const char *, ...);
-int fputc(int, FILE *);
-int fputs(const char *, FILE *);
-size_t fread(void *, size_t, size_t, FILE *);
-FILE *freopen(const char *, const char *, FILE *);
-int fscanf(FILE *, const char *, ...);
-int fseek(FILE *, long int, int);
-int fsetpos(FILE *, const fpos_t *);
-long int ftell(FILE *);
-size_t fwrite(const void *, size_t, size_t, FILE *);
-int getc(FILE *);
+#ifdef __CCLIB__
+#ifndef PROTO_CCLIB_H
+#include <proto/cclib.h>
+#endif
+#else
+FILE *fopen(const char *name, const char *mode);
+FILE *freopen(const char *name, const char *mode, FILE *fp);
+FILE *fdopen(long fh, const char *mode);
+int fclose(FILE *fp);
+int fflush(FILE *fp);
+void setbuf(FILE *fp, char *buf);
+int setvbuf(FILE *fp, char *buf, int mode, size_t size);
+size_t fread(void *p, size_t size, size_t n, FILE *fp);
+size_t fwrite(const void *p, size_t size, size_t n, FILE *fp);
+int fgetc(FILE *fp);
+int getc(FILE *fp);
 int getchar(void);
-char *gets(char *);
-void perror(const char *);
-int printf(const char *, ...);
-int putc(int, FILE *);
-int putchar(int);
-int puts(const char *);
-int remove(const char *);
-int rename(const char *, const char *);
-void rewind(FILE *);
-int scanf(const char *, ...);
-void setbuf(FILE *, char *);
-int setvbuf(FILE *, char *, int, size_t);
-int sprintf(char *, const char *, ...);
-int sscanf(const char *, const char *, ...);
+int fputc(int c, FILE *fp);
+int putc(int c, FILE *fp);
+int putchar(int c);
+int ungetc(int c, FILE *fp);
+char *fgets(char *s, int n, FILE *fp);
+int fputs(const char *s, FILE *fp);
+int puts(const char *s);
+int fseek(FILE *fp, long off, int whence);
+long ftell(FILE *fp);
+void rewind(FILE *fp);
+int fgetpos(FILE *fp, fpos_t *pos);
+int fsetpos(FILE *fp, const fpos_t *pos);
+void clearerr(FILE *fp);
+int feof(FILE *fp);
+int ferror(FILE *fp);
+long fileno(FILE *fp);
+void perror(const char *s);
+int remove(const char *name);
+int rename(const char *from, const char *to);
 FILE *tmpfile(void);
-char *tmpnam(char *);
-int ungetc(int, FILE *);
-int vfprintf(FILE *, const char *, va_list);
-int vprintf(const char *, va_list);
-int vsprintf(char *, const char *, va_list);
+char *tmpnam(char *s);
+int printf(const char *fmt, ...);
+int fprintf(FILE *fp, const char *fmt, ...);
+int sprintf(char *s, const char *fmt, ...);
+int snprintf(char *s, size_t n, const char *fmt, ...);
+int vprintf(const char *fmt, va_list ap);
+int vfprintf(FILE *fp, const char *fmt, va_list ap);
+int vsprintf(char *s, const char *fmt, va_list ap);
+int vsnprintf(char *s, size_t n, const char *fmt, va_list ap);
+int scanf(const char *fmt, ...);
+int fscanf(FILE *fp, const char *fmt, ...);
+int sscanf(const char *s, const char *fmt, ...);
+int vscanf(const char *fmt, va_list ap);
+int vfscanf(FILE *fp, const char *fmt, va_list ap);
+int vsscanf(const char *s, const char *fmt, va_list ap);
+#endif
 
-/* ANSI C required macros - using function declarations instead of macros for SAS/C compatibility */
-
-/* Non-ANSI extensions */
-extern FILE *_fdevtab[];
-#define MAX_READ_SIZE 1024
-FILE *fdopen(int, const char *);
+/* Macros after the declarations: cclib's LVO pragmas must see the names. */
+#ifndef NOMACROS
+#define getchar()       getc(stdin)
+#define putchar(c)      putc((c), stdout)
+#define feof(fp)        (((FILE *)(fp))->_flags & _EOF)
+#define ferror(fp)      (((FILE *)(fp))->_flags & _IOERR)
+#define clearerr(fp)    ((void)(((FILE *)(fp))->_flags &= ~(_IOERR|_EOF)))
+#define fileno(fp)      (((FILE *)(fp))->_unit)
+#ifdef __CCLIB__
+#define rewind(fp)      ((void)fseek((FILE *)(fp), 0L, SEEK_SET))
+#define setbuf(fp, buf) ((void)setvbuf((fp), (buf), (buf) ? _IOFBF : _IONBF, BUFSIZ))
+#define fgetc(fp)       ((int)getc(fp))
+#define fputc(c, fp)    ((int)putc((int)(c), (fp)))
+#endif
+#endif
 
 #endif /* STDIO_H */

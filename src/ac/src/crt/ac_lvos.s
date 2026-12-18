@@ -185,6 +185,67 @@ _sprintf:
 	movem.l	(A7)+,D2-D7/A2-A6
 	rts
 
+* int snprintf(s, n, fmt, ...)  LVO -996 (vsnprintf)  a0=s d0=n a1=fmt a2=&args
+	XDEF	_snprintf
+_snprintf:
+	movem.l	D2-D7/A2-A6,-(A7)
+	move.l	48(A7),A0
+	move.l	52(A7),D0
+	move.l	56(A7),A1
+	lea	60(A7),A2
+	move.l	_CCLibBase,A6
+	jsr	-996(A6)
+	movem.l	(A7)+,D2-D7/A2-A6
+	rts
+
+* int vsnprintf(s, n, fmt, ap)  LVO -996  a0=s d0=n a1=fmt a2=ap
+	XDEF	_vsnprintf
+_vsnprintf:
+	movem.l	D2-D7/A2-A6,-(A7)
+	move.l	48(A7),A0
+	move.l	52(A7),D0
+	move.l	56(A7),A1
+	move.l	60(A7),A2
+	move.l	_CCLibBase,A6
+	jsr	-996(A6)
+	movem.l	(A7)+,D2-D7/A2-A6
+	rts
+
+* int vsprintf(s, fmt, ap)  LVO -750  a0=s a1=fmt a2=ap
+	XDEF	_vsprintf
+_vsprintf:
+	movem.l	D2-D7/A2-A6,-(A7)
+	move.l	48(A7),A0
+	move.l	52(A7),A1
+	move.l	56(A7),A2
+	move.l	_CCLibBase,A6
+	jsr	-750(A6)
+	movem.l	(A7)+,D2-D7/A2-A6
+	rts
+
+* int vfprintf(fp, fmt, ap)  LVO -744  a0=fp a1=fmt a2=ap
+	XDEF	_vfprintf
+_vfprintf:
+	movem.l	D2-D7/A2-A6,-(A7)
+	move.l	48(A7),A0
+	move.l	52(A7),A1
+	move.l	56(A7),A2
+	move.l	_CCLibBase,A6
+	jsr	-744(A6)
+	movem.l	(A7)+,D2-D7/A2-A6
+	rts
+
+* int vprintf(fmt, ap)  LVO -738  a0=fmt a1=ap
+	XDEF	_vprintf
+_vprintf:
+	movem.l	D2-D7/A2-A6,-(A7)
+	move.l	48(A7),A0
+	move.l	52(A7),A1
+	move.l	_CCLibBase,A6
+	jsr	-738(A6)
+	movem.l	(A7)+,D2-D7/A2-A6
+	rts
+
 * int printf(fmt, ...)  tagcall LVO -318  a0=fmt a1=&args
 	XDEF	_printf
 	XDEF	___builtin_printf
@@ -434,5 +495,35 @@ _GetArgStr:
 
 * .cswitch moved to crt/ac_cswitch.s (in ac_ieee.lib) so code that does
 * not use cclib, such as a shared library, can link it.
+
+*
+* div_t div(int n, int d) / ldiv_t ldiv(long n, long d)   LVO -1086/-1092
+* SAS/C struct return: the caller pushes the result pointer last, so it
+* is the first stack word, and expects it back in D0.  The LVOs take it
+* in A0 (a0,d0,d1).  Hand-written (not cclibstubs/) for the D0 return.
+*
+	XDEF	_div
+_div:
+	movem.l	d2-d7/a2-a6,-(a7)
+	move.l	48(a7),a0
+	move.l	52(a7),d0
+	move.l	56(a7),d1
+	move.l	_CCLibBase,a6
+	jsr	-1086(a6)
+	movem.l	(a7)+,d2-d7/a2-a6
+	move.l	4(a7),d0
+	rts
+
+	XDEF	_ldiv
+_ldiv:
+	movem.l	d2-d7/a2-a6,-(a7)
+	move.l	48(a7),a0
+	move.l	52(a7),d0
+	move.l	56(a7),d1
+	move.l	_CCLibBase,a6
+	jsr	-1092(a6)
+	movem.l	(a7)+,d2-d7/a2-a6
+	move.l	4(a7),d0
+	rts
 
 	END

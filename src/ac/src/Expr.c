@@ -52,6 +52,7 @@
 #include    "Expr.h"
 #include    "Gen.h"
 #include    "Cglbdec.h"
+extern int      warn_implicit;  /* GetSym.c */
 
 TYP             stdint = {bt_long, 0, 0, 4, {0, 0}, 0, "int", 0};
 TYP             stdunsigned = {bt_unsigned, 0, 0, 4, {0, 0}, 0, "unsigned", 0};
@@ -77,6 +78,9 @@ extern long     stringlit();
 extern long     stringconcat();
 extern long     stringlit_n(), stringconcat_n();
 extern long     floatlit();
+extern TYP     *cplx_binop(), *cplx_cond(), *cplx_neg(), *cplx_conv(), *complex_type();
+extern void     cplx_truth();
+extern struct enode *cplx_make();
 extern long     floatlits();
 extern int      dodefined();
 extern char    *xalloc();
@@ -281,6 +285,8 @@ is_inttype(tp)
     }
 }
 
+#define IS_REAL(tp) ((tp)->type == bt_float || (tp)->type == bt_double)
+
 static int
 is_pointer(tp)
     TYP            *tp;
@@ -464,6 +470,19 @@ nameref(node)
          */
 
         if (lastst == openpa) {
+            /*
+             * C89 implicit "extern int name()": a float or pointer
+             * result is then garbage (sqrtf), so say so, as gcc does.
+             * Once per name: the symbol is entered here.
+             */
+            if (warn_implicit && !oneline && strncmp(sp->name, "__LIBCALL_", 10) != 0) {
+                char            msg[MAX_IDP1 + 40];
+
+                strcpy(msg, "implicit declaration of function '");
+                strcat(msg, sp->name);
+                strcat(msg, "'");
+                warning(ERR_UNDEFINED, msg);
+            }
             insert(sp, &gsyms);
             tp = &stdfunc;
             *node = makenode(en_nacon, sp->name, NULL);
@@ -556,7 +575,9 @@ is_ll_type(tp)
  * callee type up by (named calls use gsearch), so record it here.  The
  * en_info node's v.p[1] hint chain has one node per argument and is only
  * walked by gen_parms(), in step with the argument list; a mark node
- * after the last hint carries the function type in v.tp.
+ * after the last hint carries the function type.  The mark is a leaf
+ * (en_icon holding the TYP pointer): passes that walk the whole tree
+ * (inlining's copy, the optimizer) must not take the type for a child.
  */
 void
 call_note_type(info, ftp)
@@ -567,8 +588,8 @@ call_note_type(info, ftp)
 
     if (info == NULL || info->nodetype != en_info || ftp == NULL)
         return;
-    mark = makenode(en_void, 0L, NULL);
-    mark->v.tp = ftp;
+    mark = makenode(en_icon, NULL, NULL);
+    mark->v.i = (long) ftp;
     hint = info->v.p[1];
     if (hint == NULL) {
         info->v.p[1] = mark;
@@ -594,9 +615,9 @@ call_noted_type(info)
         arg = arg->v.p[1];
         hint = hint->v.p[1];
     }
-    if (arg != NULL || hint == NULL)
+    if (arg != NULL || hint == NULL || hint->nodetype != en_icon)
         return NULL;
-    return hint->v.tp;
+    return (TYP *) hint->v.i;
 }
 
 struct enode   *
@@ -654,6 +675,22 @@ parmlist(sp)
                      && tp2->type != bt_float && tp2->type != bt_double) {
                 ep2 = makenode(en_llcl, ep2, NULL);
                 tp1 = tp2;
+            }
+            /*
+             * Integer to floating parameter or back (h(3) for double h(double)):
+             * convert as a cast would, or an int is pushed 4 bytes where the
+             * callee reads 8.  The float/double paths below push the result.
+             */
+            /* complex parameter, or complex argument to a real one */
+            else if (tp2 != NULL && (IS_CPLX(tp1) || IS_CPLX(tp2))
+                     && !(IS_CPLX(tp1) && IS_CPLX(tp2)
+                          && tp1->cplx == tp2->cplx)) {
+                tp1 = asforcefit(NULL, tp2, &ep2, tp1);
+            }
+            else if (tp2 != NULL
+                     && ((IS_REAL(tp2) && is_inttype(tp1))
+                         || (IS_REAL(tp1) && is_inttype(tp2)))) {
+                tp1 = asforcefit(NULL, tp2, &ep2, tp1);
             }
             if (tp2 != NULL) {
                 if (!types_compatible(tp1, tp2))
@@ -791,6 +828,7 @@ castbegin(st)
     return (tp != NULL) ||
         st == kw_char || st == kw_short || st == kw_int ||
         st == kw_long || st == kw_float || st == kw_double ||
+        st == kw_complex ||
         st == kw_enum || st == kw_struct || st == kw_union ||
         st == kw_void || st == kw_unsigned || st == kw_signed ||
         st == kw_bool || st == kw_int8 || st == kw_uint8 ||
@@ -800,10 +838,46 @@ castbegin(st)
         st == kw_intmax || st == kw_uintmax ||
         st == kw_off_t || st == kw_ssize_t ||
         st == kw_mode_t || st == kw_time_t ||
-        st == kw_size_t ||
+        st == kw_size_t || st == kw_typeof ||
         st == kw_const || st == kw_volatile ||
         st == kw_restrict || st == kw_inline || st == kw_noreturn ||
         st == kw_register || st == kw_asm;
+}
+
+/*
+ * <complex.h> builtins: __builtin_complex(re, im) (CMPLX, _Complex_I) is
+ * a double _Complex; __builtin_creal(z) / __builtin_cimag(z) a double.
+ */
+static TYP     *
+cplx_builtin(node)
+    struct enode  **node;
+{
+    struct enode   *ep1, *ep2, *a[1];
+    TYP            *tp1, *tp2;
+    int             which;
+    extern struct enode *cplx_part();
+
+    which = lastid[11];         /* 'o'mplex, 'r'eal, 'i'mag */
+    getsym();
+    needpunc(openpa);
+    tp1 = exprnc(&ep1);
+    if (which == 'o') {
+        needpunc(comma);
+        tp2 = exprnc(&ep2);
+        needpunc(closepa);
+        if (tp1 == NULL || tp2 == NULL || IS_CPLX(tp1) || IS_CPLX(tp2)) {
+            error(ERR_MISMATCH, NULL);
+            return NULL;
+        }
+        *node = cplx_make(ep1, tp1, ep2, tp2);
+        return complex_type(2);
+    }
+    needpunc(closepa);
+    if (tp1 == NULL)
+        return NULL;
+    (void) a;
+    *node = cplx_part(ep1, tp1, which == 'i');
+    return &stddouble;
 }
 
 TYP            *
@@ -824,6 +898,13 @@ primary(node)
 
     switch (lastst) {
     case id:
+        if (strncmp(lastid, "__builtin_c", 11) == 0
+            && (strcmp(lastid, "__builtin_complex") == 0
+                || strcmp(lastid, "__builtin_creal") == 0
+                || strcmp(lastid, "__builtin_cimag") == 0)) {
+            tptr = cplx_builtin(&pnode);
+            break;
+        }
         tptr = nameref(&pnode);
         break;
     case iconst:
@@ -1109,6 +1190,10 @@ primary(node)
             else
                 call_local_pragma_base(pnode);
             pnode->size = type_size(tptr);
+            if (IS_CPLX(tptr))
+                pnode->signedflag = FC_CPLX;    /* returned in registers */
+            else if (IS_SRET(tptr))
+                pnode->signedflag = FC_SRET;    /* hidden result pointer */
             needpunc(closepa);
             break;
         default:
@@ -1210,7 +1295,7 @@ unary(node)
             error(ERR_IDEXPECT, NULL);
             return NULL;
         }
-        if (! lvalue(ep1)) 
+        if (! lvalue(ep1) || IS_CPLX(tp))
             error(ERR_LVALUE, NULL);
         else {
             if (tp->type == bt_pointer)
@@ -1254,6 +1339,10 @@ unary(node)
             error(ERR_IDEXPECT, NULL);
             return NULL;
         }
+        if (IS_CPLX(tp)) {
+            tp = cplx_neg(&ep1, tp);
+            break;
+        }
         switch (tp->type) {
         case bt_float:
             ep1 = makenode(en_fnegs, ep1, NULL);
@@ -1275,6 +1364,8 @@ unary(node)
             error(ERR_IDEXPECT, NULL);
             return NULL;
         }
+        if (IS_CPLX(tp))
+            cplx_truth(&ep1, tp);
         ep1 = makenode(en_not, ep1, NULL);
         ep1->constflag = ep1->v.p[0]->constflag;
         tp = &stdint;           /* !x is int whatever x is (C89 3.3.3.3) */
@@ -1535,6 +1626,11 @@ multops(node)
             *node = ep1;
             return tp1;
         }
+        if (IS_CPLX(tp1) || IS_CPLX(tp2)) {
+            tp1 = cplx_binop(oper == star ? '*' : oper == divide ? '/' : '%',
+                             &ep1, tp1, &ep2, tp2);
+            continue;
+        }
         tp1 = forcefit(&ep1, tp1, &ep2, tp2);
         switch (oper) {
         case star:
@@ -1646,6 +1742,10 @@ addops(node)
             error(ERR_IDEXPECT, NULL);
             *node = ep1;
             return tp1;
+        }
+        if (IS_CPLX(tp1) || IS_CPLX(tp2)) {
+            tp1 = cplx_binop(oper ? '+' : '-', &ep1, tp1, &ep2, tp2);
+            continue;
         }
         if (tp1->type == bt_pointer) {
             if (tp2->type != bt_pointer) {
@@ -1814,6 +1914,10 @@ relation(node)
         tp2 = shiftop(&ep2);
         if (tp2 == NULL)
             error(ERR_IDEXPECT, NULL);
+        else if (IS_CPLX(tp1) || IS_CPLX(tp2)) {
+            error(ERR_MISMATCH, NULL);      /* complex has no order */
+            tp1 = &stdint;
+        }
         else {
             /* both unsigned char / short: both >= 0, unsigned is exact */
             both_unarrow = (tp1->type == bt_uchar || tp1->type == bt_ushort)
@@ -1873,6 +1977,9 @@ equalops(node)
         tp2 = relation(&ep2);
         if (tp2 == NULL)
             error(ERR_IDEXPECT, NULL);
+        else if (IS_CPLX(tp1) || IS_CPLX(tp2)) {
+            tp1 = cplx_binop(lastoper == eq ? '=' : '!', &ep1, tp1, &ep2, tp2);
+        }
         else {
             tp1 = forcefit(&ep1, tp1, &ep2, tp2);
             ep1 = makenode(lastoper == eq ? en_eq : en_ne, ep1, ep2);
@@ -1948,8 +2055,13 @@ enum e_sym      sy;
         else {
             if ( sy != land && sy != lor )
                 tp1 = forcefit(&ep1, tp1, &ep2, tp2);
-            else
+            else {
+                if (IS_CPLX(tp1))
+                    cplx_truth(&ep1, tp1);
+                if (IS_CPLX(tp2))
+                    cplx_truth(&ep2, tp2);
                 tp1 = &stdint;
+            }
             ep1 = makenode(nt, ep1, ep2);
             ep1->constflag = ep1->v.p[0]->constflag &&
                 ep1->v.p[1]->constflag;
@@ -2012,6 +2124,8 @@ conditional(node)
     tp1 = orop(&ep1);   /* get condition */
     if (tp1 == NULL)
         return NULL;
+    if (lastst == hook && IS_CPLX(tp1))
+        cplx_truth(&ep1, tp1);
     if (lastst == hook) {
         getsym();
         if ((tp2 = expression(&ep2)) == NULL) {
@@ -2045,7 +2159,10 @@ conditional(node)
             break;
         }
 
-        tp1 = forcefit(&ep2, tp2, &ep3, tp3);
+        if (IS_CPLX(tp2) || IS_CPLX(tp3))
+            tp1 = cplx_cond(&ep2, tp2, &ep3, tp3);
+        else
+            tp1 = forcefit(&ep2, tp2, &ep3, tp3);
         ep2 = makenode(en_void, ep2, ep3);
         ep1 = makenode(en_cond, ep1, ep2);
     }
@@ -2081,6 +2198,31 @@ asnop(node)
     ascomm2:
             if (tp2 == NULL) {
                 error(ERR_LVALUE, NULL);
+            }
+            else if (IS_CPLX(tp1)) {
+                /* z = x, z += x, ...: z = (z op x), converted to z's type */
+                if (op != en_assign || op2 != en_void) {
+                    struct enode   *val;
+                    int             c;
+
+                    c = (op == en_asadd || op2 == en_fadds || op2 == en_faddd) ? '+'
+                        : (op == en_assub || op2 == en_fsubs || op2 == en_fsubd) ? '-'
+                        : (op == en_asmul || op2 == en_fmuls || op2 == en_fmuld) ? '*'
+                        : (op == en_asdiv || op2 == en_fdivs || op2 == en_fdivd) ? '/'
+                        : 0;
+                    if (c == 0) {
+                        error(ERR_MISMATCH, NULL);
+                        break;
+                    }
+                    val = ep1;
+                    tp2 = cplx_binop(c, &val, tp1, &ep2, tp2);
+                    ep2 = val;
+                }
+                if (!(IS_CPLX(tp2) && tp2->cplx == tp1->cplx))
+                    tp2 = asforcefit(NULL, tp1, &ep2, tp2);
+                tp1 = deref(&ep1, tp1);
+                deref(&ep2, tp1);
+                ep1 = makenode(en_assign, ep1, ep2);
             }
             else if (tp1->type == bt_struct || tp1->type == bt_union) {
                 if (op != en_assign || tp1->type != tp2->type)

@@ -12,6 +12,9 @@
  *   -W column|no-column|error|no-error
  *   -P 0
  *   -L dir (prints not-implemented; dir must not be treated as a source file)
+ *   errorrexx errrexx noerrorrexx (SAS/C ERRORREXX: diagnostics to acmsg on
+ *     AmigaOS; accepted and ignored on the host; never taken as a source
+ *     file.  The probe is clean, so acmsg is not started.)
  *
  * Not run by demo-cli (help dump is noisy / exits 1):
  *   -?  (try by hand: ac -?)

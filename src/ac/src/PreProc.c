@@ -44,6 +44,7 @@
 #include    "host_posix.h"
 #include    "FrontEnd.h"
 #include    "PpToken.h"
+#include    "ErrRexx.h"
 
 extern char    *itoa(int x);
 extern char    *in_line;
@@ -60,7 +61,7 @@ extern int      total_errors;
 #if defined(AC_HOST_POSIX)
 #define INCLUDE "/usr/include/"
 #else
-#define INCLUDE "AC:include/"
+#define INCLUDE "AC:Include/"
 #endif
 #endif
 
@@ -128,13 +129,13 @@ char           *dir;
  * Default include directories for the Amiga-hosted compiler, applied once
  * options are parsed.  Search order:
  *
- *   1. cclib.library headers, compinc/, include/  (C library: the AC CRT
- *      is built against cclib, e.g. ctype's _type)
- *   2. the command line's -I directories, in order
+ *   1. the command line's -I directories, in order
+ *   2. AC:Include/  -- AC's standard C headers (ac.lib, and cclib.library
+ *      with -cclib), and cclib.library's own headers
  *   3. include:  -- ALWAYS last, even when given with -I.  It holds the NDK
- *      and SAS/C's own C library headers (stdio.h with __iob, ctype.h with
- *      __ctype, "unsigned long int" SAS-isms); found first they shadow
- *      cclib's and the link fails on SAS/C-only symbols.
+ *      and often SAS/C's own C library headers (stdio.h with __iob, ctype.h
+ *      with __ctype); found before AC:Include they would shadow AC's and
+ *      the link would fail on SAS/C-only symbols.
  *
  * Nested #include <...> walks this same list (no "dir of parent header"
  * search).
@@ -151,18 +152,13 @@ install_bootstrap_includes(void)
         if (strcmp(incldir[i], "include:") != 0)
             user[nuser++] = incldir[i];
     inclnum = 0;
-    add_incldir("///SDK/cclib.library/SDK/Include_H/");
-    add_incldir("compinc/");
-    add_incldir("include/");
-    for (i = 0; i < nuser; i++) {
-        if (!add_incldir(user[i]))
-            fprintf(AC_DIAG_STREAM, "too many include directories (max %d), ignoring %s\n",
-                    MAXINCLDIRS, user[i]);
-    }
-    if (!add_incldir("include:")) {
-        /* Never drop the NDK: it replaces the last -I directory. */
-        incldir[MAXINCLDIRS - 1] = "include:";
-    }
+    for (i = 0; i < nuser && i < MAXINCLDIRS - 2; i++)
+        add_incldir(user[i]);
+    for (; i < nuser; i++)
+        fprintf(AC_DIAG_STREAM, "too many include directories (max %d), ignoring %s\n",
+                MAXINCLDIRS - 2, user[i]);
+    add_incldir(INCLUDE);
+    add_incldir("include:");
 }
 #endif
 
@@ -482,6 +478,9 @@ doinclude()
  * Read a function-macro formal into lastid.  getid() only accepts
  * identifier characters, so C99 "..." must be recognized separately.
  */
+/* set by get_macro_param: the formal read was written "name..." (GCC) */
+static int      macro_param_named_va;
+
 static void
 get_macro_param()
 {
@@ -504,6 +503,21 @@ get_macro_param()
         return;
     }
     getid();
+    /* GCC named variadic formal: #define M(f, args...) */
+    macro_param_named_va = 0;
+    while (pp_is_white(lastch))
+        getch();
+    if (lastch == '.' && lastid[0] != '\0') {
+        getch();
+        if (lastch == '.')
+            getch();
+        if (lastch == '.') {
+            getch();
+            macro_param_named_va = 1;
+        }
+        else
+            error(ERR_DEFINE, "bad ellipsis in macro parameter list");
+    }
 }
 
 static SYM *
@@ -518,6 +532,8 @@ make_macro_formal(name, variadic)
     sp1->storage_class = sc_define;
     sp1->storage_type = sc_define;
     sp1->value.i = variadic ? 1 : 0;
+    /* key 1: a GCC named variadic formal (args...), takes the rest */
+    sp1->key = (variadic && strcmp(name, "__VA_ARGS__") != 0) ? 1 : 0;
     sp1->next = NULL;
     return sp1;
 }
@@ -624,7 +640,7 @@ dodefine()
             if (strcmp(lastid, "...") == 0)
                 sp1 = make_macro_formal("__VA_ARGS__", 1);
             else
-                sp1 = make_macro_formal(lastid, 0);
+                sp1 = make_macro_formal(lastid, macro_param_named_va);
             sp->tp->lst.head = sp->tp->lst.tail = sp1;
             while (pp_is_white(lastch)) /* Skip the white space     */
                 getch();
@@ -639,9 +655,11 @@ dodefine()
                     sp->tp->lst.tail = sp1;
                     break;
                 }
-                sp1 = make_macro_formal(lastid, 0);
+                sp1 = make_macro_formal(lastid, macro_param_named_va);
                 sp->tp->lst.tail->next = sp1;
                 sp->tp->lst.tail = sp1;
+                if (macro_param_named_va)
+                    break;          /* args... is the last formal */
                 while (pp_is_white(lastch)) /* Skip the white space     */
                     getch();
             }
@@ -871,6 +889,10 @@ pp_parse_number(text)
             base = 8;
     }
     for (;;) {
+        if (*p == '\'' && p[1] != '\0') {     /* C23 digit separator */
+            p++;
+            continue;
+        }
         if (*p >= '0' && *p <= '9')
             d = *p - '0';
         else if (*p >= 'a' && *p <= 'f')
@@ -2041,7 +2063,7 @@ prepdefine(sp)
          * only until the first use stores the argument text in value.s
          * (same union), after which a second M(a, b, c) split at commas.
          */
-        if (strcmp(sp1->name, "__VA_ARGS__") == 0)
+        if (strcmp(sp1->name, "__VA_ARGS__") == 0 || sp1->key == 1)
             sp1->value.s = getvarargs(prepbuffer);
         else
             sp1->value.s = getparm(prepbuffer);
@@ -2269,6 +2291,7 @@ doerror()
         fprintf(AC_DIAG_STREAM, "Error in %s:%d: %s\n", curfile, lineno, buffer);
         break;
     }
+    errrexx_message(1, (long) ERR_PREPROC + 1, curfile, lineno, buffer);    /* ERRORREXX */
     /* #error fails the translation (C89 6.8.5): count it so ac exits 1 */
     ++total_errors;
     oneline = FALSE;
@@ -2322,6 +2345,7 @@ dowarning()
         fprintf(AC_DIAG_STREAM, "Warning in %s:%d: %s\n", curfile, lineno, buffer);
         break;
     }
+    errrexx_message(0, 0L, curfile, lineno, buffer);    /* ERRORREXX */
     oneline = FALSE;
 
     pp_tail_getline(incldepth == 0);
@@ -2332,35 +2356,41 @@ dopragma_once()
 {
     static char **included_files = NULL;
     static int num_included = 0;
+    static int cap_included = 0;
     int i;
-    
+
+    oneline = FALSE;
     if (prestat == ps_ignore) {
         pp_tail_getline(incldepth == 0);
         return;
     }
 
-    /* Check if current file already included */
+    /*
+     * Seen before: skip the rest of this file only.  Moving to its end
+     * makes the next read pop back to the includer (ac_getline).
+     */
     for (i = 0; i < num_included; i++) {
         if (strcmp(included_files[i], curfile) == 0) {
-            /* File already included, skip to end of file */
-            while (ac_getline(incldepth == 0) == 0) {
-                /* Skip lines until end of file */
-            }
+            if (incldepth > 0)
+                fseek(input, 0L, 2);
+            pp_tail_getline(incldepth == 0);
             return;
         }
     }
-    
-    /* Add current file to included list */
-    if (included_files == NULL) {
-        included_files = (char **)xalloc(10 * sizeof(char *));
-    } else if (num_included != 0 && safe_lmod(num_included, 10) == 0) {
-        included_files = (char **)xalloc((num_included + 10) * sizeof(char *));
+
+    if (num_included == cap_included) {
+        char          **grown;
+
+        grown = (char **) malloc((cap_included + 16) * sizeof(char *));
+        for (i = 0; i < num_included; i++)
+            grown[i] = included_files[i];
+        included_files = grown;
+        cap_included += 16;
     }
-    
-    included_files[num_included] = (char *)xalloc(strlen(curfile) + 1);
+    included_files[num_included] = (char *) malloc(strlen(curfile) + 1);
     strcpy(included_files[num_included], curfile);
     num_included++;
-    
+
     pp_tail_getline(incldepth == 0);
 }
 
@@ -2578,11 +2608,13 @@ dopragma()
             msg->next = msgpragma;
             msgpragma = msg;
             --global_flag;
+            oneline = FALSE;
             pp_tail_getline(incldepth == 0);
             return;
         } else {
             error(ERR_PREPROC, "invalid msg state");
             --global_flag;
+            oneline = FALSE;
             pp_tail_getline(incldepth == 0);
             return;
         }

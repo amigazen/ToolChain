@@ -56,7 +56,9 @@ enum e_sym {
     kw_restrict, kw_inline, kw_noreturn,
     kw_static_assert,  /* C11 _Static_assert / C23 static_assert */
     kw_alignof,        /* C11 _Alignof / C23 alignof */
+    kw_typeof,         /* C23 typeof / typeof_unqual, GCC __typeof__ */
     kw_alignas,        /* C11 _Alignas / C23 alignas */
+    kw_complex,        /* C99 _Complex */
     eof
 };
 
@@ -114,6 +116,7 @@ struct typ {
     char        qualifiers; /* type qualifiers: const=1, volatile=2 */
     char        mem_section; /* memory section: chip=1, far=2, near=3, fast=4 */
     char        kr_func;    /* bt_func/bt_ifunc from an identifier list: no prototype */
+    char        cplx;       /* C99 _Complex: a bt_struct {re, im}; 1 float, 2 double */
 };
 
 struct sym {
@@ -161,7 +164,7 @@ struct sym {
 #define SZ_ENODE    24
 #else
 #define SZ_SYM      28
-#define SZ_TYP      28  /* 27 bytes of fields, padded to even */
+#define SZ_TYP      28  /* 28 bytes of fields (cplx is the last) */
 #define SZ_ENODE    16
 #endif
 #define ICON16L(v)  ((long)((short)((unsigned long)(v) & (unsigned long)65535)))

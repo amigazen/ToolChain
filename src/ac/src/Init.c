@@ -51,10 +51,15 @@ extern TYP      stdint;
 extern void     opt4();
 extern void     fdseg(), fbseg();   /* OutCode.c: -data=near far data */
 extern int      near_far_type();
+extern void     cdseg(), cbseg();   /* OutCode.c: __chip data */
+extern int      memclass_type();
+extern void     xdseg(), xbseg();   /* OutCode.c: __fast data */
 extern long     intexpr(), stringlit(), stringlit_n();
 extern int      icon_const_value();
 extern char    *xalloc();
 extern double   floatexpr();
+extern int      fold_real_const();
+extern int      ll_const_value();
 extern struct enode *addrexpr();
 extern struct enode *makenode();
 extern struct amode *gen_expr();
@@ -444,6 +449,14 @@ initlong()
             genlong(val);
             return 4;
         }
+        {
+            long            hi;
+
+            if (fold_real_const(node, &hi, &val)) {
+                genlong(val);
+                return 4;
+            }
+        }
         ep = node;
         switch (ep->nodetype) {
         case en_l_ref:
@@ -526,11 +539,47 @@ initlonglong()
             genlong(lo);
             return 8;
         }
+        if (ll_const_value(node, &hi, &lo)
+            || fold_real_const(node, &hi, &lo)) {
+            genlong(hi);
+            genlong(lo);
+            return 8;
+        }
     }
     error(ERR_SYNTAX, NULL);
     genlong(0L);
     genlong(0L);
     return 8;
+}
+
+/*
+ * A C99 complex initialised from an expression (1.0 + 2.0 * I,
+ * CMPLX(1, 2), 3.0): folded to its two parts (IntExpr.c cconst_value).
+ * Braces ({1.0, 2.0}) go through initstruct as for a struct.
+ */
+int
+initcomplex(tp)
+    TYP            *tp;
+{
+    TYP            *tp2;
+    struct enode   *node;
+    double          re, im;
+    extern TYP     *cplx_conv(), *complex_type();
+    extern int      cconst_value();
+
+    re = im = 0.0;
+    tp2 = exprnc(&node);
+    if (tp2 == NULL || cplx_conv(&node, complex_type(2), tp2) == NULL
+        || !cconst_value(node, &re, &im))
+        error(ERR_SYNTAX, "complex constant expected");
+    if (tp->cplx == 1) {
+        gensingle(re);
+        gensingle(im);
+        return 8;
+    }
+    gendouble(re);
+    gendouble(im);
+    return 16;
 }
 
 int
@@ -688,7 +737,10 @@ inittype(tp)
         break;
     case bt_struct:
     case bt_union:
-        nbytes = initstruct(tp);
+        if (IS_CPLX(tp) && lastst != begin)
+            nbytes = initcomplex(tp);
+        else
+            nbytes = initstruct(tp);
         break;
     default:
         error(ERR_NOINIT, NULL);
@@ -723,7 +775,19 @@ doinit2(sp, has_init, from_source)
     int             align;
     int             sz;
 
-    if (OPT_REF(OPT_OFF_DataNear) && near_far_type(sp->tp)) {
+    if (memclass_type(sp->tp) == MEM_CHIP) {
+        if (has_init)
+            cdseg();    /* __chip: a chip-memory hunk (absolute addressing) */
+        else
+            cbseg();
+    }
+    else if (memclass_type(sp->tp) == MEM_FAST) {
+        if (has_init)
+            xdseg();    /* __fast: a fast-memory hunk (absolute addressing) */
+        else
+            xbseg();
+    }
+    else if (OPT_REF(OPT_OFF_DataNear) && near_far_type(sp->tp)) {
         if (has_init)
             fdseg();    /* -data=near: __far / __chip stay absolute */
         else

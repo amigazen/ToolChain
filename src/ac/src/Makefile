@@ -57,17 +57,18 @@
 #   crt/ac_ieee.lib            AC float helpers (.FDadd etc.), <math.h> and
 #                              the memcpy/strcpy/... helpers (ac_string.s),
 #                              searched first; opens the IEEE libraries
-#   ../../../SDK/lib/math.lib  extras only (acosh, rint, ...)
+#   (the PDC math.lib is retired: archive/pdc-math; C99 maths is ma.lib)
 #
 # Capture linker diagnostics:  make link-ac >build.log
 
 ACC         = ac
 ACSELF_CC   = ac-self
-# Search order (install_bootstrap_includes in PreProc.c): cclib headers,
-# compinc/, include/, then these -I dirs, and include: (NDK + SAS/C C
-# headers) always last -- even though it is listed here -- so stdio.h and
-# ctype.h are never the SAS/C ones.
-ACFLAGS     = -Iinclude -Iinclude:
+# AC itself runs on cclib.library (-cclib).  Search order
+# (install_bootstrap_includes in PreProc.c): these -I dirs (the tree's own
+# compinc/ and include/, then cclib's headers), AC:Include/, and include:
+# (NDK + SAS/C C headers) always last -- even though it is listed here --
+# so stdio.h and ctype.h are never the SAS/C ones.
+ACFLAGS     = -cclib -Icompinc -Iinclude -I$(CCLIB_ROOT)/SDK/Include_H -Iinclude:
 # Bootstrap compiles: -q suppresses per-function local-table dumps.
 # -code=far (SAS/C code=far): GenCode's code is over 32K, past bsr.w range.
 BOOTFLAGS   = $(ACFLAGS) -q -code=far
@@ -119,11 +120,12 @@ IEEE_OBJS   = \
 	$(CRT_DIR)/ac_ieeedt.o \
 	$(CRT_DIR)/ac_ieeefd.o \
 	$(CRT_DIR)/ac_ieeec.o \
+	$(CRT_DIR)/ac_complex.o \
 	$(CRT_DIR)/ac_string.o \
 	$(CRT_DIR)/ac_cswitch.o
 CRT_OBJS    = $(CRT_OBJS_BASE) $(CRT_IEEE)
 
-LIBS        = $(SDKLIB)/amiga.lib $(SDKLIB)/math.lib
+LIBS        = $(SDKLIB)/amiga.lib
 
 # Same modules as smakefile (actual source spellings on disk).
 CSOURCES = \
@@ -132,6 +134,8 @@ CSOURCES = \
 	CGlbDef.c \
 	Cmain.c \
 	Decl.c \
+	ErrRexx.c \
+	Link.c \
 	Expr.c \
 	Force.c \
 	FrontEnd.c \
@@ -189,6 +193,8 @@ LINKMODULES = \
 	Symbol \
 	Builtins \
 	RegArgs \
+	ErrRexx \
+	Link \
 	CGlbDef \
 	GetOpt \
 	feof
@@ -395,6 +401,10 @@ $(CRT_DIR)/ac_ieeec.o: $(CRT_DIR)/ac_ieeec.c ./ac
 	$(ACC) $(ACFLAGS) -c -o $(CRT_DIR)/ac_ieeec.s $(CRT_DIR)/ac_ieeec.c
 	$(A68K) -o$@ $(CRT_DIR)/ac_ieeec.s
 
+$(CRT_DIR)/ac_complex.o: $(CRT_DIR)/ac_complex.c ./ac
+	$(ACC) $(ACFLAGS) -c -o $(CRT_DIR)/ac_complex.s $(CRT_DIR)/ac_complex.c
+	$(A68K) -o$@ $(CRT_DIR)/ac_complex.s
+
 # A library is the units joined; Blink and alink search it unit by unit.
 $(CRT_IEEE): $(IEEE_OBJS)
 	join $(IEEE_OBJS) as $@
@@ -422,7 +432,7 @@ $(LINKWITH_AC): $(CRT_OBJS) $(OBJECTS_AC)
 	@echo $(wordlist 9,16,$(OBJECTS_AC))+ >>$(LINKWITH_AC)
 	@echo $(wordlist 17,24,$(OBJECTS_AC))+ >>$(LINKWITH_AC)
 	@echo $(wordlist 25,999,$(OBJECTS_AC)) >>$(LINKWITH_AC)
-	@echo library $(CRT_IEEE)+$(word 1,$(LIBS))+$(word 2,$(LIBS)) >>$(LINKWITH_AC)
+	@echo library $(CRT_IEEE)+$(word 1,$(LIBS)) >>$(LINKWITH_AC)
 	@echo "to $(BIN_AC)" >>$(LINKWITH_AC)
 	@echo ver $(LINKLOG_AC) >>$(LINKWITH_AC)
 
@@ -435,7 +445,7 @@ $(LINKWITH_SELF): $(CRT_OBJS) $(OBJECTS_SELF)
 	@echo $(wordlist 9,16,$(OBJECTS_SELF))+ >>$(LINKWITH_SELF)
 	@echo $(wordlist 17,24,$(OBJECTS_SELF))+ >>$(LINKWITH_SELF)
 	@echo $(wordlist 25,999,$(OBJECTS_SELF)) >>$(LINKWITH_SELF)
-	@echo library $(CRT_IEEE)+$(word 1,$(LIBS))+$(word 2,$(LIBS)) >>$(LINKWITH_SELF)
+	@echo library $(CRT_IEEE)+$(word 1,$(LIBS)) >>$(LINKWITH_SELF)
 	@echo "to $(BIN_SELF)" >>$(LINKWITH_SELF)
 	@echo ver $(LINKLOG_SELF) >>$(LINKWITH_SELF)
 
@@ -623,7 +633,7 @@ $(DEMO_OUT_AC)/$(DEMO_SUITE): $(DEMO_OUT_AC)/$(DEMO_SUITE).o $(CRT_OBJS_BASE) $(
 	-delete $@.blink.log QUIET
 	@echo from $(CRT_START) + >$@.with
 	@echo $(CRT_DIR)/ac_crt.o $(CRT_DIR)/ac_lvos.o $(CRT_DIR)/ac_lmath.o $(CRT_DIR)/ac_llmath.o $(CRT_DIR)/ac_fdopen.o $(CRT_DIR)/ac_fdtopen.o $< >>$@.with
-	@echo library $(CRT_IEEE) + $(word 1,$(LIBS)) + $(word 2,$(LIBS)) >>$@.with
+	@echo library $(CRT_IEEE) + $(word 1,$(LIBS)) >>$@.with
 	@echo "to $@" >>$@.with
 	@echo ver $@.blink.log >>$@.with
 	$(LINKER) with $@.with
@@ -635,7 +645,7 @@ $(DEMO_OUT_SELF)/$(DEMO_SUITE): $(DEMO_OUT_SELF)/$(DEMO_SUITE).o $(CRT_OBJS_BASE
 	-delete $@.blink.log QUIET
 	@echo from $(CRT_START) + >$@.with
 	@echo $(CRT_DIR)/ac_crt.o $(CRT_DIR)/ac_lvos.o $(CRT_DIR)/ac_lmath.o $(CRT_DIR)/ac_llmath.o $(CRT_DIR)/ac_fdopen.o $(CRT_DIR)/ac_fdtopen.o $< >>$@.with
-	@echo library $(CRT_IEEE) + $(word 1,$(LIBS)) + $(word 2,$(LIBS)) >>$@.with
+	@echo library $(CRT_IEEE) + $(word 1,$(LIBS)) >>$@.with
 	@echo "to $@" >>$@.with
 	@echo ver $@.blink.log >>$@.with
 	$(LINKER) with $@.with
@@ -647,7 +657,7 @@ $(DEMO_OUT_SELF2)/$(DEMO_SUITE): $(DEMO_OUT_SELF2)/$(DEMO_SUITE).o $(CRT_OBJS_BA
 	-delete $@.blink.log QUIET
 	@echo from $(CRT_START) + >$@.with
 	@echo $(CRT_DIR)/ac_crt.o $(CRT_DIR)/ac_lvos.o $(CRT_DIR)/ac_lmath.o $(CRT_DIR)/ac_llmath.o $(CRT_DIR)/ac_fdopen.o $(CRT_DIR)/ac_fdtopen.o $< >>$@.with
-	@echo library $(CRT_IEEE) + $(word 1,$(LIBS)) + $(word 2,$(LIBS)) >>$@.with
+	@echo library $(CRT_IEEE) + $(word 1,$(LIBS)) >>$@.with
 	@echo "to $@" >>$@.with
 	@echo ver $@.blink.log >>$@.with
 	$(LINKER) with $@.with
@@ -727,6 +737,10 @@ demo-cli-body:
 	$(CLI_CC) -q -c -W no-column -o $(CLI_DIR)/probe_wnocol.s -DCLI_MUST_BE_SET=42 -I$(CLI_INCDIR) $(CLI_PROBE)
 	$(CLI_CC) -q -c -W error -o $(CLI_DIR)/probe_werr.s -DCLI_MUST_BE_SET=42 -I$(CLI_INCDIR) $(CLI_PROBE)
 	$(CLI_CC) -q -c -W no-error -o $(CLI_DIR)/probe_wnoerr.s -DCLI_MUST_BE_SET=42 -I$(CLI_INCDIR) $(CLI_PROBE)
+	@echo "  errorrexx / noerrorrexx (SAS/C ERRORREXX; a clean probe never starts acmsg)"
+	$(CLI_CC) -q -c errorrexx -o $(CLI_DIR)/probe_errrexx.s -DCLI_MUST_BE_SET=42 -I$(CLI_INCDIR) $(CLI_PROBE)
+	$(CLI_CC) -q -c ERRREXX -o $(CLI_DIR)/probe_errrexx2.s -DCLI_MUST_BE_SET=42 -I$(CLI_INCDIR) $(CLI_PROBE)
+	$(CLI_CC) -q -c errorrexx noerrorrexx -o $(CLI_DIR)/probe_noerrrexx.s -DCLI_MUST_BE_SET=42 -I$(CLI_INCDIR) $(CLI_PROBE)
 	@echo "  -E (preprocess-only flag accepted)"
 	$(CLI_CC) -q -E -c -o $(CLI_DIR)/probe_E.s -DCLI_MUST_BE_SET=42 -I$(CLI_INCDIR) $(CLI_PROBE)
 	@echo "  -P 0 (precomp enable)"
@@ -823,6 +837,7 @@ clean-cclib-crt:
 	-delete $(CRT_DIR)/ac_string.o QUIET
 	-delete $(CRT_DIR)/ac_cswitch.o QUIET
 	-delete $(CRT_DIR)/ac_ieeec.s QUIET
+	-delete $(CRT_DIR)/ac_complex.s QUIET
 	-delete $(CRT_DIR)/ac_ieee.lib QUIET
 
 clean: clean-ac clean-self clean-hello-dos clean-cclib-crt clean-demo

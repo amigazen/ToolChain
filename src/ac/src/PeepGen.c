@@ -3701,6 +3701,14 @@ peep_leaf_rename()
                 && peep_reg_id(pmove[k]->oper2) == from
                 && (k < 8) == (from < 8))
                 to = k;
+        /*
+         * Do not invent a scratch home for an argument that arrived in
+         * `from` and stayed there.  Renaming A6->A0 with no entry
+         * move.l A6,A0 makes the body read A0 while the caller left the
+         * value in A6 (AmiTLS OpenLib / __asm library vectors).
+         */
+        if (to < 0 && (fn_param_mask(lastfunc) & (1L << from)) != 0)
+            continue;
         for (k = from < 8 ? 0 : 8; to < 0 && k < (from < 8 ? 2 : 10); k++)
             if (!((used >> k) & 1) && pmove[k] == NULL)
                 to = k;
@@ -4881,7 +4889,10 @@ peep_areg_dead_from(p, r, budget)
         }
         switch (p->opcode) {
         case op_rts:
-            return 1;
+            /* a double _Complex result is in D0:D1 and A0:A1 */
+            return !(lastfunc != NULL && lastfunc->tp != NULL
+                     && IS_CPLX(lastfunc->tp->btp)
+                     && type_size(lastfunc->tp->btp) > 8);
         case op_rte: case op_rtr: case op_jmp: case op_asm: case op_dc:
         case op_jsr: case op_bsr:
         case op_dbcc: case op_dbcs: case op_dbeq: case op_dbf: case op_dbge:

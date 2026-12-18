@@ -158,6 +158,15 @@ char          **argv;
             continue;
         }
 
+        /* -lNAME: NAME.lib from the AC library directory */
+        if (a[1] == 'l' && a[2] != '\0') {
+            extern void     link_add_libname();
+
+            link_add_libname(a + 2);
+            i++;
+            continue;
+        }
+
         /* -I / -D / -U with glued or separate args */
         if (a[1] == 'I' || a[1] == 'D' || a[1] == 'U') {
             char            opt2[3];

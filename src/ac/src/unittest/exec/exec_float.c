@@ -55,6 +55,81 @@ int t_dcmp(double a, double b)
 long t_d2l(double a) { return (long) a; }
 double t_l2d(long i) { return i; }
 long t_d2f(double a) { float f; f = (float) a; return B(f); }
+
+/* a prototype converts int <-> floating arguments (was an error) */
+static double argd(double a, double b) { return a * 2.0 + b; }
+static long argl(long a) { return a; }
+static long argf(float a) { return B(a); }
+/* static float initialisers fold float arithmetic, negation and casts */
+static float ftab[8] = { -1.5f, (float) 2.5, 1.0f / 3.0f, -1e999f,
+                         (float) 1e300, (float) 3, 1.5f * 2.0f, -(float) 0.25 };
+long t_ftab(long i) { return B(ftab[i & 7]); }
+/*
+ * Comparisons with a NaN are unordered (C99 F.3): all false but !=, both
+ * as values and as branches.  Bits: <, <=, >, >=, ==, != as values, then
+ * the same as if conditions, for x (NaN or 0..2) against y = 1.
+ */
+static double fzero = 0.0;
+long t_cmpd(long i)
+{
+    double x, y;
+    long r;
+
+    x = (i & 1) ? fzero / fzero : (double) ((i >> 1) % 3);
+    y = (i & 4) ? fzero / fzero : 1.0;
+    r = (x < y) | (x <= y) << 1 | (x > y) << 2 | (x >= y) << 3
+        | (x == y) << 4 | (x != y) << 5;
+    if (x < y) r |= 1 << 6;
+    if (x <= y) r |= 1 << 7;
+    if (x > y) r |= 1 << 8;
+    if (x >= y) r |= 1 << 9;
+    if (x == y) r |= 1 << 10;
+    if (x != y) r |= 1 << 11;
+    if (!(x > y)) r |= 1 << 12;
+    if (!(x >= y)) r |= 1 << 13;
+    return r;
+}
+long t_cmpf(long i)
+{
+    float x, y;
+    long r;
+
+    x = (i & 1) ? (float) (fzero / fzero) : (float) ((i >> 1) % 3);
+    y = (i & 4) ? (float) (fzero / fzero) : 1.0f;
+    r = (x < y) | (x <= y) << 1 | (x > y) << 2 | (x >= y) << 3
+        | (x == y) << 4 | (x != y) << 5;
+    if (x < y) r |= 1 << 6;
+    if (x <= y) r |= 1 << 7;
+    if (x > y) r |= 1 << 8;
+    if (x >= y) r |= 1 << 9;
+    if (x == y) r |= 1 << 10;
+    if (x != y) r |= 1 << 11;
+    if (!(x > y)) r |= 1 << 12;
+    if (!(x >= y)) r |= 1 << 13;
+    return r;
+}
+/* 64-bit and unsigned long <-> floating point (crt/ac_ieeec.c helpers) */
+double t_ll2d(long long x) { return (double) x; }
+double t_ull2d(unsigned long long x) { return x; }
+double t_u2d(unsigned long u) { double d; d = u; return d; }
+long long t_d2ll(double a) { return (long long) a; }
+unsigned long long t_d2ull(double a) { return a; }
+unsigned long t_d2u(double a) { unsigned long u; u = a; return u; }
+long t_ll2f(long long x) { float f; f = (float) x; return B(f); }
+long long t_f2ll(long b) { return (long long) F(b); }
+double t_llmix(long long x, double a) { return x + a; }
+static double argdd(double a) { return a; }
+double t_llarg(long long x) { return argdd(x) * 0.5; }
+static long long llstat[8] = {
+    1ULL << 40, 3LL * 1000000000, -5LL >> 1, 1000000000000,
+    -1e15, 0x123456789LL * 0x1000, ~0LL ^ 0xFFLL, 1099511627776ULL
+};
+static double dstat[4] = { 5LL, 3000000000UL, (unsigned long long) -1, 1ULL << 40 };
+long long t_llstat(long i) { return llstat[i & 7]; }
+double t_dstat(long i) { return dstat[i & 3]; }
+double t_arg_l2d(long i) { return argd(i, 3); }
+long t_arg_d2l(double a) { return argl(a); }
+long t_arg_l2f(long i) { return argf(i); }
 double t_f2d(long b) { return F(b); }
 
 long t_fadd(long a, long b) { return B(F(a) + F(b)); }

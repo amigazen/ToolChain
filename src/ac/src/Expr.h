@@ -126,6 +126,25 @@ struct cse {
     int             inl_expr; /* inliner temp: id of its only expression */
 };
 
+/*
+ * en_fcall signedflag: the callee returns a C99 complex value in registers
+ * (float: D0 re, D1 im; double: D0:D1 re, A0:A1 im).  gen_fcall parks it
+ * in a frame temporary whose address is the call's value, as for a
+ * struct; genreturn loads the registers.
+ */
+#define FC_CPLX     3
+/*
+ * en_fcall signedflag: the callee returns a struct or union the SAS/C
+ * way.  The caller pushes the address of its result space last (after
+ * the arguments, so the callee finds it at 4(A7) on entry) and the
+ * callee copies the value there.  gen_fcall makes the space.
+ */
+#define FC_SRET     4
+#define IS_SRET(t)  ((t) != NULL && ((t)->type == bt_struct \
+                     || (t)->type == bt_union) && !(t)->cplx)
+#define FC_ADDR(n)  ((n)->signedflag == FC_CPLX || (n)->signedflag == FC_SRET)
+#define IS_CPLX(t)  ((t) != NULL && (t)->type == bt_struct && (t)->cplx)
+
 #define AC_MAX_INLINE 160
 #define AC_INLINE_MAXPARM 8
 struct ac_inline {

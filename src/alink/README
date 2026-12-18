@@ -25,5 +25,10 @@ BSS after the data.  _LinkerDB is that hunk + $7FFE; __BSSBAS and
 __BSSLEN give the BSS part.  HUNK_DREL16 and EXT_DEXT16 fields become
 offsets from _LinkerDB (d16(A4)); a target outside __MERGED is an error.
 
+Libraries: a library is object units joined, or an indexed library
+(HUNK_LIB + HUNK_INDEX, as SAS/C's oml writes it).  An indexed library
+is rewritten as ordinary units when it is read, with each hunk's
+definitions from the index added to its HUNK_EXT.
+
 Requirements: C89 compiler, standard C library only (no Amiga APIs).
 Output is big-endian Amiga hunk format for use with LoadSeg or similar.

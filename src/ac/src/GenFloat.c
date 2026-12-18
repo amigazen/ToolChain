@@ -464,9 +464,9 @@ gen_fsbinary(node, flags, size, op)
         call_library(".FSmod");
         break;
     case op_cmp:
-        /* D0 = -1/0/1 (left vs right); gen_compare tests it */
+        /* D0 = -1/0/1 (left vs right), 2 unordered; gen_compare tests it */
         PdcFlags |= PDC_IEEESINGLE;
-        gen_ieee_call(".FScmp", "MathIeeeSingBasBase", 42, IEEE_REG);
+        call_library(".FScmp");     /* checks for NaN first */
         break;
     default:
 #if AC_DEBUG
@@ -474,6 +474,10 @@ gen_fsbinary(node, flags, size, op)
 #endif
         break;
     }
+
+    /* a compare leaves -1/0/1/2 in D0 for gen_compare: nothing to keep */
+    if (op == op_cmp)
+        return make_immed(0L);
 
     ap1 = temp_data();
 
@@ -538,6 +542,18 @@ gen_fbinary(node, flags, size, op)
 
     if (ap1 == NULL || ap2 == NULL)
         return (NULL);
+
+    /*
+     * D0:D1 take the left operand and the result: a live temporary there
+     * (the 0/1 of a first comparison in (x < y) | (x <= y)) is pushed
+     * first, or the load overwrote it.
+     */
+    if (ap1->mode != am_freg || (int) ap1->preg != 0) {
+        apt = request_data(0);
+        freeop(apt);
+        apt = request_data(1);
+        freeop(apt);
+    }
 
     if (ap1->mode != am_freg || (int) ap1->preg != 0) {
         /* Load 64-bit value from memory into D0:D1. */
@@ -608,7 +624,7 @@ gen_fbinary(node, flags, size, op)
         break;
     case op_cmp:
         PdcFlags |= PDC_IEEEDOUBLE;
-        gen_ieee_call(".FDcmp", "MathIeeeDoubBasBase", 42, IEEE_A0);
+        call_library(".FDcmp");     /* checks for NaN first */
         break;
     default:
 #if AC_DEBUG
@@ -620,6 +636,9 @@ gen_fbinary(node, flags, size, op)
     if (used)
         gen_code(op_move, 4, pop, makeareg((enum e_am) 0));
 
+    /* a compare leaves -1/0/1/2 in D0 for gen_compare: no double to park */
+    if (op == op_cmp)
+        return make_immed(0L);
     return float_result_mem();
 }
 

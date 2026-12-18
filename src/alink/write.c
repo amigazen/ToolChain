@@ -9,6 +9,9 @@
 #include <errno.h>
 #include "alink.h"
 #include "doshunks.h"
+#if defined(_AMIGA) || defined(AMIGA)
+#include <proto/dos.h>
+#endif
 
 /* One output RELOC32 entry. */
 struct OutReloc {
@@ -162,6 +165,20 @@ static int write_addsym(struct LinkerContext *ctx, struct Section *sec)
     if (any && !write_be32_file(ctx->out_file, 0UL))
         return -1;
     return 0;
+}
+
+/*
+ * Memory flags of an output hunk: the CHIP / FAST option for all hunks,
+ * else those of the section's input hunks (SAS/C __chip data, A68k
+ * SECTION name,DATA_C).
+ */
+static unsigned long sec_memf(struct LinkerContext *ctx, struct Section *sec)
+{
+    if (ctx->chip_opt)
+        return HUNKF_CHIP;
+    if (ctx->fast_opt)
+        return HUNKF_FAST;
+    return sec->memflags;
 }
 
 static int write_section(struct LinkerContext *ctx, struct Section *sec, unsigned long end_marker)
@@ -360,6 +377,11 @@ static int close_out(struct LinkerContext *ctx)
     if (ctx->out_file) {
         r = fclose(ctx->out_file);
         ctx->out_file = (FILE *)0;
+#if defined(_AMIGA) || defined(AMIGA)
+        /* Make the load file executable (rwed).  A new file normally is,
+         * but not on every file system (UAE host directories). */
+        SetProtection((STRPTR)ctx->out_name, 0);
+#endif
     }
     return r;
 }
@@ -449,7 +471,7 @@ static int write_load_file_body(struct LinkerContext *ctx)
                 size_lw = (h->data_size + 3) / 4;
                 if (size_lw == 0 && h->data_size > 0)
                     size_lw = 1;
-                size_lw |= (ctx->chip_opt ? HUNKF_CHIP : 0) | (ctx->fast_opt ? HUNKF_FAST : 0);
+                size_lw |= sec_memf(ctx, sec);
                 if (!write_be32_file(ctx->out_file, size_lw))
                     goto fail;
                 if (ctx->chip_opt && ctx->fast_opt && !write_be32_file(ctx->out_file, 0UL))  /* memory type for AllocMem */
@@ -463,7 +485,7 @@ static int write_load_file_body(struct LinkerContext *ctx)
                 size_lw = (h->data_size + 3) / 4;
                 if (size_lw == 0 && h->data_size > 0)
                     size_lw = 1;
-                size_lw |= (ctx->chip_opt ? HUNKF_CHIP : 0) | (ctx->fast_opt ? HUNKF_FAST : 0);
+                size_lw |= sec_memf(ctx, sec);
                 if (!write_be32_file(ctx->out_file, size_lw))
                     goto fail;
                 if (ctx->chip_opt && ctx->fast_opt && !write_be32_file(ctx->out_file, 0UL))
@@ -477,7 +499,7 @@ static int write_load_file_body(struct LinkerContext *ctx)
                 size_lw = (h->data_size + 3) / 4;
                 if (size_lw == 0 && h->data_size > 0)
                     size_lw = 1;
-                size_lw |= (ctx->chip_opt ? HUNKF_CHIP : 0) | (ctx->fast_opt ? HUNKF_FAST : 0);
+                size_lw |= sec_memf(ctx, sec);
                 if (!write_be32_file(ctx->out_file, size_lw))
                     goto fail;
                 if (ctx->chip_opt && ctx->fast_opt && !write_be32_file(ctx->out_file, 0UL))
@@ -602,7 +624,7 @@ static int write_load_file_body(struct LinkerContext *ctx)
                     size_lw = (h->data_size + 3) / 4;
                     if (size_lw == 0 && h->data_size > 0)
                         size_lw = 1;
-                    size_lw |= (ctx->chip_opt ? HUNKF_CHIP : 0) | (ctx->fast_opt ? HUNKF_FAST : 0);
+                    size_lw |= sec_memf(ctx, sec);
                     if (!write_be32_file(ctx->out_file, size_lw))
                         goto fail;
                     if (ctx->chip_opt && ctx->fast_opt && !write_be32_file(ctx->out_file, 0UL))
@@ -617,7 +639,7 @@ static int write_load_file_body(struct LinkerContext *ctx)
                     size_lw = (h->data_size + 3) / 4;
                     if (size_lw == 0 && h->data_size > 0)
                         size_lw = 1;
-                    size_lw |= (ctx->chip_opt ? HUNKF_CHIP : 0) | (ctx->fast_opt ? HUNKF_FAST : 0);
+                    size_lw |= sec_memf(ctx, sec);
                     if (!write_be32_file(ctx->out_file, size_lw))
                         goto fail;
                     if (ctx->chip_opt && ctx->fast_opt && !write_be32_file(ctx->out_file, 0UL))
@@ -632,7 +654,7 @@ static int write_load_file_body(struct LinkerContext *ctx)
                     size_lw = (h->data_size + 3) / 4;
                     if (size_lw == 0 && h->data_size > 0)
                         size_lw = 1;
-                    size_lw |= (ctx->chip_opt ? HUNKF_CHIP : 0) | (ctx->fast_opt ? HUNKF_FAST : 0);
+                    size_lw |= sec_memf(ctx, sec);
                     if (!write_be32_file(ctx->out_file, size_lw))
                         goto fail;
                     if (ctx->chip_opt && ctx->fast_opt && !write_be32_file(ctx->out_file, 0UL))
@@ -746,7 +768,7 @@ static int write_load_file_body(struct LinkerContext *ctx)
     sec = ctx->code_sections;
     while (sec) {
         size_lw = (sec->sec_size + 3) / 4;
-        size_lw |= (ctx->chip_opt ? HUNKF_CHIP : 0) | (ctx->fast_opt ? HUNKF_FAST : 0);
+        size_lw |= sec_memf(ctx, sec);
         if (!write_be32_file(ctx->out_file, size_lw))
             return -1;
         if (ctx->chip_opt && ctx->fast_opt && !write_be32_file(ctx->out_file, 0UL))
@@ -756,7 +778,7 @@ static int write_load_file_body(struct LinkerContext *ctx)
     sec = ctx->data_sections;
     while (sec) {
         size_lw = (sec->sec_size + 3) / 4;
-        size_lw |= (ctx->chip_opt ? HUNKF_CHIP : 0) | (ctx->fast_opt ? HUNKF_FAST : 0);
+        size_lw |= sec_memf(ctx, sec);
         if (!write_be32_file(ctx->out_file, size_lw))
             return -1;
         if (ctx->chip_opt && ctx->fast_opt && !write_be32_file(ctx->out_file, 0UL))
@@ -766,7 +788,7 @@ static int write_load_file_body(struct LinkerContext *ctx)
     sec = ctx->bss_sections;
     while (sec) {
         size_lw = (sec->sec_size + 3) / 4;
-        size_lw |= (ctx->chip_opt ? HUNKF_CHIP : 0) | (ctx->fast_opt ? HUNKF_FAST : 0);
+        size_lw |= sec_memf(ctx, sec);
         if (!write_be32_file(ctx->out_file, size_lw))
             return -1;
         if (ctx->chip_opt && ctx->fast_opt && !write_be32_file(ctx->out_file, 0UL))

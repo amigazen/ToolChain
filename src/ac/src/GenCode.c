@@ -1917,7 +1917,7 @@ is_ll_expr(node)
                 || is_ll_expr(node->v.p[1]->v.p[1]);
         return is_ll_expr(node->v.p[1]);
     case en_fcall:
-        if (node->size != 8)
+        if (node->size != 8 || FC_ADDR(node))
             return 0;
         tp = ll_call_type(node);
         return tp != NULL
@@ -6206,6 +6206,7 @@ gen_fcall(node, flags)
     int             ra_done;
     int             lvo_done;
     TYP            *ind_tp;
+    struct amode   *sret;
 
     if (node == NULL) {
 #if AC_DEBUG
@@ -6236,6 +6237,13 @@ gen_fcall(node, flags)
 
     flush_regs();       /* Push the used registers on the stack */
 
+    /* struct/union result: space in this frame, its address pushed last */
+    sret = NULL;
+    if (node->signedflag == FC_SRET) {
+        lc_auto += (node->size + 3) & ~3;
+        sret = make_autocon(-lc_auto);
+    }
+
     if (ind_tp != NULL) {
         struct amode   *a2;
 
@@ -6248,6 +6256,10 @@ gen_fcall(node, flags)
             gen_code(op_move, 4, ap, makeareg((enum e_am) 2));
             freeop(ap);
             i -= ra_pop_from_type(ind_tp);
+        }
+        if (sret != NULL) {
+            gen_code(op_pea, 0, copy_addr(sret), NULL);
+            i += 4;
         }
         a2 = makeareg((enum e_am) 2);
         a2->mode = am_ind;
@@ -6275,6 +6287,10 @@ gen_fcall(node, flags)
     lvo_done = (!ra_done && gen_lvo_direct(node));
     if (!ra_done && !lvo_done)
         i = gen_parms(node->v.p[1]);    /* generate parameters */
+    if (sret != NULL && !lvo_done) {
+        gen_code(op_pea, 0, copy_addr(sret), NULL);
+        i += 4;
+    }
 
     if (!lvo_done && !gen_builtins(node, i) && !gen_asmcall(node, i)) {
         if (!gen_libcall(node, i)) {
@@ -6376,6 +6392,36 @@ gen_fcall(node, flags)
         }
     }
     }   /* ind_tp == NULL */
+
+    if (sret != NULL) {
+        result = temp_addr();
+        gen_code(op_lea, 0, sret, result);
+        return result;
+    }
+
+    if (node->signedflag == FC_CPLX) {
+        /*
+         * C99 complex result in registers (float: D0 re, D1 im; double:
+         * D0:D1 re, A0:A1 im): park it in a frame temporary, whose
+         * address is the value of a struct-typed call.
+         */
+        struct amode   *t;
+
+        lc_auto += node->size;
+        t = make_autocon(-lc_auto);
+        gen_code(op_move, 4, makedreg((enum e_am) 0), copy_addr(t));
+        gen_code(op_move, 4, makedreg((enum e_am) 1),
+                 make_delta(copy_addr(t), 4));
+        if (node->size > 8) {
+            gen_code(op_move, 4, makeareg((enum e_am) 0),
+                     make_delta(copy_addr(t), 8));
+            gen_code(op_move, 4, makeareg((enum e_am) 1),
+                     make_delta(copy_addr(t), 12));
+        }
+        result = temp_addr();
+        gen_code(op_lea, 0, t, result);
+        return result;
+    }
 
     if (flags & F_FREG) {
         result = temp_float();
@@ -6824,7 +6870,7 @@ natural_size(node)
             return node->size;      /* char/short register variable */
         return 4;
     case en_fcall:
-        if (node->size >= 8)
+        if (node->size >= 8 && !FC_ADDR(node))
             return 8;
         /* fall through */
     case en_labcon:
@@ -6933,6 +6979,29 @@ natural_size(node)
             && node->v.p[0]->nodetype == en_icon
             && node->v.p[1]->nodetype == en_icon)
             siz0 = 4;
+        /*
+         * A comparison, && or || is an int whatever its operands: with
+         * double or long long operands siz0 was 8, and long r = (x < y)
+         * stored the 0/1 as a 64-bit pair and read back its high word, 0.
+         * Narrow widths stay: gen_compare compares at them.
+         */
+        if (siz0 > 4)
+            switch (node->nodetype) {
+            case en_eq:
+            case en_ne:
+            case en_lt:
+            case en_ult:
+            case en_le:
+            case en_ule:
+            case en_gt:
+            case en_ugt:
+            case en_ge:
+            case en_uge:
+            case en_land:
+            case en_lor:
+                siz0 = 4;
+                break;
+            }
         return siz0;
     case en_cond:
         /*
@@ -6995,7 +7064,7 @@ real_size(node)
     case en_fadecs:
         return 4;
     case en_fcall:
-        return node->size >= 8 ? 8 : 0;
+        return (node->size >= 8 && !FC_ADDR(node)) ? 8 : 0;
     case en_assign:
         return real_size(node->v.p[0]);
     case en_void:
@@ -7268,11 +7337,32 @@ gen_compare(node)
     if (size < 4 && !cmp_narrow_ok(node))
         size = 4;
 
-    if (real_size(node->v.p[0]) == 4 || real_size(node->v.p[1]) == 4) {
-        /* float: .FScmp leaves -1/0/1 in D0 */
-        ap1 = gen_fsbinary(node, F_DREG, 4, op_cmp);
+    /*
+     * Floating: .FScmp/.FDcmp leave -1/0/1 in D0, or 2 when either side
+     * is a NaN (unordered).  2 makes ==, <, <= false and != true under
+     * the signed branches, taken or inverted.  For > and >= compare the
+     * other way round and negate: unordered is then -2, so > and >= are
+     * false and their inverses true, as C requires.
+     */
+    if (real_size(node->v.p[0]) != 0 || real_size(node->v.p[1]) != 0) {
+        struct enode   *fnode;
+        int             flip;
+
+        flip = (node->nodetype == en_gt || node->nodetype == en_ge);
+        fnode = flip ? makenode(node->nodetype, node->v.p[1], node->v.p[0])
+                     : node;
+        if (real_size(node->v.p[0]) == 4 || real_size(node->v.p[1]) == 4)
+            ap1 = gen_fsbinary(fnode, F_DREG, 4, op_cmp);
+        else
+            ap1 = gen_fbinary(fnode, F_FREG, 8, op_cmp);
         freeop(ap1);
-        gen_code(op_cmp, 4, make_immed((long) 0), makedreg((enum e_am) 0));
+        /*
+         * .FDcmp / .FScmp end with tst.l D0 and neg.l sets the flags too,
+         * so the branch follows directly (only a pop into A0 comes between,
+         * which leaves the flags alone).
+         */
+        if (flip)
+            gen_code(op_neg, 4, makedreg((enum e_am) 0), NULL);
     }
     else if (size <= 4) {
         flags = F_AREG | F_DREG | F_IMMED | F_MEM;

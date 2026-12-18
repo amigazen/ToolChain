@@ -328,41 +328,35 @@ pp_tokenize(src)
 
         if (pp_is_digit((int) *p)
             || (*p == '.' && pp_is_digit((int) p[1]))) {
+            /*
+             * A C99 pp-number (6.4.8): digits, letters, '_', '.', and a
+             * sign after e/E/p/P - so 0.5f, 1e-3L, 0x1p4 and 10UL stay
+             * one token (0.5f was split into 0.5 and f).  C23 digit
+             * separators (1'000) are kept too.
+             */
             len = 0;
-            if (*p == '0' && (p[1] == 'x' || p[1] == 'X')) {
-                pp_lex_pushc(&len, (int) *p);
-                p++;
-                pp_lex_pushc(&len, (int) *p);
-                p++;
-                while ((*p >= '0' && *p <= '9')
-                       || (*p >= 'a' && *p <= 'f')
-                       || (*p >= 'A' && *p <= 'F')) {
+            pp_lex_pushc(&len, (int) *p);
+            p++;
+            for (;;) {
+                if (pp_is_digit((int) *p) || *p == '.' || *p == '_'
+                    || (*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z')) {
                     pp_lex_pushc(&len, (int) *p);
                     p++;
                 }
-            }
-            else {
-                while (pp_is_digit((int) *p) || *p == '.') {
+                else if ((*p == '+' || *p == '-')
+                         && (p[-1] == 'e' || p[-1] == 'E'
+                             || p[-1] == 'p' || p[-1] == 'P')) {
                     pp_lex_pushc(&len, (int) *p);
                     p++;
                 }
-                if (*p == 'e' || *p == 'E') {
+                else if (*p == '\'' && (pp_is_digit((int) p[1])
+                                        || (p[1] >= 'a' && p[1] <= 'f')
+                                        || (p[1] >= 'A' && p[1] <= 'F'))) {
                     pp_lex_pushc(&len, (int) *p);
                     p++;
-                    if (*p == '+' || *p == '-') {
-                        pp_lex_pushc(&len, (int) *p);
-                        p++;
-                    }
-                    while (pp_is_digit((int) *p)) {
-                        pp_lex_pushc(&len, (int) *p);
-                        p++;
-                    }
                 }
-            }
-            /* Keep U/L suffixes in text; evaluator strips them. */
-            while (*p == 'u' || *p == 'U' || *p == 'l' || *p == 'L') {
-                pp_lex_pushc(&len, (int) *p);
-                p++;
+                else
+                    break;
             }
             pp_lexbuf[len] = '\0';
             text = pp_heap_str(pp_lexbuf, len);

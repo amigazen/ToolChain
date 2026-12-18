@@ -42,6 +42,9 @@
 #include    "Cglbdec.h"
 #include    "Version.h"
 #include    "FrontEnd.h"
+#include    "ErrRexx.h"
+extern int      warn_implicit;  /* GetSym.c */
+extern void     pp_dump(FILE *);  /* GetSym.c: -E */
 
 /*
  * Crash / CLI breadcrumbs for Amiga self-host (ac-self / ac-self2).
@@ -171,6 +174,13 @@ char *HelpMsg[] = {
     "\t-f reg\t\tUse address register [4|5|6] as the frame pointer\n",
     "\t-f gcc|sasc|pdc\tSelect error output format\n",
     "\t-l\t\tCreate a source listing file\n",
+    "\tLINK\t\tAssemble with A68k and link with ALink after\n"
+    "\t\t\tcompiling; -o names the program (also -link)\n",
+    "\tCCLIB\t\tUse the cclib.library runtime, not ac.lib;\n"
+    "\t\t\tdefines __CCLIB__ (also -cclib)\n",
+    "\terrorrexx\tSend diagnostics to the acmsg message browser, as\n"
+    "\t\t\tSAS/C ERRORREXX (AmigaOS build; also -errorrexx,\n"
+    "\t\t\terrrexx; noerrorrexx turns it off)\n",
     "\t-n\t\tTurn off optimization\n",
     "\t-p [0|file]\tCreate or use precompiled header\n",
     "\t-q\t\tRun quietly\n",
@@ -196,6 +206,7 @@ char *HelpMsg[] = {
     "\t-W column\t\tShow column numbers in error messages\n",
     "\t-W no-column\t\tDon't show column numbers in error messages\n",
     "\t-W commentnest\tEnable SAS/C nested block comments\n",
+    "\t-Wno-implicit-function-declaration\n\t\t\tNo warning for calls to undeclared functions\n",
     "\t-?\t\tThis help information\n",
     NULL
 };
@@ -220,6 +231,9 @@ extern void     pp_alloc_buffers();
 extern int      comment_nesting;
 
 void  usage(), makename(), summary(), closefiles();
+extern int      link_mode;
+extern int      link_input(), link_add_asm(), link_run();
+extern void     link_set_output(), link_default_output();
 
 /*
  * Copy a file name into one of the AC_PATHMAX buffers, leaving room for
@@ -242,7 +256,12 @@ set_path(char *dst, char *src)
  * shell default (4K) overflows on large sources such as Mbed TLS's
  * psa_crypto.c: recursive-descent parsing of deep macro expansions.
  */
+#ifdef __SASC
+/* c.o reads it A4-relative: keep it near under DATA=FAR (slink Error 510) */
+long __near     __stack = 262144L;
+#else
 long            __stack = 262144L;
+#endif
 #endif
 
 /*
@@ -377,6 +396,28 @@ add_option(TABLE *tbl, char *cmd)
     --global_flag;
 }
 
+/* Case-insensitive string equality, for SAS/C option keywords. */
+static int
+opt_streq_ci(a, b)
+    char           *a;
+    char           *b;
+{
+    int             ca, cb;
+
+    for (;;) {
+        ca = (unsigned char) *a++;
+        cb = (unsigned char) *b++;
+        if (ca >= 'A' && ca <= 'Z')
+            ca += 'a' - 'A';
+        if (cb >= 'A' && cb <= 'Z')
+            cb += 'a' - 'A';
+        if (ca != cb)
+            return 0;
+        if (ca == '\0')
+            return 1;
+    }
+}
+
 /*
  * CPU and code model.  Options.Cpu020 holds the CPU number (68000 ... 68040);
  * 68020 and up get 32-bit muls.l/divs.l/divsl.l code.  Accepted forms:
@@ -414,6 +455,39 @@ parse_cpu_option(arg)
     }
     if (strcmp(p, "data=far") == 0 || strcmp(p, "DATA=FAR") == 0) {
         OPT_REF(OPT_OFF_DataNear) = 0;
+        return 1;
+    }
+    /*
+     * SAS/C ERRORREXX / NOERRORREXX (shortest spelling errrexx): send the
+     * diagnostics to the acmsg message browser, for editors and IDEs.
+     * Accepted by every build so that one option list serves all; only
+     * the AmigaOS build acts on it (ErrRexx.c), the host ignores it.
+     */
+    /*
+     * CCLIB: the cclib.library runtime instead of ac.lib.  Defines
+     * __CCLIB__, which the standard headers test, and links with
+     * AC:lib/cc.o and cclib.lib.
+     */
+    if (opt_streq_ci(p, "cclib")) {
+        extern int      link_cclib;
+
+        link_cclib = 1;
+        fe_add_define("__CCLIB__");
+        return 1;
+    }
+    /* LINK (SAS/C sc LINK): assemble and link after compiling */
+    if (opt_streq_ci(p, "link")) {
+        extern int      link_mode;
+
+        link_mode = 1;
+        return 1;
+    }
+    if (opt_streq_ci(p, "errorrexx") || opt_streq_ci(p, "errrexx")) {
+        errrexx_set(1);
+        return 1;
+    }
+    if (opt_streq_ci(p, "noerrorrexx") || opt_streq_ci(p, "noerrrexx")) {
+        errrexx_set(0);
         return 1;
     }
     /*
@@ -646,6 +720,12 @@ main(int argc, char **argv)
                 OPT_REF(OPT_OFF_ShowColumn) = 0;
             } else if (strcmp(optarg, "column") == 0) {
                 OPT_REF(OPT_OFF_ShowColumn) = 1;
+            } else if (strcmp(optarg, "no-implicit-function-declaration") == 0
+                       || strcmp(optarg, "no-implicit") == 0) {
+                warn_implicit = 0;
+            } else if (strcmp(optarg, "implicit-function-declaration") == 0
+                       || strcmp(optarg, "implicit") == 0) {
+                warn_implicit = 1;
             } else if (strcmp(optarg, "commentnest") == 0) {
                 /* SAS/C COMMENTNEST - nested block comments. */
                 comment_nesting = 1;
@@ -669,6 +749,17 @@ main(int argc, char **argv)
     ac_dbg_long("acdbg: Quiet=", (long)OPT_REF(OPT_OFF_Quiet));
     ac_dbg_long("acdbg: CompileOnly=", (long)OPT_REF(OPT_OFF_CompileOnly));
     ac_dbg_long("acdbg: Optimize=", (long)OPT_REF(OPT_OFF_Optimize));
+
+    if (frontend_mode == FE_CC && !OPT_REF(OPT_OFF_CompileOnly)
+        && !OPT_REF(OPT_OFF_PreprocessOnly))
+        link_mode = 1;
+    if (OPT_REF(OPT_OFF_PreprocessOnly))
+        link_mode = 0;
+    if (link_mode) {
+        /* -o names the program; each unit gets its own .s */
+        link_set_output(outfile);
+        outfile[0] = '\0';
+    }
 
     argc -= optind;
     argv += optind;
@@ -698,7 +789,17 @@ main(int argc, char **argv)
     files_processed = 0;
 
     for (i = 0; i < argc; i++) {
+        if (link_mode) {
+            link_default_output(argv[i]);
+            if (link_input(argv[i])) {
+                files_processed++;
+                continue;
+            }
+            outfile[0] = '\0';
+        }
         ac_dbg_s("acdbg: openfiles ", argv[i]);
+        /* ERRORREXX: a new build of this unit (before any message). */
+        errrexx_begin(strcmp(argv[i], "-") == 0 ? "stdin" : argv[i]);
         if (openfiles(argv[i])) {
             ac_dbg("acdbg: openfiles ok\n");
             files_processed++;
@@ -718,8 +819,12 @@ main(int argc, char **argv)
             getch();
             ac_dbg("acdbg: getsym\n");
             getsym();
+            if (OPT_REF(OPT_OFF_PreprocessOnly)) {
+                pp_dump(output);
+            } else {
             ac_dbg("acdbg: compile\n");
             compile();
+            }
             ac_dbg("acdbg: compile returned\n");
             ac_getline(1);
 
@@ -738,6 +843,8 @@ main(int argc, char **argv)
             release_global();
             ac_dbg("acdbg: closefiles\n");
             closefiles();
+            if (link_mode && strcmp(argv[i], "-") != 0)
+                link_add_asm(outfile, 1);
         } else
             ac_dbg("acdbg: openfiles failed\n");
     }
@@ -747,6 +854,13 @@ main(int argc, char **argv)
         ac_dbg("acdbg: no files compiled\n");
         fprintf(AC_DIAG_STREAM, "%s: error: no files compiled\n", progname);
         exit(AC_FAIL);
+    }
+
+    if (link_mode && !fatal && total_errors == 0) {
+        fflush(stdout);
+        i = link_run(OPT_REF(OPT_OFF_Quiet) || frontend_mode == FE_CC);
+        if (i != 0)
+            exit(AC_FAIL);
     }
 
 #ifdef AC_HOST_POSIX
@@ -826,6 +940,8 @@ openfiles(char *s)
         set_path(listfile, s);
         makename(listfile, ".lis");
 
+        if (outfile[0] == '\0' && OPT_REF(OPT_OFF_PreprocessOnly))
+            strcpy(outfile, "stdout");
         if (outfile[0] == '\0') {
             set_path(outfile, s);
             makename(outfile, ".s");
@@ -835,6 +951,13 @@ openfiles(char *s)
             fputs(" can't open input ", AC_DIAG_STREAM);
             fputs(infile, AC_DIAG_STREAM);
             fputs("\n", AC_DIAG_STREAM);
+            if (errrexx_active()) {
+                char            msg[AC_PATHMAX + 32];
+
+                strcpy(msg, "can't open input ");
+                strcat(msg, infile);
+                errrexx_message(1, (long) ERR_CANTOPEN + 1, infile, 0, msg);
+            }
             fatal = TRUE;
             return 0;
         }
@@ -847,9 +970,19 @@ openfiles(char *s)
         {
             FILE *ofp;
 
-            ofp = fopen(outfile, "w");
+            if (strcmp(outfile, "stdout") == 0)
+                ofp = stdout;
+            else
+                ofp = fopen(outfile, "w");
             if (ofp == NULL) {
                 fprintf(AC_DIAG_STREAM, " can't create output %s\n", outfile);
+                if (errrexx_active()) {
+                    char            msg[AC_PATHMAX + 32];
+
+                    strcpy(msg, "can't create output ");
+                    strcat(msg, outfile);
+                    errrexx_message(1, (long) ERR_CANTOPEN + 1, infile, 0, msg);
+                }
                 fclose(input);
                 fatal = TRUE;
                 return 0;
@@ -859,7 +992,8 @@ openfiles(char *s)
     }
 
     /* 68020+ code: tell A68k (4.x CPU/MACHINE directive) to accept it. */
-    if (OPT_REF(OPT_OFF_Cpu020) >= 68020)
+    if (OPT_REF(OPT_OFF_Cpu020) >= 68020
+        && !OPT_REF(OPT_OFF_PreprocessOnly))
         fprintf(output, "\tMACHINE\t%d\n", OPT_REF(OPT_OFF_Cpu020));
 
     if (OPT_REF(OPT_OFF_List)) {
@@ -938,7 +1072,8 @@ summary(void)
     if (OPT_REF(OPT_OFF_List))
         fprintf( list, "\n *** structures and unions ***\n\n" );
     list_table(&tagtable, 0);
-    fprintf( output, "\tEND\n" );
+    if (!OPT_REF(OPT_OFF_PreprocessOnly))
+        fprintf( output, "\tEND\n" );
 }
 
 
@@ -946,7 +1081,8 @@ void
 closefiles(void)
 {
     fclose(input);
-    fclose(output);
+    if (output != stdout)
+        fclose(output);
     if (OPT_REF(OPT_OFF_List))
         fclose(list);
 }

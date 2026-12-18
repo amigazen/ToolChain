@@ -870,3 +870,79 @@ Dropbear can build closer to C89 if post-quantum options are off.
 ---
 
 *This TODO list is a living document and should be updated as progress is made and new issues are discovered.*
+
+## Parked: command-line front ends (gcc style + SAS/C personality)
+
+Decided 2026-12-18, parked for later.  AC drops its PDC-style options and
+takes two syntaxes over one option table: gcc style (the default, for GNU
+make 4, ports and cross builds) and SAS/C style (`sc` personality, for
+SAS/C projects and smakefiles).  No separate proxy driver: a second
+process per compile costs memory and time on a real Amiga, and two tables
+drift apart.
+
+### Current state
+
+- `src/Cmain.c` parses the PDC options (see `AC -?`); `src/FrontEnd.c`
+  picks the front end from the argv[0] basename (`cc` selects
+  `src/ParseCc.c`, gcc style).  `FrontEnd.c` already has a placeholder
+  comment for an `sc` mode using ReadArgs.
+- `LINK`/`CCLIB`/`errorrexx` are SAS/C-like keywords inside the PDC parser.
+- The default output of `AC x.c` is `x.s` (gcc's default is to link).
+
+### Steps
+
+1. **One option table.**  Move every setting into a table of
+   `{gcc spelling, sc keyword, Options field, kind}` in a new
+   `src/Options.c`; both parsers only look entries up and set fields.
+2. **gcc style becomes the default parser** (`AC`, `cc`, `ac`).  Behaviour
+   as gcc: `-S` -> `.s`, `-c` -> `.o` (run A68k), neither -> link (A68k +
+   ALink); `-o`, `-D`, `-U`, `-I`, `-L`, `-l`, `-E`, `-g`, `-O0/-O/-O2/-Os`,
+   `-W...`/`-Werror`/`-Wno-...`, `-std=`, `-x c`, `-MD/-MF` (later).
+   Quiet by default; gcc-format diagnostics.
+3. **Mapping of the AC-specific options** (reuse bebbo's Amiga gcc names
+   where they exist, so Amiga gcc makefiles work unchanged):
+
+   | PDC today | gcc style | sc keyword |
+   |---|---|---|
+   | `-n` / default opt | `-O0`, `-O`, `-O2`, `-Os` | `OPT` / `NOOPT` |
+   | `.s` by default | `-S`; `-c`; link otherwise | `NOLINK` / `LINK` |
+   | `LINK` | default | `LINK` |
+   | `CCLIB` | `-mcrt=cclib` (bebbo `-mcrt=`) | `CCLIB` |
+   | `-cpu=680x0` | `-m680x0`, `-mcpu=680x0` | `CPU=680x0` |
+   | `-data=near` | `-fbaserel` (bebbo) | `DATA=NEAR` |
+   | `-code=far` | `-mcode=far` (new) | `CODE=FAR` |
+   | `-parms=register/both/stack`, `-rr/-rb/-rs` | `-mregparm=sasc`, `-mregparm=both` (new; *not* bebbo's `-mregparm`, different registers) | `PARMS=REGISTERS/BOTH/STACK` |
+   | `-math=inline/stub` | `-mmath=inline/stub` (new) | `MATH=IEEE` (+ AC extension) |
+   | `-S` (stack check) | `-fstack-check` | `STACKCHECK` |
+   | `-g` | `-g` | `DEBUG=` |
+   | `-a` | `-fverbose-asm` | - |
+   | `-b` | `-fbuiltin` / `-fno-builtin` | - |
+   | `-f a4/a5/a6` | `-mframe=a5` (new) | - |
+   | `-f gcc/sasc/pdc` | follows personality | follows personality |
+   | `-W column`, `-W commentnest` | `-fdiagnostics-show-column`, `-fcomment-nest` | `COMMENTNEST` |
+   | `errorrexx` | - | `ERRORREXX` |
+   | `-defer=KB` | `-finline-defer=KB` (new) | - |
+   | `-q` | default | - |
+   | `-l`, `-p`, `-r`, `-L`/`-s` stubs | drop (grep the tree first) | - |
+
+   Note the clash: PDC `-S` is stack checking, gcc `-S` is assembly only.
+4. **`sc` personality**: selected by argv[0] basename `sc` (a copy of AC;
+   AmigaOS soft links are unreliable) or a first word `AC SC ...`.  Parse
+   with ReadArgs (AmigaOS build; a small portable keyword parser on the
+   host), read `SCOPTIONS` from the current directory first as SAS/C does,
+   SAS/C-format messages (`file line: Error n: text`), ERRORREXX.  SAS/C
+   options that do not apply (GST, debugger formats, ...) warn and are
+   ignored.  Never read SCOPTIONS in gcc mode.
+5. **Remove the PDC parser** in the same change, with no compatibility
+   layer; for a release or two, a removed option prints a one-line hint
+   ("-cpu= is now -m68020").
+6. **Convert every caller in the same change** so the tree stays green:
+   `Makefile`, `src/Makefile`, `src/smakefile` if it calls AC,
+   `src/unittest/Makefile`, `../../../ma.lib/src/makefile.ac`, amitls /
+   amihttp / ssh `makefile.ac`, `scripts/*.py` (malib_test, cmath_test,
+   m68k_exec, bench_host, mbedtls_ac, fuzz_*), `src/Link.c` (AC LINK
+   internals), README and docs.
+7. **Tests**: a table-driven test that every gcc spelling and sc keyword
+   sets the same Options field; SCOPTIONS read; `-S`/`-c`/link outputs;
+   then the full regression (test, selfhost, test-aclib, test-link,
+   test-exec, bearssl, ndk, feature, malib) and an Amiga selfhost.

@@ -10,6 +10,4 @@ CD /StdLib
 Make collect
 CD /Misc
 Make collect
-CD /Math
-Make collect
 CD /

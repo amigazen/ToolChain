@@ -577,3 +577,84 @@ t_memcmp(long x, long y)
     got = __builtin_memcmp(p, q, (unsigned long) n);
     return got - want;
 }
+
+/* C99 sqrtf / fabsf (crt ac_ieeec.c): float in, float out */
+#include <math.h>
+
+long
+t_sqrtf(long x, long y)
+{
+    float           v, w;
+
+    v = (float) (x & 0xFFFFF);
+    w = -(float) (y & 0xFFFF) / 8.0f;
+    return (long) (sqrtf(v) * 1024.0f) + (long) (fabsf(w) * 8.0f) * 4096L;
+}
+
+/*
+ * C23 typeof / typeof_unqual and GCC __typeof__, plus the GCC keyword
+ * spellings (__inline__, __const__, __volatile__, __signed__,
+ * __restrict__, __extension__, __alignof__).
+ */
+static long ty_a;
+static const short ty_cs = 2;
+static char ty_s[2] = "A";
+static char *ty_p = ty_s;
+typeof(ty_a) ty_b = 4;
+__typeof__(ty_p) ty_q;
+typeof_unqual(ty_cs) ty_u;
+#define TY_SWAP(x, y) do { __typeof__(x) _t = (x); (x) = (y); (y) = _t; } while (0)
+
+static __inline__ long
+ty_twice(long v)
+{
+    return v * 2;
+}
+
+long
+t_typeof(long x, long y)
+{
+    typeof(ty_a + 1) s = x & 0xFF;
+    __typeof__(*ty_p) c = *ty_p;
+    typeof(ty_cs) k = 3;
+    typeof(long *) lp = &s;
+    __const__ long cl = 1;
+    __volatile__ long vl = 2;
+    __signed__ char sc = -1;
+    char * __restrict__ rp = ty_s;
+    short m = (short) y, n = 2;
+    typeof(ty_a) i;
+
+    ty_u = 7;
+    for (i = 0; i < 2; i++)
+        s += i;
+    TY_SWAP(m, n);
+    return sizeof(ty_b) * 100000 + sizeof(ty_q) * 10000 + sizeof(c) * 1000
+        + sizeof(k) * 100 + __alignof__(long) * 10 + sizeof(m)
+        + *lp + c + k + ty_u + cl + vl + sc + *rp + ty_twice(m) + n
+        + __extension__ 0;
+}
+
+/* GCC named variadic macros (args...), beside C99 __VA_ARGS__ */
+#define GV_CALL(f, a...)    f(a)
+#define GV_SUM(args...)     gv_sum3(args)
+#define GV_C99(f, ...)      f(__VA_ARGS__)
+
+static long
+gv_sum3(long a, long b, long c)
+{
+    return a * 100 + b * 10 + c;
+}
+
+static long
+gv_neg(long a)
+{
+    return -a;
+}
+
+long
+t_gccva(long x, long y)
+{
+    return GV_CALL(gv_sum3, x & 7, y & 7, 1) + GV_SUM(2, x & 3, y & 3)
+        + GV_C99(gv_neg, x & 15) + GV_CALL(gv_neg, 4);
+}

@@ -221,6 +221,386 @@ conv_unsigned( node, cmd )
     }
 }
 
+
+/*
+ * Conversions with no inline or mathieee form go through C helpers in
+ * crt/ac_ieeec.c (crt/ac_ieee.lib, both runtimes): 64-bit integers to and
+ * from double, and unsigned long to and from double (.Fl2d / .Fd2l are
+ * signed, so 2^31 and up would wrap).  The node becomes a call, built as
+ * Expr.c builds one; float goes through double.
+ */
+extern SYM     *gsearch();
+extern char    *xalloc();
+
+static void
+conv_call(node, name, argsize, retsize)
+    struct enode  **node;
+    char           *name;
+    int             argsize, retsize;
+{
+    SYM            *sp;
+    struct enode   *fn, *args;
+
+    if (node == NULL || *node == NULL)
+        return;
+    sp = gsearch(name);
+    if (sp == NULL) {
+        ++global_flag;
+        sp = (SYM *) xalloc(SZ_SYM);
+        sp->tp = &stdfunc;
+        sp->name = name;
+        sp->storage_class = sc_external;
+        insert(sp, &gsyms);
+        --global_flag;
+    }
+    sp->value.i = 1;            /* referenced: XREF it */
+    fn = makenode(en_nacon, sp->name, NULL);
+    fn->constflag = 1;
+    args = makenode(en_info, makenode(en_void, *node, NULL),
+                    makenode((*node)->nodetype, NULL, NULL));
+    *node = makenode(en_fcall, fn, args);
+    (*node)->size = retsize;
+    if (argsize > maxparmsize)
+        maxparmsize = argsize;
+}
+
+/* 64-bit or unsigned long integer -> double (8) or float (4) */
+static void
+int_to_real(node, tp, size)
+    struct enode  **node;
+    TYP            *tp;
+    int             size;
+{
+    if (tp->type == bt_longlong)
+        conv_call(node, "__ac_lltod", 8, 8);
+    else if (tp->type == bt_ulonglong)
+        conv_call(node, "__ac_ulltod", 8, 8);
+    else
+        conv_call(node, "__ac_ultod", 4, 8);
+    if (size == 4)
+        conv_signed(node, en_cdf);
+}
+
+/* double or float -> 64-bit or unsigned long integer type tp */
+static void
+real_to_int(node, tp, from)
+    struct enode  **node;
+    TYP            *tp, *from;
+{
+    if (from->type == bt_float)
+        conv_signed(node, en_cfd);
+    if (tp->type == bt_longlong)
+        conv_call(node, "__ac_dtoll", 8, 8);
+    else if (tp->type == bt_ulonglong)
+        conv_call(node, "__ac_dtoull", 8, 8);
+    else
+        conv_call(node, "__ac_dtoul", 8, 4);
+}
+
+#define IS_FP(t)    ((t)->type == bt_float || (t)->type == bt_double)
+#define IS_WIDE(t)  ((t)->type == bt_longlong || (t)->type == bt_ulonglong)
+
+/*
+ * C99 _Complex.  A complex value is a struct {T re; T im;} (Decl.c
+ * complex_type); every operation is a call of a crt/ac_complex.c helper
+ * on double _Complex values, converted back to float _Complex where the
+ * operands were all float.  The helpers return in registers (FC_CPLX).
+ */
+extern TYP     *complex_type();
+TYP            *asforcefit();
+extern long     floatlit();
+extern TYP     *deref();
+
+/* a struct-valued argument: en_m_ref(address, size), as parmlist makes */
+static struct enode *
+cplx_arg(node, tp)
+    struct enode   *node;
+    TYP            *tp;
+{
+    if (node->nodetype != en_m_ref)
+        node = makenode(en_m_ref, node,
+                        makenode(en_icon, (long) type_size(tp), NULL));
+    return node;
+}
+
+static struct enode *
+helper_call(name, args, nargs, argbytes, retsize, cplx)
+    char           *name;
+    struct enode  **args;
+    int             nargs, argbytes, retsize, cplx;
+{
+    SYM            *sp;
+    struct enode   *fn, *list, *marks, *call;
+    int             i;
+
+    sp = gsearch(name);
+    if (sp == NULL) {
+        ++global_flag;
+        sp = (SYM *) xalloc(SZ_SYM);
+        sp->tp = &stdfunc;
+        sp->name = name;
+        sp->storage_class = sc_external;
+        insert(sp, &gsyms);
+        --global_flag;
+    }
+    sp->value.i = 1;
+    fn = makenode(en_nacon, sp->name, NULL);
+    fn->constflag = 1;
+    list = NULL;
+    marks = NULL;
+    for (i = 0; i < nargs; i++) {       /* last argument first, as parmlist */
+        list = makenode(en_void, args[i], list);
+        marks = makenode(args[i]->nodetype, NULL, marks);
+    }
+    call = makenode(en_fcall, fn, makenode(en_info, list, marks));
+    call->size = retsize;
+    if (cplx)
+        call->signedflag = FC_CPLX;
+    if (argbytes > maxparmsize)
+        maxparmsize = argbytes;
+    return call;
+}
+
+static struct enode *
+dconst(v)
+    double          v;
+{
+    struct enode   *ep;
+
+    ep = makenode(en_labcon, floatlit(v), NULL);
+    deref(&ep, &stddouble);
+    return ep;
+}
+
+/* is tp a real or integer type a complex value can be made from */
+static int
+cplx_arith(tp)
+    TYP            *tp;
+{
+    switch (tp->type) {
+    case bt_char: case bt_uchar: case bt_short: case bt_ushort:
+    case bt_long: case bt_unsigned: case bt_ulong: case bt_enum:
+    case bt_bool: case bt_longlong: case bt_ulonglong:
+    case bt_float: case bt_double:
+        return 1;
+    }
+    return IS_CPLX(tp);
+}
+
+/*
+ * Convert *node from type 'from' to type 'to', one of them complex
+ * (C99 6.3.1.6, 6.3.1.7).  Returns to, or NULL on a mismatch.
+ */
+TYP            *
+cplx_conv(node, to, from)
+    struct enode  **node;
+    TYP            *to, *from;
+{
+    struct enode   *a[2];
+
+    if (node == NULL || *node == NULL)
+        return to;
+    if (!cplx_arith(to) || !cplx_arith(from)) {
+        error(ERR_MISMATCH, NULL);
+        return NULL;
+    }
+    if (IS_CPLX(to)) {
+        if (IS_CPLX(from)) {
+            if (to->cplx == from->cplx)
+                return to;
+            a[0] = cplx_arg(*node, from);
+            if (to->cplx == 2)
+                *node = helper_call("__ac_ftoz", a, 1, 8, 16, 1);
+            else
+                *node = helper_call("__ac_ztof", a, 1, 16, 8, 1);
+            return to;
+        }
+        if (from->type != bt_double)
+            asforcefit(NULL, &stddouble, node, from);
+        a[0] = *node;
+        a[1] = dconst(0.0);
+        *node = helper_call("__ac_zmake", a, 2, 16, 16, 1);
+        if (to->cplx == 1) {
+            a[0] = cplx_arg(*node, complex_type(2));
+            *node = helper_call("__ac_ztof", a, 1, 16, 8, 1);
+        }
+        return to;
+    }
+    /* complex -> real: the real part; -> _Bool: z != 0 */
+    if (from->cplx == 1)
+        cplx_conv(node, complex_type(2), from);
+    a[0] = cplx_arg(*node, complex_type(2));
+    if (to->type == bt_bool) {
+        *node = helper_call("__ac_ztest", a, 1, 16, 4, 0);
+        return to;
+    }
+    *node = helper_call("__ac_zre", a, 1, 16, 8, 0);
+    if (to->type != bt_double)
+        asforcefit(NULL, to, node, &stddouble);
+    return to;
+}
+
+/* the truth value of a complex expression (if (z), z && w, !z): z != 0 */
+void
+cplx_truth(node, tp)
+    struct enode  **node;
+    TYP            *tp;
+{
+    struct enode   *a[1];
+
+    if (tp->cplx == 1)
+        cplx_conv(node, complex_type(2), tp);
+    a[0] = cplx_arg(*node, complex_type(2));
+    *node = helper_call("__ac_ztest", a, 1, 16, 4, 0);
+}
+
+/* real kind for the result: 1 float, 2 double (C99 6.3.1.8) */
+static int
+cplx_kind(tp)
+    TYP            *tp;
+{
+    if (IS_CPLX(tp))
+        return tp->cplx;
+    return (tp->type == bt_double || tp->type == bt_longlong
+            || tp->type == bt_ulonglong) ? 2 : 1;
+}
+
+/*
+ * c ? a : b with a complex arm: convert both arms to the common
+ * complex type (C99 6.5.15) and return it.
+ */
+TYP            *
+cplx_cond(node1, tp1, node2, tp2)
+    struct enode  **node1, **node2;
+    TYP            *tp1, *tp2;
+{
+    TYP            *zt;
+    int             kind;
+
+    if (!cplx_arith(tp1) || !cplx_arith(tp2)) {
+        error(ERR_MISMATCH, NULL);
+        return tp1;
+    }
+    kind = cplx_kind(tp1);
+    if (cplx_kind(tp2) > kind)
+        kind = cplx_kind(tp2);
+    zt = complex_type(kind);
+    if (!IS_CPLX(tp1) || tp1->cplx != kind)
+        cplx_conv(node1, zt, tp1);
+    if (!IS_CPLX(tp2) || tp2->cplx != kind)
+        cplx_conv(node2, zt, tp2);
+    return zt;
+}
+
+/*
+ * z1 op z2 with at least one complex operand: op is '+', '-', '*', '/',
+ * '=' (==) or '!' (!=).  Returns the result type (int for == / !=).
+ */
+TYP            *
+cplx_binop(op, node1, tp1, node2, tp2)
+    int             op;
+    struct enode  **node1, **node2;
+    TYP            *tp1, *tp2;
+{
+    TYP            *zt;
+    struct enode   *a[2];
+    char           *name;
+    int             kind;
+
+    if (!cplx_arith(tp1) || !cplx_arith(tp2)) {
+        error(ERR_MISMATCH, NULL);
+        return tp1;
+    }
+    kind = cplx_kind(tp1);
+    if (cplx_kind(tp2) > kind)
+        kind = cplx_kind(tp2);
+    zt = complex_type(2);
+    if (cplx_conv(node1, zt, tp1) == NULL || cplx_conv(node2, zt, tp2) == NULL)
+        return tp1;
+    a[0] = cplx_arg(*node1, zt);
+    a[1] = cplx_arg(*node2, zt);
+    switch (op) {
+    case '+': name = "__ac_zadd"; break;
+    case '-': name = "__ac_zsub"; break;
+    case '*': name = "__ac_zmul"; break;
+    case '/': name = "__ac_zdiv"; break;
+    case '=':
+    case '!':
+        *node1 = helper_call("__ac_zeq", a, 2, 32, 4, 0);
+        if (op == '!')
+            *node1 = makenode(en_not, *node1, NULL);
+        return &stdint;
+    default:
+        error(ERR_MISMATCH, NULL);
+        return tp1;
+    }
+    *node1 = helper_call(name, a, 2, 32, 16, 1);
+    if (kind == 1) {
+        cplx_conv(node1, complex_type(1), zt);
+        return complex_type(1);
+    }
+    return zt;
+}
+
+/* -z */
+TYP            *
+cplx_neg(node, tp)
+    struct enode  **node;
+    TYP            *tp;
+{
+    TYP            *zt;
+    struct enode   *a[1];
+
+    zt = complex_type(2);
+    cplx_conv(node, zt, tp);
+    a[0] = cplx_arg(*node, zt);
+    *node = helper_call("__ac_zneg", a, 1, 16, 16, 1);
+    if (tp->cplx == 1)
+        cplx_conv(node, tp, zt);
+    return tp;
+}
+
+/* __builtin_creal / __builtin_cimag: a part of z, as a double */
+struct enode   *
+cplx_part(node, tp, imag)
+    struct enode   *node;
+    TYP            *tp;
+    int             imag;
+{
+    struct enode   *a[1];
+    TYP            *zt;
+
+    zt = complex_type(2);
+    if (!IS_CPLX(tp)) {
+        /* a real: its value, or 0 */
+        if (imag)
+            return dconst(0.0);
+        if (tp->type != bt_double)
+            asforcefit(NULL, &stddouble, &node, tp);
+        return node;
+    }
+    cplx_conv(&node, zt, tp);
+    a[0] = cplx_arg(node, zt);
+    return helper_call(imag ? "__ac_zim" : "__ac_zre", a, 1, 16, 8, 0);
+}
+
+/* __builtin_complex(re, im): a double _Complex from two reals */
+struct enode   *
+cplx_make(re, tpr, im, tpi)
+    struct enode   *re, *im;
+    TYP            *tpr, *tpi;
+{
+    struct enode   *a[2];
+
+    if (tpr->type != bt_double)
+        asforcefit(NULL, &stddouble, &re, tpr);
+    if (tpi->type != bt_double)
+        asforcefit(NULL, &stddouble, &im, tpi);
+    a[0] = re;
+    a[1] = im;
+    return helper_call("__ac_zmake", a, 2, 16, 16, 1);
+}
+
 /*
  * Widen a 32-bit-or-narrower integer (or pointer) node to 64 bits.
  * Narrow types first become a 32-bit long (en_cbl / en_cwl), then
@@ -376,6 +756,26 @@ asforcefit(node1, tp1, node2, tp2)
             || tp1->type == bt_unsigned)
         && type_size(tp1) == 4)
         return tp1;
+
+    /* C99 _Complex on either side */
+    if (IS_CPLX(tp1) || IS_CPLX(tp2)) {
+        if (IS_CPLX(tp1) && IS_CPLX(tp2) && tp1->cplx == tp2->cplx)
+            return tp1;
+        cplx_conv(node2, tp1, tp2);
+        return tp1;
+    }
+
+    /* 64-bit and unsigned long <-> floating point: helper calls */
+    if (IS_FP(tp1) && (IS_WIDE(tp2) || tp2->type == bt_unsigned
+                       || tp2->type == bt_ulong)) {
+        int_to_real(node2, tp2, tp1->type == bt_float ? 4 : 8);
+        return tp1;
+    }
+    if (IS_FP(tp2) && (IS_WIDE(tp1) || tp1->type == bt_unsigned
+                       || tp1->type == bt_ulong)) {
+        real_to_int(node2, tp1, tp2);
+        return tp1;
+    }
 
     /* node1 is NULL only for a cast (Expr.c); assignments store narrow. */
     if (node1 == NULL
@@ -609,7 +1009,7 @@ asforcefit(node1, tp1, node2, tp2)
 /*
  * Convert one operand of a mixed arithmetic expression to double (size 8)
  * or float (size 4).  Without this, double * int read the int's memory as
- * a double.  long long operands are left alone (no .Fll2d helper yet).
+ * a double.  64-bit and unsigned long operands go through C helpers.
  */
 static void
 to_real(node, tp, size)
@@ -637,9 +1037,13 @@ to_real(node, tp, size)
         break;
     case bt_uchar:
     case bt_ushort:
+        conv_unsigned(node, size == 8 ? en_cld : en_clf);
+        break;
     case bt_unsigned:
     case bt_ulong:
-        conv_unsigned(node, size == 8 ? en_cld : en_clf);
+    case bt_longlong:
+    case bt_ulonglong:
+        int_to_real(node, tp, size);
         break;
     }
 }

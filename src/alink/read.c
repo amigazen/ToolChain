@@ -100,7 +100,7 @@ static unsigned int symbol_hash(const unsigned char *name_ptr, unsigned int name
 }
 
 static struct Section *get_section(struct LinkerContext *ctx, unsigned long type,
-    const char *name)
+    const char *name, unsigned long memflags)
 {
     struct Section **head;
     struct Section *sec;
@@ -129,24 +129,28 @@ static struct Section *get_section(struct LinkerContext *ctx, unsigned long type
 
     n = (name && name[0]) ? name : "UNNAMED";
 
-    if (ctx->small_code && type == HUNK_CODE && *head) {
+    if (ctx->small_code && type == HUNK_CODE && *head && !memflags) {
         prev = (struct Section *)0;
-        for (sec = *head; sec; prev = sec, sec = sec->next)
-            ;
+        for (sec = *head; sec; sec = sec->next)
+            if (!sec->memflags)
+                prev = sec;
         if (prev)
             return prev;
     }
-    if (ctx->small_data && (type == HUNK_DATA || type == HUNK_BSS) && *head) {
+    if (ctx->small_data && (type == HUNK_DATA || type == HUNK_BSS) && *head
+        && !memflags) {
         prev = (struct Section *)0;
-        for (sec = *head; sec; prev = sec, sec = sec->next)
-            ;
+        for (sec = *head; sec; sec = sec->next)
+            if (!sec->memflags)
+                prev = sec;
         if (prev)
             return prev;
     }
 
     if (!ctx->frag_opt) {
         for (sec = *head; sec; sec = sec->next) {
-            if (sec->type == type && strcmp(sec->section_name, n) == 0)
+            if (sec->type == type && sec->memflags == memflags
+                && strcmp(sec->section_name, n) == 0)
                 return sec;
         }
     }
@@ -154,6 +158,7 @@ static struct Section *get_section(struct LinkerContext *ctx, unsigned long type
     sec = create_section_overlay(ctx, type, n, node);
     if (!sec)
         return (struct Section *)0;
+    sec->memflags = memflags;
     sec->section_id = (unsigned long)ctx->id_cnt++;
     return sec;
 }
@@ -521,9 +526,9 @@ static int add_unit_inner(struct LinkerContext *ctx, const unsigned char *data,
             *offset = (unsigned long)(blk - data);
             return 0;
         }
-        if (type & 0xC0000000UL) {
+        if ((type & 0xC0000000UL) == 0xC0000000UL) {
             alink_error_at(ctx, read_where(ctx, blk),
-                "%s with a CHIP/FAST memory flag is not supported (use the CHIP option)",
+                "%s with an extended memory type is not supported",
                 alink_hunk_type_name(type & 0x3FFFFFFFUL));
             return -1;
         }
@@ -534,7 +539,8 @@ static int add_unit_inner(struct LinkerContext *ctx, const unsigned char *data,
             return -1;
         }
 
-        sec = get_section(ctx, (type & 0xFFFF), ctx->sec_name);
+        sec = get_section(ctx, (type & 0xFFFF), ctx->sec_name,
+                          type & 0xC0000000UL);
         if (!sec) {
             alink_error(ctx, "out of memory");
             return -1;
@@ -802,6 +808,347 @@ static int load_file(struct LinkerContext *ctx, const char *path,
     return 0;
 }
 
+/*
+ * Indexed libraries (HUNK_LIB + HUNK_INDEX, as written by SAS/C's oml).
+ * HUNK_LIB holds the hunks of every unit back to back, without
+ * HUNK_UNIT/HUNK_NAME and without symbol definitions; HUNK_INDEX holds
+ * a string table, then for each unit its name, the offset of its first
+ * hunk and, per hunk, its name, references and definitions.  Rewrite
+ * the file as ordinary units, with the definitions as a HUNK_EXT block
+ * at the end of each hunk, so the normal reader handles the rest.
+ */
+#define LX_HUNK_RELRELOC32   1021
+#define LX_HUNK_ABSRELOC16   1022
+
+struct lx_out {
+    unsigned char  *buf;        /* NULL: only count */
+    unsigned long   pos;
+};
+
+static unsigned long lx_rd16(const unsigned char *p)
+{
+    return ((unsigned long) p[0] << 8) | p[1];
+}
+
+static void lx_put32(struct lx_out *x, unsigned long v)
+{
+    if (x->buf != NULL) {
+        x->buf[x->pos] = (unsigned char) (v >> 24);
+        x->buf[x->pos + 1] = (unsigned char) (v >> 16);
+        x->buf[x->pos + 2] = (unsigned char) (v >> 8);
+        x->buf[x->pos + 3] = (unsigned char) v;
+    }
+    x->pos += 4;
+}
+
+static void lx_copy(struct lx_out *x, const unsigned char *p, unsigned long n)
+{
+    if (x->buf != NULL)
+        memcpy(x->buf + x->pos, p, (size_t) n);
+    x->pos += n;
+}
+
+/* A name as a longword count (with type in the top byte) and padded text */
+static void lx_name(struct lx_out *x, unsigned long type, const char *s)
+{
+    unsigned long n, lw, k;
+
+    n = (unsigned long) strlen(s);
+    lw = (n + 3) / 4;
+    lx_put32(x, (type << 24) | lw);
+    if (x->buf != NULL)
+        for (k = 0; k < lw * 4; k++)
+            x->buf[x->pos + k] = (unsigned char) (k < n ? s[k] : 0);
+    x->pos += lw * 4;
+}
+
+/* Offset just past the hunk block at off, or 0 if it is bad or unknown */
+static unsigned long lx_skip_block(const unsigned char *d, unsigned long size,
+    unsigned long off)
+{
+    unsigned long type, n, t;
+
+#define LX_NEED(k) do { if (off + (k) > size) return 0; } while (0)
+    LX_NEED(4);
+    type = read_be32(d + off) & 0x3FFFFFFFUL;
+    off += 4;
+    switch (type) {
+    case HUNK_NAME:
+    case HUNK_DEBUG:
+        LX_NEED(4);
+        n = read_be32(d + off);
+        if (n > size / 4)
+            return 0;
+        off += 4 + n * 4;
+        break;
+    case HUNK_CODE:
+    case HUNK_DATA:
+    case HUNK_BSS:
+        LX_NEED(4);
+        n = read_be32(d + off);
+        off += 4;
+        if ((n & 0xC0000000UL) == 0xC0000000UL)
+            off += 4;
+        n &= 0x3FFFFFFFUL;
+        if (type != HUNK_BSS) {
+            if (n > size / 4)
+                return 0;
+            off += n * 4;
+        }
+        break;
+    case HUNK_RELOC32:
+    case HUNK_RELOC16:
+    case HUNK_RELOC8:
+    case HUNK_DREL32:
+    case HUNK_DREL16:
+    case HUNK_DREL8:
+    case LX_HUNK_RELRELOC32:
+    case LX_HUNK_ABSRELOC16:
+        for (;;) {
+            LX_NEED(4);
+            n = read_be32(d + off);
+            off += 4;
+            if (n == 0)
+                break;
+            if (n > size / 4)
+                return 0;
+            off += 4 + n * 4;
+        }
+        break;
+    case HUNK_RELOC32SHORT:
+        for (;;) {
+            LX_NEED(2);
+            n = lx_rd16(d + off);
+            off += 2;
+            if (n == 0)
+                break;
+            off += 2 + n * 2;
+        }
+        if (off & 2)
+            off += 2;
+        break;
+    case HUNK_EXT:
+    case HUNK_SYMBOL:
+        for (;;) {
+            LX_NEED(4);
+            t = read_be32(d + off);
+            off += 4;
+            if (t == 0)
+                break;
+            off += (t & 0xFFFFFFUL) * 4;
+            t >>= 24;
+            if (type == HUNK_SYMBOL || t < 128)
+                off += 4;               /* value */
+            else {
+                if (t == EXT_COMMON || t == EXT_RELCOMMON
+                    || (t >= 208 && t <= 210))
+                    off += 4;           /* common size */
+                LX_NEED(4);
+                n = read_be32(d + off);
+                if (n > size / 4)
+                    return 0;
+                off += 4 + n * 4;
+            }
+        }
+        break;
+    case HUNK_END:
+        break;
+    default:
+        return 0;
+    }
+#undef LX_NEED
+    return off <= size ? off : 0;
+}
+
+/* Name at offset o of the index string table, or NULL if out of range */
+static const char *lx_str(const unsigned char *tab, unsigned long tabsize,
+    unsigned long o)
+{
+    unsigned long k;
+
+    for (k = o; k < tabsize; k++)
+        if (tab[k] == 0)
+            return (const char *) tab + o;
+    return NULL;
+}
+
+/* Write a hunk's index definitions as HUNK_EXT entries; 0 on error */
+static int lx_defs(struct LinkerContext *ctx, const char *path,
+    const unsigned char *tab, unsigned long tabsize,
+    const unsigned char *defs, unsigned long ndef, struct lx_out *x)
+{
+    unsigned long k, val, type;
+    const char *name;
+
+    for (k = 0; k < ndef; k++) {
+        name = lx_str(tab, tabsize, lx_rd16(defs + k * 6));
+        if (name == NULL) {
+            alink_error(ctx, "%s: corrupt indexed library (HUNK_INDEX)", path);
+            return 0;
+        }
+        val = lx_rd16(defs + k * 6 + 2);
+        type = lx_rd16(defs + k * 6 + 4);
+        if ((type & 0xBF) == EXT_ABS) {
+            /* 24-bit absolute value: bits 16-23 in the type's high byte */
+            val |= (type & 0xFF00UL) << 8;
+            if (type & 0x40)
+                val |= 0xFF000000UL;
+            type = EXT_ABS;
+        }
+        else if (type != EXT_DEF) {
+            alink_error(ctx, "%s: symbol '%s' has unsupported index type %lu",
+                path, name, type);
+            return 0;
+        }
+        lx_name(x, type, name);
+        lx_put32(x, val);
+    }
+    return 1;
+}
+
+/*
+ * Convert one HUNK_LIB/HUNK_INDEX pair at off.  Returns the offset past
+ * the HUNK_INDEX, or 0 with an error reported.
+ */
+static unsigned long lx_convert(struct LinkerContext *ctx, const char *path,
+    const unsigned char *d, unsigned long size, unsigned long off,
+    struct lx_out *x)
+{
+    const unsigned char *lib, *ip, *iend, *tab, *defs;
+    unsigned long liblen, idxlen, tabsize, hoff, next, nh, h, nref, ndef;
+    unsigned long type;
+    int ext;
+    const char *name;
+
+    if (off + 8 > size)
+        goto bad;
+    liblen = read_be32(d + off + 4);
+    if (liblen > (size - off - 8) / 4)
+        goto bad;
+    liblen *= 4;
+    lib = d + off + 8;
+    off += 8 + liblen;
+    if (off + 8 > size || read_be32(d + off) != HUNK_INDEX) {
+        alink_error(ctx, "%s: HUNK_LIB is not followed by HUNK_INDEX", path);
+        return 0;
+    }
+    idxlen = read_be32(d + off + 4);
+    if (idxlen > (size - off - 8) / 4)
+        goto bad;
+    ip = d + off + 8;
+    iend = ip + idxlen * 4;
+    off += 8 + idxlen * 4;
+    if (ip + 2 > iend)
+        goto bad;
+    tabsize = lx_rd16(ip);
+    tab = ip + 2;
+    ip += 2 + tabsize;
+    if (ip > iend)
+        goto bad;
+    while (ip + 6 <= iend) {
+        name = lx_str(tab, tabsize, lx_rd16(ip));
+        hoff = lx_rd16(ip + 2) * 4;
+        nh = lx_rd16(ip + 4);
+        ip += 6;
+        if (name == NULL)
+            goto bad;
+        if (nh == 0)
+            continue;
+        lx_put32(x, HUNK_UNIT);
+        lx_name(x, 0, name);
+        for (h = 0; h < nh; h++) {
+            if (ip + 8 > iend)
+                goto bad;
+            name = lx_str(tab, tabsize, lx_rd16(ip));
+            nref = lx_rd16(ip + 6);
+            ip += 8 + nref * 2;
+            if (name == NULL || ip + 2 > iend)
+                goto bad;
+            ndef = lx_rd16(ip);
+            defs = ip + 2;
+            ip = defs + ndef * 6;
+            if (ip > iend)
+                goto bad;
+            if (name[0] != '\0') {
+                lx_put32(x, HUNK_NAME);
+                lx_name(x, 0, name);
+            }
+            /*
+             * Copy the hunk's blocks up to its HUNK_END.  The definitions
+             * join the hunk's HUNK_EXT (its references) if it has one, as
+             * a hunk may hold only one.
+             */
+            ext = 0;
+            for (;;) {
+                if (hoff + 4 > liblen)
+                    goto bad;
+                type = read_be32(lib + hoff) & 0x3FFFFFFFUL;
+                if (type == HUNK_END)
+                    break;
+                next = lx_skip_block(lib, liblen, hoff);
+                if (next == 0)
+                    goto bad;
+                if (type == HUNK_EXT && ndef > 0 && !ext) {
+                    lx_copy(x, lib + hoff, next - hoff - 4);  /* no end 0 */
+                    if (!lx_defs(ctx, path, tab, tabsize, defs, ndef, x))
+                        return 0;
+                    lx_put32(x, 0);
+                    ext = 1;
+                }
+                else
+                    lx_copy(x, lib + hoff, next - hoff);
+                hoff = next;
+            }
+            hoff += 4;
+            if (ndef > 0 && !ext) {
+                lx_put32(x, HUNK_EXT);
+                if (!lx_defs(ctx, path, tab, tabsize, defs, ndef, x))
+                    return 0;
+                lx_put32(x, 0);
+            }
+            lx_put32(x, HUNK_END);
+        }
+    }
+    return off;
+bad:
+    alink_error(ctx, "%s: corrupt indexed library (HUNK_LIB/HUNK_INDEX)", path);
+    return 0;
+}
+
+/* Rewrite an indexed library in *data as plain units (see above) */
+static int lx_expand(struct LinkerContext *ctx, const char *path,
+    unsigned char **data, unsigned long *size)
+{
+    struct lx_out x;
+    unsigned long off;
+    int pass;
+
+    x.buf = NULL;
+    for (pass = 0; pass < 2; pass++) {
+        x.pos = 0;
+        off = 0;
+        while (off + 4 <= *size) {
+            if (read_be32(*data + off) != HUNK_LIB) {
+                lx_copy(&x, *data + off, *size - off);  /* plain units */
+                break;
+            }
+            off = lx_convert(ctx, path, *data, *size, off, &x);
+            if (off == 0)
+                return -1;
+        }
+        if (pass == 0) {
+            x.buf = (unsigned char *) alink_alloc(ctx, x.pos > 0 ? x.pos : 4);
+            if (x.buf == NULL) {
+                alink_error(ctx, "out of memory reading '%s'", path);
+                return -1;
+            }
+        }
+    }
+    *data = x.buf;
+    *size = x.pos;
+    return 0;
+}
+
 /* Explain a file whose first longword is not an object/library header. */
 static void not_an_object(struct LinkerContext *ctx, const char *path,
     unsigned long type, unsigned long offset)
@@ -848,6 +1195,9 @@ int read_units(struct LinkerContext *ctx, char **paths, const int *node_indices,
         node = (node_indices != (const int *)0) ? node_indices[i] : -1;
 
         if (load_file(ctx, paths[i], &data, &size) != 0)
+            return -1;
+        if (size >= 4 && read_be32(data) == HUNK_LIB
+            && lx_expand(ctx, paths[i], &data, &size) != 0)
             return -1;
         /*
          * Keep our own copy of the name: with-file tokens are freed once

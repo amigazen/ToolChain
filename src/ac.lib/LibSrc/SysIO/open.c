@@ -87,6 +87,25 @@ int   mode;
 		return(-1);
 	}
 
+	/*
+	 * O_CREAT|O_TRUNC: use MODE_NEWFILE only.  The old Lock/DeleteFile
+	 * then MODE_OLDFILE/MODE_NEWFILE sequence could leave a 0-byte file
+	 * on disk when a later step failed and confused callers.
+	 */
+	if ((flags & (O_CREAT|O_TRUNC)) == (O_CREAT|O_TRUNC)
+	    && (flags & O_EXCL) == 0) {
+		fh = Open(path, MODE_NEWFILE);
+		if ( !fh ) {
+			errno = IoErr();
+			return(-1);
+		}
+		p[fd]._fileHandle = fh;
+		p[fd]._mode = flags;
+		if (flags & O_APPEND)
+			Seek(fh, 0L, OFFSET_END);
+		return(fd);
+	}
+
 	if (flags & O_TRUNC) {
 		if (fh = Lock(path, ACCESS_WRITE)) {
 			UnLock(fh);

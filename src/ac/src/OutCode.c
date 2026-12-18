@@ -47,7 +47,8 @@ enum e_gt {
 };
 
 enum e_sg {
-    noseg, codeseg, dataseg, bssseg, fdataseg, fbssseg
+    noseg, codeseg, dataseg, bssseg, fdataseg, fbssseg, cdataseg, cbssseg,
+    xdataseg, xbssseg
 };
 
 union double_int {
@@ -455,12 +456,61 @@ near_far_type(tp)
 {
     if (tp == NULL)
         return 0;
-    if (tp->mem_section == MEM_FAR || tp->mem_section == MEM_CHIP)
+    if (tp->mem_section == MEM_FAR || tp->mem_section == MEM_CHIP
+        || tp->mem_section == MEM_FAST)
         return 1;
     if (tp->btp != NULL && tp->type == bt_pointer && tp->val_flag
-        && (tp->btp->mem_section == MEM_FAR || tp->btp->mem_section == MEM_CHIP))
+        && (tp->btp->mem_section == MEM_FAR || tp->btp->mem_section == MEM_CHIP
+            || tp->btp->mem_section == MEM_FAST))
         return 1;           /* __far int a[4] */
     return 0;
+}
+
+/*
+ * The memory class of an object (or of the elements of an array):
+ * MEM_CHIP / MEM_FAST get hunks flagged for that memory, else 0.
+ */
+int
+memclass_type(tp)
+    TYP            *tp;
+{
+    int             m;
+
+    if (tp == NULL)
+        return 0;
+    m = tp->mem_section;
+    if (m != MEM_CHIP && m != MEM_FAST && tp->btp != NULL
+        && tp->type == bt_pointer && tp->val_flag)
+        m = tp->btp->mem_section;
+    return (m == MEM_CHIP || m == MEM_FAST) ? m : 0;
+}
+
+int
+chip_type(tp)
+    TYP            *tp;
+{
+    return memclass_type(tp) == MEM_CHIP;
+}
+
+/* __fast: SAS/C's fast-memory hunks (SECTION name,DATA,FAST) */
+void
+xdseg()
+{
+    if (curseg != xdataseg) {
+        nl();
+        fprintf( output, "\tSECTION\tfast_data,DATA,FAST\n" );
+        curseg = xdataseg;
+    }
+}
+
+void
+xbseg()
+{
+    if (curseg != xbssseg) {
+        nl();
+        fprintf( output, "\tSECTION\tfast_bss,BSS,FAST\n" );
+        curseg = xbssseg;
+    }
 }
 
 /* sp's storage goes in the __MERGED section and is addressed sym(A4) */
@@ -1592,6 +1642,31 @@ fdseg()
         nl();
         fprintf( output, "\tSECTION\tfar_data,DATA\n" );
         curseg = fdataseg;
+    }
+}
+
+/*
+ * __chip variables: SAS/C puts them in hunks flagged for chip memory
+ * (A68k SECTION name,DATA,CHIP), so the loader gives them chip RAM that
+ * the custom chips can reach (images, sprites, audio).
+ */
+void
+cdseg()
+{
+    if (curseg != cdataseg) {
+        nl();
+        fprintf( output, "\tSECTION\tchip_data,DATA,CHIP\n" );
+        curseg = cdataseg;
+    }
+}
+
+void
+cbseg()
+{
+    if (curseg != cbssseg) {
+        nl();
+        fprintf( output, "\tSECTION\tchip_bss,BSS,CHIP\n" );
+        curseg = cbssseg;
     }
 }
 

@@ -29,11 +29,11 @@ static FILE *currentStream;	/* Used by fprintf and printf */
 static char *bufptr;		/* Used by sprintf. */
 
 /*
- * This routine called by printf and fprintf to output one character.
+ * putch_fp — put one character on currentStream (fprintf/printf).
+ * Not named "output": that collides with applications' FILE *output / _output.
  */
-
 static int
-output(c)
+putch_fp(c)
 unsigned int c;
 {
 	return fputc(c, currentStream);
@@ -58,7 +58,7 @@ char *fmt;
 int  args;
 {
 	currentStream = fp;
-	return format(output, fmt, &args);
+	return format(putch_fp, fmt, &args);
 }
 
 int
@@ -67,7 +67,7 @@ char *fmt;
 int  args;
 {
 	currentStream = stdout;
-	return format(output, fmt, &args);
+	return format(putch_fp, fmt, &args);
 }
 
 int

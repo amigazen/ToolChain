@@ -59,7 +59,7 @@ struct ac_UserData {
 	char **_argv;
 };
 
-/* Exec / DOS (amiga.lib stubs; GetArgStr is crt/ac_lvos.s -- not in 1.x amiga.lib) */
+/* Exec / DOS (GetArgStr is crt/ac_lvos.s -- not in 1.x amiga.lib) */
 struct Library *OpenLibrary(char *name, unsigned long version);
 void CloseLibrary(struct Library *lib);
 struct Process *FindTask(char *name);
@@ -72,6 +72,24 @@ void Permit(void);
 void ReplyMsg(struct Message *msg);
 void WaitPort(struct MsgPort *port);
 struct Message *GetMsg(struct MsgPort *port);
+
+/*
+ * Called through the bases directly, so that programs need no amiga.lib
+ * (AC LINK -cclib links cc.o and cclib.lib only).
+ */
+extern struct Library *SysBase;
+extern struct Library *DOSBase;
+#pragma libcall SysBase Forbid 84 00
+#pragma libcall SysBase Permit 8a 00
+#pragma libcall SysBase FindTask 126 901
+#pragma libcall SysBase GetMsg 174 801
+#pragma libcall SysBase ReplyMsg 17a 901
+#pragma libcall SysBase WaitPort 180 801
+#pragma libcall SysBase CloseLibrary 19e 901
+#pragma libcall SysBase OpenLibrary 228 0902
+#pragma libcall DOSBase Write 30 32103
+#pragma libcall DOSBase Output 3c 00
+#pragma libcall DOSBase Exit 90 101
 
 /* cclib LVOs (crt/ac_lvos.s) */
 long SetupSTDIO(FILE **stdin_p, FILE **stdout_p, FILE **stderr_p,

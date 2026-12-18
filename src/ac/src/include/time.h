@@ -1,48 +1,67 @@
-#ifndef __AC_TIME_H
-#define __AC_TIME_H
 /*
- * Libraries and headers for PDC release 3.3 (C) 1989 Lionel Hummel.
- * PDC Software Distribution (C) 1989 Lionel Hummel and Paul Petersen.
+ * time.h - AC standard C header.
  *
- * This code is freely redistributable upon the conditions that this 
- * notice remains intact and that modified versions of this file not
- * be included as part of the PDC Software Distribution without the
- * express consent of the copyright holders.  No warrantee of any
- * kind is provided with this code.  For further information, contact:
- *
- *  PDC Software Distribution    Internet:                     BIX:
- *  P.O. Box 4006             or hummel@cs.uiuc.edu            lhummel
- *  Urbana, IL  61801-8801       petersen@uicsrd.csrd.uiuc.edu
+ * ac.lib: the ISO struct tm (int fields), clock() in 1/50 s ticks.
+ * cclib (-cclib): its struct tm from <libraries/cclib.h>, clock() in
+ * seconds.  time_t counts seconds from 1970 in both.
  */
+#ifndef TIME_H
+#define TIME_H 1
 
-/* time.h - standard C time functions and definitions */
+#include <stddef.h>
 
-#define CLK_TCK 50  
+#ifndef __TIME_T
+#define __TIME_T 1
 typedef long time_t;
+#endif
+#ifndef __CLOCK_T
+#define __CLOCK_T 1
 typedef long clock_t;
+#endif
 
+#ifdef __CCLIB__
+#define CLOCKS_PER_SEC  1
+#define CLK_TCK         1
+#ifndef PROTO_CCLIB_H
+#include <proto/cclib.h>
+#endif
+#else
+#define CLOCKS_PER_SEC  50
+#define CLK_TCK         50
+
+#ifndef CCLIB_TM_TYPE
+#define CCLIB_TM_TYPE 1
 struct tm {
-    int tm_sec;   /* seconds; range 0..59 */
-    int tm_min;   /* minutes; range 0..59 */
-    int tm_hour;  /* hours since midnight; range 0..23 */
-    int tm_mday;  /* day of month; range 1..31 */
-    int tm_mon;   /* month; range 0..11 */
-    int tm_year;  /* year; with 0==1900 */
-    int tm_wday;  /* day of week; range Sun=0..6 */
-    int tm_yday;  /* day of year; range 0..365 */
-    int tm_isdst; /* nonzero implies daylight savings */
+    int tm_sec;     /* 0..60 */
+    int tm_min;     /* 0..59 */
+    int tm_hour;    /* 0..23 */
+    int tm_mday;    /* 1..31 */
+    int tm_mon;     /* 0..11 */
+    int tm_year;    /* years since 1900 */
+    int tm_wday;    /* 0..6, Sunday 0 */
+    int tm_yday;    /* 0..365 */
+    int tm_isdst;
 };
+#endif
+#ifndef CCLIB_TIMESPEC_TYPE
+#define CCLIB_TIMESPEC_TYPE 1
+struct timespec {
+    time_t tv_sec;
+    long tv_nsec;
+};
+#endif
+#define TIME_UTC 1
 
-extern clock_t    clock();
-extern time_t     time();
-extern char      *asctime();
-extern char      *ctime();
-extern struct tm *gmtime();
-extern struct tm *localtime();
-extern time_t     mktime();
-extern double     difftime();
+clock_t clock(void);
+time_t time(time_t *t);
+double difftime(time_t t1, time_t t0);
+time_t mktime(struct tm *tm);
+struct tm *gmtime(const time_t *t);
+struct tm *localtime(const time_t *t);
+char *asctime(const struct tm *tm);
+char *ctime(const time_t *t);
+size_t strftime(char *s, size_t max, const char *fmt, const struct tm *tm);
+int timespec_get(struct timespec *ts, int base);
+#endif /* __CCLIB__ */
 
-extern double     jday();
-extern int        dayofw();
-
-#endif /* __AC_TIME_H */
+#endif /* TIME_H */

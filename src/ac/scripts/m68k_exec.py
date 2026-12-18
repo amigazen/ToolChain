@@ -325,6 +325,19 @@ TESTS['exec_string.c'] = {
 }
 
 
+def _heap_ref(x, y):
+    """exec_heap.c t_heap: two AllocVec, fill, free; AvailMem shrinks by 64."""
+    h = 0
+    for i in range(8):
+        h = s32(h * 31 + ((x + i) & 0xFF))
+    return s32(h + 64)  # 32+8 user + 4 canaries/sizes each = 44+20
+
+
+TESTS['exec_heap.c'] = {
+    't_heap': (['i', 'i'], 'i', _heap_ref),
+}
+
+
 TESTS['exec_long32.c'] = {
     't_kdiv7': (['i'], 'i', lambda a: c32div(a, 7)),
     't_kmod7': (['i'], 'i', lambda a: s32(cmod(a, 7))),
@@ -489,6 +502,8 @@ TESTS['exec_asmreg.c'] = {
                   lambda x, y: s32(_as3(x + 1, x * y, y + 2) + _as3(y + 2, x - y, x + 1)
                                    + (x + 1) + (y + 2) * 3 + (x * y) * 5 + (x - y) * 7
                                    + ((x + 1) ^ (y + 2)) * 11)),
+    # as_open(&lib): A6 library pointer used as base->open and return base
+    't_as_open': (['i', 'i'], 'i', lambda x, y: s32(s16(s16(x) + 1))),
 }
 
 def _st_loop(n, k):
@@ -1113,6 +1128,11 @@ def crt_objects():
     # atexit/exit stand-ins (the real ones are in ac_crt.c)
     s = os.path.join(ROOT, 'src', 'unittest', 'exec', 'exec_support.s')
     o = os.path.join(OUT, 'exec_support.o')
+    run([os.path.join(TOOLS, 'A68k'), '-q0', '-o' + o, s])
+    objs.append(o)
+    # m68krun AllocVec/FreeVec trampolines (separate from memcpy)
+    s = os.path.join(ROOT, 'src', 'unittest', 'exec', 'emu_alloc.s')
+    o = os.path.join(OUT, 'emu_alloc.o')
     run([os.path.join(TOOLS, 'A68k'), '-q0', '-o' + o, s])
     objs.append(o)
     lib = os.path.join(OUT, 'ac_ieee.lib')

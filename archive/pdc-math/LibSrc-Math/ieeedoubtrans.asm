@@ -38,17 +38,16 @@ bias	SET	bias-6
 	libref	IEEEDPAcos
 	libref	IEEEDPLog10
 
-	XREF	_Alert
-	XREF	_exit
-	XREF	_OpenLibrary
+	XREF	_SysBase
+	XREF	_MathIeeeDoubTransBase
 
-	XDEF	_MathIeeeDoubTransBase
-
+*------------------------------------------------------------------
+* Base lives in the CRT (or a single app object).  Do not XDEF it here
+* or .FDTopen updates a private copy while _log reads another (null A6).
 *------------------------------------------------------------------
 
 	SECTION	2,DATA
 
-_MathIeeeDoubTransBase dc.l 0
 MATHName	dc.b    'mathieeedoubtrans.library',0
 
 	SECTION	1,CODE
@@ -58,22 +57,16 @@ MATHName	dc.b    'mathieeedoubtrans.library',0
 *------------------------------------------------------------------
 
 .FDTopen:
-	movem.l D0-D1/A0-A1,-(A7)	; save temporary registers
-	pea	0			; any version will do....
-	pea     MATHName		; Load the name of library
-	jsr	_OpenLibrary		; Open the library
-	addq	#8,A7
-	move.l  D0,_MathIeeeDoubTransBase ; Save the return code
-	bne.s   1$			; If non-zero then OK
-
-	pea	0			; Parameter for Alert.
-	pea	AG_OpenLib!AO_MathLib	; Signal an error
-	jsr	_Alert
-	addq	#8,A7
-	pea     100			;     push return code
-	jsr     _exit			;     and exit
-1$:
-	movem.l (A7)+,D0-D1/A0-A1	 ; restore temporaries
+	movem.l D0-D1/A0-A1/A6,-(A7)
+	tst.l	_MathIeeeDoubTransBase
+	bne.s	fdt_have
+	move.l	_SysBase,A6
+	lea	MATHName,A1
+	moveq	#0,D0
+	jsr	-552(A6)
+	move.l	D0,_MathIeeeDoubTransBase
+fdt_have:
+	movem.l (A7)+,D0-D1/A0-A1/A6
 	rts
 
 *------------------------------------------------------------------

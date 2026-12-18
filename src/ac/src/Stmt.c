@@ -42,6 +42,25 @@
 #include        "Cglbdec.h"
 
 extern char    *in_line;
+extern TYP     *asforcefit();
+extern void     cplx_truth();
+extern TYP      stdint;
+extern TYP     *expression();
+
+/* a controlling expression: a complex one tests z != 0 */
+static TYP     *
+cond_expr(node)
+    struct enode  **node;
+{
+    TYP            *tp;
+
+    tp = expression(node);
+    if (IS_CPLX(tp)) {
+        cplx_truth(node, tp);
+        tp = &stdint;
+    }
+    return tp;
+}
 extern char     infile[];
 extern int      in_line_used;
 
@@ -158,7 +177,7 @@ whilestmt()
         error(ERR_EXPREXPECT, NULL);
     else {
         getsym();
-        if (expression(&(snp->exp)) == NULL)
+        if (cond_expr(&(snp->exp)) == NULL)
             error(ERR_EXPREXPECT, NULL);
         needpunc(closepa);
         snp->s1 = statement();
@@ -299,7 +318,7 @@ dostmt()
             error(ERR_EXPREXPECT, NULL);
         else {
             getsym();
-            if (expression(&(snp->exp)) == NULL)
+            if (cond_expr(&(snp->exp)) == NULL)
                 error(ERR_EXPREXPECT, NULL);
             needpunc(closepa);
         }
@@ -367,7 +386,7 @@ forstmt()
     }
 
     snp->stype = st_for;
-    if (expression(&(snp->exp)) == NULL)
+    if (cond_expr(&(snp->exp)) == NULL)
         snp->exp = NULL;
     needpunc(semicolon);
     if (expression(&(snp->s2)) == NULL)
@@ -419,7 +438,7 @@ ifstmt()
         error(ERR_EXPREXPECT, NULL);
     else {
         getsym();
-        if (expression(&(snp->exp)) == NULL)
+        if (cond_expr(&(snp->exp)) == NULL)
             error(ERR_EXPREXPECT, NULL);
         needpunc(closepa);
         snp->s1 = statement();
@@ -608,6 +627,26 @@ retstmt()
     tp = expression(&(snp->exp));
     if (tp != NULL)
         func_ret_value = 1;     /* D0/D1 live at rts (PeepGen) */
+
+    /* to or from C99 _Complex: converted as by assignment */
+    if (tp != NULL && (IS_CPLX(tp) || IS_CPLX(lastfunc->tp->btp))
+        && !(IS_CPLX(tp) && IS_CPLX(lastfunc->tp->btp)
+             && tp->cplx == lastfunc->tp->btp->cplx)) {
+        asforcefit(NULL, lastfunc->tp->btp, &(snp->exp), tp);
+        tp = NULL;
+    }
+
+    /* 64-bit / unsigned long <-> floating point: Force.c helper calls */
+    if (tp != NULL && tp->type != ftype
+        && (((tp->type == bt_float || tp->type == bt_double)
+             && (ftype == bt_longlong || ftype == bt_ulonglong
+                 || ftype == bt_unsigned || ftype == bt_ulong))
+            || ((ftype == bt_float || ftype == bt_double)
+                && (tp->type == bt_longlong || tp->type == bt_ulonglong
+                    || tp->type == bt_unsigned || tp->type == bt_ulong)))) {
+        asforcefit(NULL, lastfunc->tp->btp, &(snp->exp), tp);
+        tp = NULL;
+    }
 
     if (tp != NULL) {
         switch (tp->type) {

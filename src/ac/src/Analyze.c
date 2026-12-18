@@ -61,10 +61,40 @@ extern char    *xalloc();
 extern int      lvo_a6_saved;
 extern char    *pragma_base_of();
 static int      scan_libcall;
-extern int      fn_saveds_near();   /* GenStmt.c: -data=near __saveds */
+extern int      fn_saveds_near();
+extern int      fn_asm_direct();   /* GenStmt.c: -data=near __saveds */
 extern void     gen_load_a4();
 
 static struct cse *olist;   /* list of optimizable expressions */
+
+/*
+ * True when ep is the frame slot of an __asm register __dN/__aN
+ * parameter.  Those already live in a register on entry: using the name
+ * as a value (return base) is not "&local", so voidauto must not drop
+ * the lvalue CSE that keeps the arrival register.  Not for the automatic
+ * register arguments of __regargs and static functions: there &param is
+ * a real address, and the parameter must then live in its frame slot
+ * (strtol's conv(..., base, ...) passed &base to a helper while base
+ * stayed in D2 and the slot was never written).
+ */
+static int
+ra_is_reg_param_autocon(ep)
+    struct enode   *ep;
+{
+    SYM            *sp;
+    int             r;
+
+    if (ep == NULL || ep->nodetype != en_autocon || lastfunc == NULL
+        || lastfunc->tp == NULL || !fn_has_regparms(lastfunc)
+        || !fn_asm_direct(lastfunc))
+        return 0;
+    for (sp = lastfunc->tp->lst.head; sp != NULL; sp = sp->next) {
+        r = fn_param_reg(lastfunc, sp);
+        if (r >= 0 && sp->value.i == ep->v.i)
+            return 1;
+    }
+    return 0;
+}
 
 int
 equalnode(register struct enode *node1, register struct enode *node2)
@@ -224,6 +254,16 @@ scanexpr(struct enode *node, int duse)
         enternode(node, duse);
         break;
     case en_autocon:
+        /*
+         * Stack auto: using the name as a value is like &x, so void the
+         * lvalue CSE (cannot keep x in a register).  Register parameters
+         * are different: base and base->field are the same arrival
+         * register.  voidauto there dropped an __asm A6 library pointer
+         * used as both base->field and return base, and the body then
+         * used A0 (AmiTLS OpenLib).
+         */
+        if (ra_is_reg_param_autocon(node))
+            break;
         if ((csp = voidauto(node)) != NULL) {
             csp1 = enternode(node, duse);
             csp1->uses = (csp1->duses += csp->uses);
