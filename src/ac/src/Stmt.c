@@ -711,7 +711,7 @@ struct snode   *
 switchstmt()
 {
     struct snode   *snp;
-    struct snode   *head, *tail;
+    struct snode   *head, *tail, *pre, *pretail;
     TYP            *tp;
     int             o_ll, o_ps, o_ns, o_in, o_far;
     long            o_hp, o_hn;
@@ -761,6 +761,25 @@ switchstmt()
             lc2_auto = lc_auto;
         autohead = autotail = NULL;
     }
+    /*
+     * Statements before the first case/default (C allows them; they are
+     * reached only through their own labels): switch (x) { L: ...; case 1:
+     */
+    pre = pretail = NULL;
+    while (lastst != end && lastst != eof
+           && lastst != kw_case && lastst != kw_default) {
+        struct snode   *s;
+
+        sw_direct = 1;
+        if ((s = statement()) == NULL)
+            continue;
+        if (pre == NULL)
+            pre = pretail = s;
+        else
+            pretail->next = s;
+        while (pretail->next != NULL)
+            pretail = pretail->next;
+    }
     while (lastst != end && lastst != eof) {
         struct snode   *cs;
 
@@ -777,6 +796,35 @@ switchstmt()
             tail = tail->next;
     }
     getsym();
+    if (pre != NULL) {
+        struct snode   *go, *lb;
+
+        if (head != NULL) {
+            /* first case: goto Lskip; pre...; Lskip: its own body */
+            go = makesnode(st_goto);
+            lb = makesnode(st_label);
+            go->label = lb->label = (long *) nextlabel++;
+            go->next = pre;
+            pretail->next = lb;
+            lb->next = head->s1;
+            head->s1 = go;
+        } else if (sw_extra != NULL) {
+            /* only nested cases: after the last one's goto, as above */
+            for (tail = sw_extra; tail->next != NULL; tail = tail->next)
+                ;
+            tail->s1->next = pre;
+        } else {
+            /* no case at all: a default that skips them */
+            head = makesnode(st_case);
+            head->s2 = (struct snode *) 1;
+            go = makesnode(st_goto);
+            lb = makesnode(st_label);
+            go->label = lb->label = (long *) nextlabel++;
+            go->next = pre;
+            pretail->next = lb;
+            head->s1 = go;
+        }
+    }
     if (sw_extra != NULL) {
         for (tail = sw_extra; tail->next != NULL; tail = tail->next)
             ;

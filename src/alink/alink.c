@@ -1070,7 +1070,17 @@ int alink_link(struct LinkerContext *ctx, int argc, char **argv)
                 return 1;
             }
             if (atf) {
-                while (fgets(buf, (int)sizeof(buf), atf) && ninputs < cap && room_for_line(ctx, &to_free, &to_free_cap, n_to_free)) {
+                while (fgets(buf, (int)sizeof(buf), atf) && room_for_line(ctx, &to_free, &to_free_cap, n_to_free)) {
+                    if (ninputs >= cap) {
+                        /* inputs[] grows as for a FROM list (was: stop at 64) */
+                        new_inp = (char **)realloc(inputs, (size_t)(cap * 2 + 1) * sizeof(char *));
+                        if (!new_inp) {
+                            alink_error(ctx, "out of memory");
+                            break;
+                        }
+                        inputs = new_inp;
+                        cap *= 2;
+                    }
                     p = buf;
                     while (*p == ' ' || *p == '\t')
                         p++;

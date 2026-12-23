@@ -39,6 +39,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The PDC `Math.lib` is retired (moved to `archive/pdc-math`); ma.lib and `crt/ac_ieee.lib` replace it
 
 ### Fixed
+- **Statements and labels before the first `case`** of a switch (`switch (x) { L: ...; case 1: ...}`) gave "No case" errors. C allows them: they are now compiled, reached only through their labels, and fall through into the first case (`switch_prefix` probe)
+- **ALink**: a response file (`@file`) named inside a WITH file stopped after 64 input files with no error; the input list now grows
 - **A test of a register parameter used another register's flags** - In a static function that calls nothing, `if (!g)` on a parameter arriving in D0 or D1 could lose its `tst`, so the branch followed the flags of the instruction before (FFmpeg aac encoder, `ff_pns_bits`; probe `param_flags.c`)
 - **`float` parameters were `double` in the function's body** - `&x` pointed at a `double`, `sizeof(x)` was 8, arithmetic used the double library calls, and an argument kept more than `float` precision (`sinf((i + 0.5) * k)`). The body now has a `float` local; the calling convention is unchanged (probe `float_params.c`)
 - **`*=`, `/=` and `%=` on a `char` or `short` in memory** computed the result and did not store it (FFmpeg `block[0] *= scale`)
