@@ -534,7 +534,8 @@ checkcases(head)
     while (top != NULL) {
         cur = top->next;
         while (cur != NULL) {
-            if ((!(cur->s1 || cur->s2) && cur->label == top->label)
+            /* s2 marks default; s1 is the body, which does not matter */
+            if ((!cur->s2 && !top->s2 && cur->label == top->label)
                 || (cur->s2 && top->s2)) {
 #if AC_DEBUG
                 fprintf(AC_DIAG_STREAM, " duplicate case label %d\n", cur->label);
@@ -1022,10 +1023,13 @@ statement()
  */
 {
     struct snode   *snp, *snc, *ptr;
-    int             valid, has_label;
+    int             valid, has_label, is_block;
 
     if (lastst == eof)
         return (NULL);
+
+    /* `{ L: ; }` is complete; only a bare label takes the next statement. */
+    is_block = (lastst == begin);
 
     if ((snp = statement2()) == NULL)
         return (NULL);
@@ -1047,7 +1051,7 @@ statement()
         }
     }
 
-    if (!valid && has_label) {
+    if (!valid && has_label && !is_block) {
         snc = statement();
         snp = joinsnode(snp, snc);
     }

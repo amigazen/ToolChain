@@ -82,6 +82,7 @@ CSOURCES = \
 	GetSym.c \
 	Init.c \
 	IntExpr.c \
+	Link.c \
 	List.c \
 	MemMgt.c \
 	Optimize.c \
@@ -103,7 +104,7 @@ AMIGA_OBJECTS = $(CSOURCES:%.c=$(AMIGA_OBJDIR)/%.o)
 BOOT_ASM = $(CSOURCES:%.c=$(BOOTDIR)/%.s)
 BOOT_ASM_GEN2 = $(CSOURCES:%.c=$(BOOTDIR)/gen2/%.s)
 
-.PHONY: all mac amiga clean test test-exec host-tools check-ascii test-demo test-unittest test-demo-suite test-feature bootstrap bootstrap-report bootstrap-self selfhost check-bootstrap check-selfhost validate-asm validate-selfhost test-bearssl test-ndk
+.PHONY: all mac amiga clean test test-exec test-aclib test-malib malib aclib dist cclib-lib cclib-stubs test-link amiga-exec host-tools check-ascii test-demo test-unittest test-demo-suite test-feature bootstrap bootstrap-report bootstrap-self selfhost check-bootstrap check-selfhost validate-asm validate-selfhost test-bearssl test-ndk
 
 all: mac
 
@@ -130,6 +131,15 @@ AC_HEADERS = $(wildcard $(SRCDIR)/*.h)
 $(OBJDIR)/%.o: $(SRCDIR)/%.c $(AC_HEADERS) | $(OBJDIR)
 	$(HOST_CC) $(HOST_CFLAGS) -c -o $@ $<
 
+# AC LINK on the host: default tools and libraries (env AC_A68K, AC_ALINK,
+# AC_LIBDIR override them at run time).
+DIST_DIR     = $(OBJDIR)/dist/AC
+LINK_DEFS    = -DAC_DEF_LIBDIR=\"$(abspath $(DIST_DIR)/lib)/\" \
+               -DAC_DEF_A68K=\"$(abspath $(OBJDIR)/host-tools/A68k)\" \
+               -DAC_DEF_ALINK=\"$(abspath $(OBJDIR)/host-tools/alink)\"
+$(OBJDIR)/Link.o: $(SRCDIR)/Link.c $(AC_HEADERS) | $(OBJDIR)
+	$(HOST_CC) $(HOST_CFLAGS) $(LINK_DEFS) -c -o $@ $<
+
 $(AMIGA_OBJDIR)/%.o: $(SRCDIR)/%.c | $(AMIGA_OBJDIR)
 	$(AMIGA_CC) $(AMIGA_CFLAGS) -c -o $@ $<
 
@@ -148,7 +158,8 @@ host-tools: $(HOST_TOOLS)/A68k $(HOST_TOOLS)/m68krun $(HOST_TOOLS)/alink
 
 $(HOST_TOOLS)/A68k $(HOST_TOOLS)/m68krun $(HOST_TOOLS)/alink: \
 		scripts/build_host_tools.sh tools/m68krun/m68krun.c \
-		tools/m68krun/m68krun_conf.h $(wildcard $(ALINK_SRC)/*.c $(ALINK_SRC)/*.h)
+		tools/m68krun/m68krun_conf.h $(wildcard $(ALINK_SRC)/*.c $(ALINK_SRC)/*.h) \
+		$(wildcard $(A68K_SRC)/*.c $(A68K_SRC)/*.h)
 	sh scripts/build_host_tools.sh $(HOST_TOOLS) $(A68K_SRC) $(MUSASHI_DIR) $(HOST_CC) $(abspath $(ALINK_SRC))
 
 # The second pair links each test with alink (ADDSYM) and runs the load
@@ -159,12 +170,160 @@ test-exec: mac host-tools
 	python3 scripts/m68k_exec.py --cpu 68000 --link
 	python3 scripts/m68k_exec.py --cpu 68020 --link
 	python3 scripts/m68k_exec.py --cpu 68000 --file exec_float.c -- -math=stub
+	python3 scripts/m68k_exec.py --cpu 68040 -- -math=68881
+	python3 scripts/m68k_exec.py --cpu 68040 --link -- -math=68881
 	python3 scripts/m68k_exec.py --cpu 68000 --link -- -data=near
 	python3 scripts/m68k_exec.py --cpu 68020 --link -- -data=near
+
+# ac.lib: AC's own small static C library (src/aclib) plus the compiler
+# helpers in src/crt, built by this AC and the host A68k.  A hunk library
+# is its units joined end to end; c.o is the program start-up.
+ACLIB_DIR    = $(OBJDIR)/aclib
+ACLIB_C      = $(filter-out $(SRCDIR)/aclib/aclib.h,$(wildcard $(SRCDIR)/aclib/*.c))
+ACLIB_S      = $(SRCDIR)/aclib/memfast.s $(SRCDIR)/aclib/setjmp.s
+ACLIB_CRT_S  = ac_ieeedb ac_ieeesb ac_ieeedt ac_ieeefd ac_string ac_lmath \
+               ac_llmath ac_cswitch
+ACLIB_OBJS   = $(ACLIB_C:$(SRCDIR)/aclib/%.c=$(ACLIB_DIR)/%.o) \
+               $(ACLIB_S:$(SRCDIR)/aclib/%.s=$(ACLIB_DIR)/%.o) \
+               $(ACLIB_CRT_S:%=$(ACLIB_DIR)/%.o) $(ACLIB_DIR)/ac_ieeec.o \
+               $(ACLIB_DIR)/ac_complex.o
+ACLIB_HDRS   = $(SRCDIR)/aclib/aclib.h $(wildcard $(INCDIR)/*.h)
+A68K_HOST    = $(HOST_TOOLS)/A68k
+
+aclib: $(ACLIB_DIR)/ac.lib $(ACLIB_DIR)/c.o
+
+$(ACLIB_DIR)/ac.lib: $(ACLIB_OBJS)
+	cat $(ACLIB_OBJS) > $@
+
+ACLIB_C_OBJS = $(ACLIB_C:$(SRCDIR)/aclib/%.c=$(ACLIB_DIR)/%.o)
+ACLIB_S_OBJS = $(ACLIB_S:$(SRCDIR)/aclib/%.s=$(ACLIB_DIR)/%.o)
+ACLIB_CRT_OBJS = $(ACLIB_CRT_S:%=$(ACLIB_DIR)/%.o)
+
+$(ACLIB_C_OBJS): $(ACLIB_DIR)/%.o: $(SRCDIR)/aclib/%.c $(ACLIB_HDRS) $(BINDIR)/AC | host-tools
+	@mkdir -p $(ACLIB_DIR)
+	$(BINDIR)/AC -q -I$(INCDIR) -o $(ACLIB_DIR)/$*.s $<
+	$(A68K_HOST) -q -o$@ $(ACLIB_DIR)/$*.s
+
+$(ACLIB_S_OBJS) $(ACLIB_DIR)/c.o: $(ACLIB_DIR)/%.o: $(SRCDIR)/aclib/%.s | host-tools
+	@mkdir -p $(ACLIB_DIR)
+	$(A68K_HOST) -q -o$@ $<
+
+$(ACLIB_DIR)/ac_ieeec.o $(ACLIB_DIR)/ac_complex.o: $(ACLIB_DIR)/%.o: $(SRCDIR)/crt/%.c $(BINDIR)/AC | host-tools
+	@mkdir -p $(ACLIB_DIR)
+	$(BINDIR)/AC -q -I$(INCDIR) -o $(ACLIB_DIR)/$*.s $<
+	$(A68K_HOST) -q -o$@ $(ACLIB_DIR)/$*.s
+
+$(ACLIB_CRT_OBJS): $(ACLIB_DIR)/%.o: $(SRCDIR)/crt/%.s | host-tools
+	@mkdir -p $(ACLIB_DIR)
+	$(A68K_HOST) -q -o$@ $<
+
+# --- Distribution: build/dist/AC, copied to the Amiga and assigned AC: ---
+#   AC:C/        AC, A68k, ALink (Path AC:C ADD in S:SDK-Startup)
+#   AC:lib/      c.o + ac.lib (default runtime), cc.o + cclib.lib (-cclib),
+#                (ma.lib, when one alink reads: SAS/C's is an indexed
+#                HUNK_LIB library, which alink does not read yet)
+#   AC:Include/  the standard C headers, and cclib.library's own headers
+# cclib.lib: the cclib CRT, its stack stubs (cclibstubs/, generated from
+# cclib_lib.sfd by Host/scripts/sfd2stubs.py) and the compiler helpers.
+TCC_ROOT     = ../..
+CCLIB_SDK    = $(TCC_ROOT)/SDK/cclib.library/SDK
+AMIGA_BIN    = $(TCC_ROOT)/SDK/C
+CCLIB_DIR    = $(OBJDIR)/cclib
+CCLIB_STUBS  = $(wildcard $(SRCDIR)/cclibstubs/*.s)
+CCLIB_CRT_S  = ac_lvos ac_fdopen ac_fdtopen
+CCLIB_OBJS   = $(CCLIB_DIR)/ac_crt.o $(CCLIB_CRT_S:%=$(CCLIB_DIR)/%.o) \
+               $(CCLIB_STUBS:$(SRCDIR)/cclibstubs/%.s=$(CCLIB_DIR)/%.o) \
+               $(ACLIB_CRT_OBJS) $(ACLIB_DIR)/ac_ieeec.o $(ACLIB_DIR)/ac_complex.o
+# Headers AC's own set replaces (cclib's ISO C ones) or old PDC leftovers
+DIST_INC_SKIP = assert.h ctype.h errno.h limits.h locale.h setjmp.h \
+               stdarg.h stddef.h stdio.h stdlib.h string.h time.h
+PDC_INC      = dbug.h functions.h regexp.h stab.h stat.h types.h varargs.h \
+               fcntl.h sys/stat.h sys/time.h sys/times.h
+
+cclib-lib: $(CCLIB_DIR)/cclib.lib $(CCLIB_DIR)/cc.o
+
+$(CCLIB_DIR)/cclib.lib: $(CCLIB_OBJS)
+	cat $(CCLIB_OBJS) > $@
+
+$(CCLIB_DIR)/cc.o: $(SRCDIR)/crt/ac_start.s | host-tools
+	@mkdir -p $(CCLIB_DIR)
+	$(A68K_HOST) -q -o$@ $<
+
+$(CCLIB_DIR)/ac_crt.o: $(SRCDIR)/crt/ac_crt.c $(BINDIR)/AC | host-tools
+	@mkdir -p $(CCLIB_DIR)
+	$(BINDIR)/AC -q -I$(INCDIR) -o $(CCLIB_DIR)/ac_crt.s $<
+	$(A68K_HOST) -q -o$@ $(CCLIB_DIR)/ac_crt.s
+
+$(CCLIB_CRT_S:%=$(CCLIB_DIR)/%.o): $(CCLIB_DIR)/%.o: $(SRCDIR)/crt/%.s | host-tools
+	@mkdir -p $(CCLIB_DIR)
+	$(A68K_HOST) -q -o$@ $<
+
+$(CCLIB_DIR)/%.o: $(SRCDIR)/cclibstubs/%.s | host-tools
+	@mkdir -p $(CCLIB_DIR)
+	$(A68K_HOST) -q -o$@ $<
+
+# Regenerate cclibstubs/ after cclib_lib.sfd changes (checked in, so the
+# Amiga build needs no Python).
+cclib-stubs:
+	python3 $(TCC_ROOT)/Host/scripts/sfd2stubs.py $(CCLIB_SDK)/SFD/cclib_lib.sfd \
+		$(SRCDIR)/cclibstubs --skip-file $(SRCDIR)/crt/ac_lvos.s --skip exit,abort,atexit
+
+# ma.lib: the C99 libm for both runtimes, built with AC from the ma.lib
+# repository's sources (its makefile.ac).  AC LINK searches it before
+# ac.lib/cclib.lib; the core functions stay in crt/ac_ieee.lib.
+MALIB_SRC    = $(TCC_ROOT)/../ma.lib/src
+MALIB_DIR    = $(OBJDIR)/malib
+
+malib: mac host-tools
+	$(MAKE) -C $(MALIB_SRC) -f makefile.ac AC=$(abspath $(BINDIR)/AC) \
+		A68K=$(abspath $(A68K_HOST)) AC_INCLUDE=$(abspath $(INCDIR)) \
+		OUT=$(abspath $(MALIB_DIR)) AC_DEP=$(abspath $(BINDIR)/AC)
+
+dist: aclib cclib-lib malib
+	rm -rf $(DIST_DIR)
+	mkdir -p $(DIST_DIR)/C $(DIST_DIR)/lib $(DIST_DIR)/Include $(DIST_DIR)/doc
+	cp $(AMIGA_BIN)/AC $(AMIGA_BIN)/A68k $(AMIGA_BIN)/ALink $(DIST_DIR)/C/
+	cp $(ACLIB_DIR)/c.o $(ACLIB_DIR)/ac.lib $(CCLIB_DIR)/cc.o $(CCLIB_DIR)/cclib.lib \
+		$(MALIB_DIR)/ma.lib $(DIST_DIR)/lib/
+	cp -R $(CCLIB_SDK)/Include_H/. $(DIST_DIR)/Include/
+	cd $(DIST_DIR)/Include && rm -rf $(DIST_INC_SKIP) private
+	cp -R $(INCDIR)/. $(DIST_DIR)/Include/
+	cd $(DIST_DIR)/Include && for f in $(PDC_INC); do \
+		if [ -f $(abspath $(CCLIB_SDK))/Include_H/$$f ]; then \
+			cp $(abspath $(CCLIB_SDK))/Include_H/$$f $$f; else rm -f $$f; fi; done
+	cp README.md CHANGELOG.md $(DIST_DIR)/doc/
+	cp SDK/s/ac-startup $(DIST_DIR)/
+	@echo "--- AC distribution in $(DIST_DIR) ---"
+
+# AC LINK end to end on the host: hello world with each runtime.
+test-link: mac dist
+	python3 scripts/link_test.py
+
+# The exec tests as self-checking programs for a real Amiga (fpu = -math=68881,
+# c020, c000, and x080check for the 68080 integer extensions), each checked
+# on m68krun first.  Copy build/amiga_exec to the Amiga: Execute RunAll.
+amiga-exec: mac dist host-tools
+	python3 scripts/amiga_exec.py --check
+
+# ac.lib run as whole programs on m68krun, output checked against the
+# same sources built natively with the host C library.
+test-aclib: aclib
+	python3 scripts/aclib_test.py --cpu 68000
+	python3 scripts/aclib_test.py --cpu 68020
+
+# <math.h> accuracy: ma.lib and crt/ac_ieee.lib on m68krun against Python.
+# m68krun's mathieee libraries use the host libm, so the ac_ieee rows
+# measure the glue, not the Amiga ROM code.
+test-malib: dist
+	python3 scripts/malib_test.py --cpu 68020
+	python3 scripts/cmath_test.py --cpu 68020
+	python3 scripts/cmath_test.py --cpu 68000
 
 # Sources must stay 7-bit ASCII: SAS/C and AC on AmigaOS expect Latin-1, and
 # UTF-8 punctuation in comments draws a warning from AC on every module.
 ASCII_CHECK_FILES = $(wildcard $(SRCDIR)/*.c $(SRCDIR)/*.h $(SRCDIR)/crt/*.c \
+	$(SRCDIR)/aclib/*.c $(SRCDIR)/aclib/*.h $(SRCDIR)/aclib/*.s \
+	$(SRCDIR)/cclibstubs/*.s $(SRCDIR)/Link.c \
 	$(SRCDIR)/crt/*.s $(SRCDIR)/include/*.h $(SRCDIR)/include/sys/*.h \
 	$(SRCDIR)/compinc/*.h $(SRCDIR)/unittest/*.c $(SRCDIR)/unittest/*.h \
 	$(SRCDIR)/unittest/Makefile $(SRCDIR)/unittest/*.txt \

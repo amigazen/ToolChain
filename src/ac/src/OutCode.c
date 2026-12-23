@@ -211,6 +211,30 @@ struct oplst    opl[] = {
     {"trapv", op_trapv},
     {"tst", op_tst},
     {"unlk", op_unlk},
+    {"fmove", op_fpmove},
+    {"fadd", op_fpadd},
+    {"fsub", op_fpsub},
+    {"fmul", op_fpmul},
+    {"fdiv", op_fpdiv},
+    {"fcmp", op_fpcmp},
+    {"fneg", op_fpneg},
+    {"fintrz", op_fpintrz},
+    {"fbeq", op_fbeq},
+    {"fbne", op_fbne},
+    {"fbogt", op_fbogt},
+    {"fboge", op_fboge},
+    {"fbolt", op_fbolt},
+    {"fbole", op_fbole},
+    {"fbugt", op_fbugt},
+    {"fbuge", op_fbuge},
+    {"fbult", op_fbult},
+    {"fbule", op_fbule},
+    {"fseq", op_fseq},
+    {"fsne", op_fsne},
+    {"fsogt", op_fsogt},
+    {"fsoge", op_fsoge},
+    {"fsolt", op_fsolt},
+    {"fsole", op_fsole},
     {(char *) 0, (enum e_op) 0}
 };
 
@@ -376,6 +400,13 @@ putop(op, len)
         mid = low + safe_ldiv(high - low, 2);
         ptr = &opl[mid];
 
+        if (ptr->ov == op && is_fpu_op(op)) {
+            /* FPU sizes: FP_L .l, FP_S .s, FP_D .d; 0 none */
+            lenstr = len == FP_S ? ".s" : len == FP_D ? ".d"
+                   : len == FP_L ? ".l" : len == 1 ? ".b" : "";
+            fprintf( output, "\t%s%s", ptr->s, lenstr );
+            return;
+        }
         if (ptr->ov == op) {
             switch (len) {
             case 0:
@@ -687,6 +718,9 @@ putamode(ap)
         break;
     case am_freg:
         fprintf( output, dreg_format, (enum e_am) 0);
+        break;
+    case am_fpreg:
+        fprintf( output, "FP%d", (int) ap->preg);
         break;
     case am_ind:
         fprintf( output, "(A%d)", ap->preg);

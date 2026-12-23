@@ -571,7 +571,8 @@ static int add_unit_inner(struct LinkerContext *ctx, const unsigned char *data,
         sec->sec_size += hunk_size;
 
         in_hunk = 1;
-        if (type != HUNK_BSS && hunk_size > 0) {
+        /* Mask HUNKF_CHIP/FAST: a chip BSS hunk carries no data either */
+        if ((type & 0x3FFFFFFFUL) != HUNK_BSS && hunk_size > 0) {
             if (hunk_size_lw > 0x3FFFFFFFUL || hunk_size > (unsigned long)(end - p)) {
                 alink_error_at(ctx, read_where(ctx, blk),
                     "%s says %lu bytes but only %lu remain in the file",

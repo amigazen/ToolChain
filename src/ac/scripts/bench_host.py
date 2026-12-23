@@ -98,7 +98,8 @@ def compile_c(src, cwd, extra, flags, cpu, tag, cclib=False):
         f.append('-cpu=68020')
     mx.run([os.path.join(ROOT, 'AC'), '-q', '-c', '-DBENCH_MINIMAL', '-I.', '-Isrc',
             '-Ithird_party/dhry'] + extra + (['-I' + CCLIB_INC] if cclib else []) + ['-I' + HB,
-            '-I' + os.path.join(ROOT, 'src', 'include'), '-I' + NDK] + f +
+            '-I' + os.path.join(ROOT, 'src', 'include'),
+            '-I' + os.path.join(ROOT, 'build', 'dist', 'AC', 'Include'), '-I' + NDK] + f +
            ['-o', s, src], cwd=cwd)
     mx.run([os.path.join(mx.TOOLS, 'A68k'), '-q0', '-o' + o, s])
     return o
@@ -117,6 +118,9 @@ def main():
     ap.add_argument('flags', nargs='*')
     a = ap.parse_args()
     os.makedirs(OUT, exist_ok=True)
+    # the shipped AC:Include (make dist): src/include lacks the cclib
+    # headers it gains there, such as sys/types.h
+    mx.run(['make', '-s', 'dist'], cwd=ROOT)
     tag = 'c%d%s' % (a.cpu, 'cc' if a.cclib else '')
     objs = [compile_c(s, a.bw, x, a.flags, a.cpu, tag, a.cclib) for s, x in SOURCES]
     if a.cclib:
@@ -137,6 +141,13 @@ def main():
         mx.run([os.path.join(mx.TOOLS, 'A68k'), '-q0', '-o' + o,
                 os.path.join(ROOT, 'src', 'crt', name + '.s')])
         objs.append(o)
+    # the C part of ac_ieee.lib (__ac_ultod and the long long conversions)
+    objs.append(compile_c(os.path.join(ROOT, 'src', 'crt', 'ac_ieeec.c'), a.bw, [],
+                          [], a.cpu, tag))
+    # ac.lib's ctype table (__ctype), which <ctype.h>'s macros index
+    if not a.cclib:
+        objs.append(compile_c(os.path.join(ROOT, 'src', 'aclib', 'ctype.c'), a.bw, [],
+                              [], a.cpu, tag))
     cmd = [os.path.join(mx.TOOLS, 'm68krun'), '-t', '40000000000', '-c', str(a.cpu)] + objs
     if a.cmd:
         r = subprocess.run(cmd, input='\n'.join(a.cmd) + '\nquit\n',

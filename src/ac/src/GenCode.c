@@ -76,6 +76,11 @@ extern struct amode *check_float();
 int             real_size();
 struct amode   *gen_fsunary(), *gen_funary();
 struct amode   *gen_fsaincdec(), *gen_faincdec();
+extern int      fpu_on(), fpu_cmp_pending;      /* GenFloat.c */
+extern void     fpu_compare();
+extern enum e_op fpu_cond_op();
+extern struct amode *fpu_dresult();
+static void     cmp_jump();
 
 struct amode   *gen_stabn(), *gen_stabs();
 
@@ -349,6 +354,7 @@ ll_to_mem(ap)
 
 static int      am_uses_dreg();
 static int      test_size();
+static int      logic_sign();
 static int      data_temps();
 
 void
@@ -478,6 +484,17 @@ make_legal(ap, flags, size)
              * operand and left gen_fbinary with a dead EA - ac-self then
              * emitted empty "jsr" / "move.l" in getfrac (2nd Fl2d).
              */
+            if (fpu_on()) {
+                /* fmove.l <int>,FP0 / fmove.d FP0,slot */
+                struct amode   *fp0;
+
+                fp0 = (struct amode *) xalloc(sizeof(struct amode));
+                fp0->mode = am_fpreg;
+                fp0->preg = (enum e_am) 0;
+                gen_code(op_fpmove, FP_L, ap, fp0);
+                freeop(ap);
+                ap3 = fpu_dresult();
+            } else {
             if (ap->mode == am_immed) {
                 gen_code(op_move, 4, ap, makedreg((enum e_am) 0));
             } else if ((int) ap->preg != 0) {
@@ -487,6 +504,7 @@ make_legal(ap, flags, size)
             call_library(".Fl2d");
             freeop(ap);
             ap3 = float_result_mem();
+            }
             ap->mode = ap3->mode;
             ap->preg = ap3->preg;
             ap->sreg = ap3->sreg;
@@ -603,6 +621,12 @@ do_extend(ap, isize, osize, flags, is_signed)
         ap->preg = ap1->preg;
         ap->deep = ap1->deep;
         ap->tempflag = ap1->tempflag;
+        /*
+         * signedflag 0 below means "zero-extended already"; an unsigned
+         * char / short variable holds only its low bits, so mask the
+         * copy: d = uc = x + 3 took all 32 bits of the register.
+         */
+        ap->signedflag = 1;
     }
 
     /*
@@ -5191,6 +5215,8 @@ gen_assign(node, flags, size)
 {
     struct amode   *ap1, *ap2, *ap3, *ap4;
     int             ssize, is_signed, size1, size2;
+    int             logic = 2;
+    int             want = size;
 
     if (node == NULL) {
 #if AC_DEBUG
@@ -5228,6 +5254,29 @@ gen_assign(node, flags, size)
         case en_umul:
         case en_lsh:
             size2 = size1;
+            break;
+        /*
+         * d = u & ~0x40 (long d, unsigned char u) was and.b, then ext.w /
+         * ext.l: 0x82 became -126.  Keep the narrow width only when the
+         * operands agree on how the result widens.  Likewise c ? a : b,
+         * (x, y) and a value assigned on the way.  A quotient of ints
+         * is an int: r = (s * 960) / t kept only its low word.
+         */
+        case en_and:
+        case en_or:
+        case en_xor:
+        case en_cond:
+        case en_void:
+        case en_assign:
+        case en_ainc:
+        case en_adec:
+        case en_div:
+        case en_udiv:
+        case en_mod:
+        case en_umod:
+            logic = logic_sign(node->v.p[1], size2);
+            if (logic == 2)
+                size2 = size1;
             break;
         default:
             break;
@@ -5278,6 +5327,17 @@ gen_assign(node, flags, size)
     case en_cbl:
     case en_cwl:
         is_signed = node->v.p[1]->signedflag != 0;
+        break;
+    case en_and:
+    case en_or:
+    case en_xor:
+    case en_cond:
+    case en_void:
+    case en_assign:
+    case en_ainc:
+    case en_adec:
+        if (logic == 0 || logic == 1)
+            is_signed = logic;
         break;
     default:
         break;
@@ -5364,6 +5424,14 @@ gen_assign(node, flags, size)
         }
 
         ap1 = request_reg(ap1);
+        /*
+         * The value at the width asked for: (*d++ = *s++) != 0 compared
+         * as an int stored the byte and then tested the long at (An).
+         */
+        if (want == 4 && ssize < 4 && !(flags & F_NOVALUE)) {
+            make_legal(ap1, F_DREG | F_VOL, ssize);
+            extend_inplace(ap1, ssize, 4, lhs_signed(node->v.p[0]));
+        }
         return ap1;
     }
 }
@@ -6768,6 +6836,10 @@ gen_expr(node, flags, size)
         }
         if ((op = setcc_op(node)) != op_nop) {
             gen_compare(node);
+            if (fpu_cmp_pending) {      /* fcmp: FScc instead of Scc */
+                fpu_cmp_pending = 0;
+                op = fpu_cond_op(op, 0);
+            }
             ap1 = temp_data();
         setcc_value:
             gen_code(op, 0, ap1, NULL);
@@ -7136,6 +7208,8 @@ cmp_operand_sign(ep)
         return 2;
     case en_icon:
         return -1;
+    case en_assign:                     /* has the type of its lvalue */
+        return cmp_operand_sign(ep->v.p[0]);
     }
     return 2;
 }
@@ -7150,6 +7224,51 @@ cmp_icon_in(v, sign, width)
         return width == 1 ? (v >= -128L && v <= 127L)
                           : (v >= -32768L && v <= 32767L);
     return width == 1 ? (v >= 0L && v <= 255L) : (v >= 0L && v <= 65535L);
+}
+
+/*
+ * How a &, |, ^, ?: ... evaluated at width 1 or 2 widens to its int value:
+ * 1 by sign, 0 by zeros, -1 all constants, 2 neither (its operands differ,
+ * or a constant does not fit: u & -65), so it needs the full width.
+ */
+static int
+logic_sign(ep, width)
+    struct enode   *ep;
+    int             width;
+{
+    int             s0, s1;
+    struct enode   *e0, *e1;
+
+    switch (ep->nodetype) {
+    case en_assign:
+    case en_ainc:
+    case en_adec:                       /* has the type of its lvalue */
+        return logic_sign(ep->v.p[0], width);
+    case en_void:
+        return logic_sign(ep->v.p[1], width);
+    case en_cond:
+        ep = ep->v.p[1];                /* the arms */
+        if (ep == NULL || ep->nodetype != en_void)
+            return 2;
+        break;
+    case en_and:
+    case en_or:
+    case en_xor:
+        break;
+    default:
+        return cmp_operand_sign(ep);
+    }
+    e0 = ep->v.p[0];
+    e1 = ep->v.p[1];
+    s0 = logic_sign(e0, width);
+    s1 = logic_sign(e1, width);
+    if (s0 == -1 && s1 == -1)
+        return 2;
+    if (s0 == -1)
+        return (s1 != 2 && cmp_icon_in(e0->v.i, s1, width)) ? s1 : 2;
+    if (s1 == -1)
+        return (s0 != 2 && cmp_icon_in(e1->v.i, s0, width)) ? s0 : 2;
+    return s0 == s1 ? s0 : 2;
 }
 
 /*
@@ -7344,6 +7463,13 @@ gen_compare(node)
      * other way round and negate: unordered is then -2, so > and >= are
      * false and their inverses true, as C requires.
      */
+    if ((real_size(node->v.p[0]) != 0 || real_size(node->v.p[1]) != 0)
+        && fpu_on()) {
+        /* fcmp; the caller's branch becomes the matching FBcc / FScc */
+        fpu_compare(node, (real_size(node->v.p[0]) == 4
+                           || real_size(node->v.p[1]) == 4) ? FP_S : FP_D);
+        return;
+    }
     if (real_size(node->v.p[0]) != 0 || real_size(node->v.p[1]) != 0) {
         struct enode   *fnode;
         int             flip;
@@ -7535,6 +7661,22 @@ cond_jump(node, sense, label)
     return 1;
 }
 
+/*
+ * The branch after gen_compare: Bcc, or after an fcmp the FBcc with the
+ * same meaning (negated: falsejp's inverse branch, true for NaNs).
+ */
+static void
+cmp_jump(op, label, negated)
+    enum e_op       op;
+    int             label, negated;
+{
+    if (fpu_cmp_pending) {
+        fpu_cmp_pending = 0;
+        op = fpu_cond_op(op, negated);
+    }
+    gen_code(op, 0, make_label(label), NULL);
+}
+
 void
 truejp(node, label)
 
@@ -7563,43 +7705,43 @@ truejp(node, label)
     switch (node->nodetype) {
     case en_eq:
         gen_compare(node);
-        gen_code(op_beq, 0, make_label(label), NULL);
+        cmp_jump(op_beq, label, 0);
         break;
     case en_ne:
         gen_compare(node);
-        gen_code(op_bne, 0, make_label(label), NULL);
+        cmp_jump(op_bne, label, 0);
         break;
     case en_lt:
         gen_compare(node);
-        gen_code(op_blt, 0, make_label(label), NULL);
+        cmp_jump(op_blt, label, 0);
         break;
     case en_le:
         gen_compare(node);
-        gen_code(op_ble, 0, make_label(label), NULL);
+        cmp_jump(op_ble, label, 0);
         break;
     case en_gt:
         gen_compare(node);
-        gen_code(op_bgt, 0, make_label(label), NULL);
+        cmp_jump(op_bgt, label, 0);
         break;
     case en_ge:
         gen_compare(node);
-        gen_code(op_bge, 0, make_label(label), NULL);
+        cmp_jump(op_bge, label, 0);
         break;
     case en_ult:
         gen_compare(node);
-        gen_code(op_bcs, 0, make_label(label), NULL);
+        cmp_jump(op_bcs, label, 0);
         break;
     case en_ule:
         gen_compare(node);
-        gen_code(op_bls, 0, make_label(label), NULL);
+        cmp_jump(op_bls, label, 0);
         break;
     case en_ugt:
         gen_compare(node);
-        gen_code(op_bhi, 0, make_label(label), NULL);
+        cmp_jump(op_bhi, label, 0);
         break;
     case en_uge:
         gen_compare(node);
-        gen_code(op_bcc, 0, make_label(label), NULL);
+        cmp_jump(op_bcc, label, 0);
         break;
     case en_land:
         lab0 = nextlabel++;
@@ -7660,43 +7802,43 @@ falsejp(node, label)
     switch (node->nodetype) {
     case en_eq:
         gen_compare(node);
-        gen_code(op_bne, 0, make_label(label), NULL);
+        cmp_jump(op_bne, label, 1);
         break;
     case en_ne:
         gen_compare(node);
-        gen_code(op_beq, 0, make_label(label), NULL);
+        cmp_jump(op_beq, label, 1);
         break;
     case en_lt:
         gen_compare(node);
-        gen_code(op_bge, 0, make_label(label), NULL);
+        cmp_jump(op_bge, label, 1);
         break;
     case en_le:
         gen_compare(node);
-        gen_code(op_bgt, 0, make_label(label), NULL);
+        cmp_jump(op_bgt, label, 1);
         break;
     case en_gt:
         gen_compare(node);
-        gen_code(op_ble, 0, make_label(label), NULL);
+        cmp_jump(op_ble, label, 1);
         break;
     case en_ge:
         gen_compare(node);
-        gen_code(op_blt, 0, make_label(label), NULL);
+        cmp_jump(op_blt, label, 1);
         break;
     case en_ult:
         gen_compare(node);
-        gen_code(op_bcc, 0, make_label(label), NULL);
+        cmp_jump(op_bcc, label, 1);
         break;
     case en_ule:
         gen_compare(node);
-        gen_code(op_bhi, 0, make_label(label), NULL);
+        cmp_jump(op_bhi, label, 1);
         break;
     case en_ugt:
         gen_compare(node);
-        gen_code(op_bls, 0, make_label(label), NULL);
+        cmp_jump(op_bls, label, 1);
         break;
     case en_uge:
         gen_compare(node);
-        gen_code(op_bcs, 0, make_label(label), NULL);
+        cmp_jump(op_bcs, label, 1);
         break;
     case en_land:
         falsejp(node->v.p[0], label);

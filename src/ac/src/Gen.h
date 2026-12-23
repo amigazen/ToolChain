@@ -60,8 +60,25 @@ enum e_op {
     /* 68020+: mulsl.l/mulul.l <ea>,Dh:Dl (32x32 -> 64), printed muls/mulu */
     op_mulsl, op_mulul,
     /* 68020+: extb.l Dn (byte to long) */
-    op_extb
+    op_extb,
+    /*
+     * 68881/68882 (-math=68881).  Printed f<op> with a FP_* length:
+     * FP_L .l, FP_S .s, FP_D .d.  Only FP0/FP1 are used (scratch).
+     * op_fpmove .. op_fpintrz take <ea>,FPn / FPn,<ea>; the FBcc take a
+     * label and the FScc a data register, as the 68000 Bcc/Scc do.
+     */
+    op_fpmove, op_fpadd, op_fpsub, op_fpmul, op_fpdiv, op_fpcmp,
+    op_fpneg, op_fpintrz,
+    op_fbeq, op_fbne, op_fbogt, op_fboge, op_fbolt, op_fbole,
+    op_fbugt, op_fbuge, op_fbult, op_fbule,
+    op_fseq, op_fsne, op_fsogt, op_fsoge, op_fsolt, op_fsole
 };
+
+#define FP_L    4       /* FPU operand sizes (gen_code length) */
+#define FP_S    5
+#define FP_D    8
+#define is_fpu_op(op)   ((int) (op) >= (int) op_fpmove)
+#define is_fpu_bcc(op)  ((int) (op) >= (int) op_fbeq && (int) (op) <= (int) op_fbule)
 
 /*
  * Frame register placeholder (GenStmt frame_pseudo): printed as A16, which
@@ -72,7 +89,8 @@ enum e_op {
 enum e_am {
     am_dreg, am_areg, am_ind, am_ainc, am_adec, am_indx, am_indx2,
     am_xpc, am_direct, am_immed, am_mask, am_none, am_indx3, am_freg,
-    am_pair     /* Dr:Dq for divsl.l/divul.l: preg = Dr, sreg = Dq */
+    am_pair,    /* Dr:Dq for divsl.l/divul.l: preg = Dr, sreg = Dq */
+    am_fpreg    /* 68881 FPn: preg = n */
 };
 
 struct libcall {

@@ -1,11 +1,14 @@
-; This script is meant to be run from the top of your AC directory heirarchy.
-; It will set the necessary environment variables and will assign the logical
-; device "ac:" to a common point for referencing AC-related files.
+; ac-startup - make AC ready to use.
+;
+; Run once from the top of the AC directory (the one holding C, lib and
+; Include), or put the lines between ;BEGIN AC and ;END AC in
+; S:SDK-Startup (or S:User-Startup) with the Assign naming that directory.
+;
+;   AC:C/        AC, A68k and ALink
+;   AC:lib/      c.o + ac.lib (default runtime); cc.o + cclib.lib (CCLIB)
+;   AC:Include/  the standard C headers; include: (NDK) is searched after
 ;
 ;BEGIN AC
-assign ac: ""
-path add ac:C
-setenv ACLibs "ac.lib; amiga.lib; math.lib"
-setenv ACLibDirs "AC:lib; LIB:"
-setenv ACIncDirs "AC:include; INCLUDE:"
+Assign >NIL: AC: ""
+Path >NIL: AC:C ADD
 ;END AC

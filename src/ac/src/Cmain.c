@@ -198,7 +198,9 @@ char *HelpMsg[] = {
     "\t\t\tfunctions load A4 (SAS/C data=near; default far)\n",
     "\t-math=inline\tCall the IEEE math libraries in place for float\n"
     "\t\t\toperations (default when optimizing)\n",
-    "\t-math=stub\tCall the smaller .FD/.FS helpers instead\n",
+    "\t-math=stub\tCall the smaller .FD/.FS helpers instead\n"
+    "\t-math=68881\tUse FPU instructions (68881/68882, 68040, 68080);\n"
+    "\t\t\timplies -cpu=68020 (also -m68881)\n",
     "\t-defer=KB\tMemory for holding functions back so functions\n"
     "\t\t\tdefined later can be inlined (default 128, 0 off)\n",
     "\t-W error\t\tTreat warnings as errors\n",
@@ -511,6 +513,13 @@ parse_cpu_option(arg)
     }
     if (strcmp(p, "math=inline") == 0 || strcmp(p, "MATH=INLINE") == 0) {
         OPT_REF(OPT_OFF_MathCall) = MATH_INLINE;
+        return 1;
+    }
+    /* FPU code (SAS/C math=68881; gcc -m68881): needs a 68020 or later */
+    if (strcmp(p, "math=68881") == 0 || strcmp(p, "MATH=68881") == 0
+        || strcmp(p, "math=68882") == 0 || strcmp(p, "MATH=68882") == 0
+        || (arg[0] == '-' && strcmp(p, "m68881") == 0)) {
+        OPT_REF(OPT_OFF_MathCall) = MATH_68881;
         return 1;
     }
     if (strncmp(p, "cpu=", 4) == 0 || strncmp(p, "CPU=", 4) == 0)
@@ -991,10 +1000,19 @@ openfiles(char *s)
         }
     }
 
+    /* FPU code needs a coprocessor-capable CPU: at least 68020. */
+    if (OPT_REF(OPT_OFF_MathCall) == MATH_68881
+        && OPT_REF(OPT_OFF_Cpu020) < 68020)
+        OPT_REF(OPT_OFF_Cpu020) = 68020;
+
     /* 68020+ code: tell A68k (4.x CPU/MACHINE directive) to accept it. */
     if (OPT_REF(OPT_OFF_Cpu020) >= 68020
         && !OPT_REF(OPT_OFF_PreprocessOnly))
         fprintf(output, "\tMACHINE\t%d\n", OPT_REF(OPT_OFF_Cpu020));
+    /* the FPU is separate from the CPU type (68LC040 has none) */
+    if (OPT_REF(OPT_OFF_MathCall) == MATH_68881
+        && !OPT_REF(OPT_OFF_PreprocessOnly))
+        fprintf(output, "\tMACHINE\t68881\n");
 
     if (OPT_REF(OPT_OFF_List)) {
         if ((list = fopen(listfile, "w")) == NULL) {

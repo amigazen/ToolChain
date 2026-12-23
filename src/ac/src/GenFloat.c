@@ -133,6 +133,279 @@ gen_stabs(node, flags, size)
 }
 
 extern void     gen_ieee_call();     /* Builtins.c */
+extern char    *xalloc();
+
+/*
+ * -math=68881: FPU instructions instead of the soft-float calls.
+ *
+ * Values keep the soft-float homes: a double result is a fresh frame
+ * slot (as float_result_mem), a float result a data register.  Each
+ * operation loads FP0, works on it and stores it, so only FP0 is used
+ * and nothing is kept in FPU registers between operations (no FPU
+ * registers to save; FP0/FP1 are scratch under every Amiga ABI).
+ * Doubles move as .d (never .x: the 68080 stores .x differently).
+ * Returns still use D0:D1 / D0, so FPU code links with soft-float code.
+ */
+int             fpu_cmp_pending;    /* gen_compare left an fcmp: FBcc next */
+
+int
+fpu_on()
+{
+    return OPT_REF(OPT_OFF_MathCall) == MATH_68881;
+}
+
+static struct amode *
+fp_reg(n)
+    int             n;
+{
+    struct amode   *ap;
+
+    ap = (struct amode *) xalloc(sizeof(struct amode));
+    ap->mode = am_fpreg;
+    ap->preg = (enum e_am) n;
+    return ap;
+}
+
+/* a double operand as a memory EA (D0:D1 results go to a fresh slot) */
+static struct amode *
+fpu_dsrc(node)
+    struct enode   *node;
+{
+    struct amode   *ap;
+    int             fl;
+
+    fl = node->nodetype == en_d_ref ? (F_MEM | F_IMMED) : (F_FREG | F_MEM);
+    ap = gen_expr(node, fl, 8);
+    make_legal(ap, fl, 8);
+    if (ap != NULL && ap->mode == am_freg) {
+        validate(ap);
+        freeop(ap);
+        ap = float_result_mem();
+    }
+    return ap;
+}
+
+/* a float operand: data register or memory */
+static struct amode *
+fpu_ssrc(node)
+    struct enode   *node;
+{
+    struct amode   *ap;
+
+    ap = gen_expr(node, F_DREG | F_MEM, 4);
+    make_legal(ap, F_DREG | F_MEM, 4);
+    return ap;
+}
+
+/* FP0 -> a fresh 8-byte frame slot (the double result) */
+struct amode   *
+fpu_dresult()
+{
+    struct amode   *mem;
+
+    lc_auto += 8;
+    mem = make_autocon(-lc_auto);
+    gen_code(op_fpmove, FP_D, fp_reg(0), copy_addr(mem));
+    mem->tempflag = 1;
+    return mem;
+}
+
+/* FP0 -> a data register temporary (the float result) */
+static struct amode *
+fpu_sresult()
+{
+    struct amode   *ap;
+
+    ap = temp_data();
+    gen_code(op_fpmove, FP_S, fp_reg(0), ap);
+    return ap;
+}
+
+/* the FPU op for a soft-float binary op */
+static enum e_op
+fpu_binop(op)
+    enum e_op       op;
+{
+    switch (op) {
+    case op_fadd: return op_fpadd;
+    case op_fsub: return op_fpsub;
+    case op_fmul: return op_fpmul;
+    case op_fdiv: return op_fpdiv;
+    case op_cmp:  return op_fpcmp;
+    default:      return op_nop;    /* fmod: keep the library call */
+    }
+}
+
+/*
+ * left OP right for doubles (sz FP_D) or floats (FP_S).  op_cmp leaves
+ * the FPU condition codes for the FBcc gen_compare's caller emits.
+ */
+static struct amode *
+fpu_binary(node, sz, op)
+    struct enode   *node;
+    int             sz;
+    enum e_op       op;
+{
+    struct amode   *ap1, *ap2;
+    enum e_op       fop;
+
+    fop = fpu_binop(op);
+    if (sz == FP_D) {
+        ap2 = fpu_dsrc(node->v.p[1]);   /* right first, as soft-float */
+        ap1 = fpu_dsrc(node->v.p[0]);
+    }
+    else {
+        ap1 = fpu_ssrc(node->v.p[0]);
+        ap2 = fpu_ssrc(node->v.p[1]);
+    }
+    if (ap1 == NULL || ap2 == NULL)
+        return NULL;
+    validate(ap2);
+    validate(ap1);
+    gen_code(op_fpmove, sz, ap1, fp_reg(0));
+    gen_code(fop, sz, ap2, fp_reg(0));
+    freeop(ap2);
+    freeop(ap1);
+    if (op == op_cmp) {
+        fpu_cmp_pending = 1;
+        return make_immed(0L);
+    }
+    return sz == FP_D ? fpu_dresult() : fpu_sresult();
+}
+
+/* gen_compare: fcmp for a float (FP_S) or double (FP_D) comparison */
+void
+fpu_compare(node, sz)
+    struct enode   *node;
+    int             sz;
+{
+    (void) fpu_binary(node, sz, op_cmp);
+}
+
+/* the FBcc / FScc for an integer Bcc / Scc after an fcmp */
+enum e_op
+fpu_cond_op(op, negated)
+    enum e_op       op;
+    int             negated;
+{
+    /*
+     * C comparisons are false when either side is a NaN, so their
+     * negations are true: ordered predicates for the comparison and
+     * "unordered or" ones for its negation.  == and != need neither.
+     */
+    switch (op) {
+    case op_beq: return op_fbeq;
+    case op_bne: return op_fbne;
+    /* negated: falsejp's inverse branch (bge for <, so "not <") */
+    case op_bgt: return negated ? op_fbugt : op_fbogt;
+    case op_bge: return negated ? op_fbuge : op_fboge;
+    case op_blt: return negated ? op_fbult : op_fbolt;
+    case op_ble: return negated ? op_fbule : op_fbole;
+    case op_seq: return op_fseq;
+    case op_sne: return op_fsne;
+    case op_sgt: return op_fsogt;
+    case op_sge: return op_fsoge;
+    case op_slt: return op_fsolt;
+    case op_sle: return op_fsole;
+    default:     return op;
+    }
+}
+
+/* conversions: en_cld en_cfd en_clf en_cfl en_cdl en_cdf */
+static struct amode *
+fpu_convert(node)
+    struct enode   *node;
+{
+    struct amode   *ap, *ap2;
+    int             from, to;
+
+    switch (node->nodetype) {
+    case en_cld: from = FP_L; to = FP_D; break;
+    case en_cfd: from = FP_S; to = FP_D; break;
+    case en_clf: from = FP_L; to = FP_S; break;
+    case en_cfl: from = FP_S; to = FP_L; break;
+    case en_cdl: from = FP_D; to = FP_L; break;
+    case en_cdf: from = FP_D; to = FP_S; break;
+    default:     return NULL;
+    }
+    if (from == FP_D)
+        ap = fpu_dsrc(node->v.p[0]);
+    else {
+        ap = gen_expr(node->v.p[0], F_DREG | F_MEM, 4);
+        make_legal(ap, F_DREG | F_MEM, 4);
+    }
+    if (ap == NULL)
+        return NULL;
+    validate(ap);
+    /* to integer: C truncates toward zero, FMOVE.L would round */
+    gen_code(to == FP_L ? op_fpintrz : op_fpmove, from, ap, fp_reg(0));
+    freeop(ap);
+    if (to == FP_D)
+        return fpu_dresult();
+    ap2 = temp_data();
+    gen_code(op_fpmove, to, fp_reg(0), ap2);
+    return ap2;
+}
+
+/* -x */
+static struct amode *
+fpu_neg(node, sz)
+    struct enode   *node;
+    int             sz;
+{
+    struct amode   *ap;
+
+    ap = sz == FP_D ? fpu_dsrc(node->v.p[0]) : fpu_ssrc(node->v.p[0]);
+    if (ap == NULL)
+        return NULL;
+    validate(ap);
+    gen_code(op_fpneg, sz, ap, fp_reg(0));
+    freeop(ap);
+    return sz == FP_D ? fpu_dresult() : fpu_sresult();
+}
+
+/*
+ * x++ / x-- (postfix: returns the old value).  The new value goes back
+ * through the lvalue; the old one is kept in a slot (double) or a data
+ * register (float).
+ */
+static struct amode *
+fpu_aincdec(node, sz, op)
+    struct enode   *node;
+    int             sz;
+    enum e_op       op;
+{
+    struct amode   *ap1, *ap2, *old;
+    int             fl;
+
+    fl = sz == FP_D ? (F_MEM | F_IMMED) : (F_DREG | F_IMMED);
+    ap2 = gen_expr(node->v.p[1], fl, sz == FP_D ? 8 : 4);
+    make_legal(ap2, fl, sz == FP_D ? 8 : 4);
+    if (sz == FP_D && ap2 != NULL && ap2->mode == am_freg) {
+        validate(ap2);
+        freeop(ap2);
+        ap2 = float_result_mem();
+    }
+    ap1 = gen_expr(node->v.p[0], F_MEM, sz == FP_D ? 8 : 4);
+    make_legal(ap1, F_MEM, sz == FP_D ? 8 : 4);
+    if (ap1 == NULL || ap2 == NULL)
+        return NULL;
+    validate(ap1);
+    validate(ap2);
+    gen_code(op_fpmove, sz, ap1, fp_reg(0));
+    if (sz == FP_D)
+        old = fpu_dresult();
+    else {
+        old = temp_data();
+        gen_code(op_move, 4, ap1, old);
+    }
+    gen_code(op == op_fsub ? op_fpsub : op_fpadd, sz, ap2, fp_reg(0));
+    gen_code(op_fpmove, sz, fp_reg(0), ap1);
+    freeop(ap2);
+    freeop(ap1);
+    return old;
+}
+
 
 struct amode   *
 gen_fsconvert(node, flags, size)
@@ -140,6 +413,9 @@ gen_fsconvert(node, flags, size)
     int             flags, size;
 {
     struct amode   *ap1, *ap2, *ap3;
+    if (fpu_on())
+        return fpu_convert(node);
+
 
     flags = F_DREG;
     size = 4;
@@ -200,6 +476,9 @@ gen_fconvert(node, flags, size)
     int             flags, size;
 {
     struct amode   *ap1, *ap2, *apt;
+    if (fpu_on())
+        return fpu_convert(node);
+
 
     /*
      * Soft-float .Fd2s / .Fd2l want the double in D0:D1.  Do not use
@@ -258,6 +537,9 @@ gen_fsunary(node, flags, size, op)
     enum e_op       op;
 {
     struct amode   *ap, *ap2;
+    if (fpu_on() && node != NULL && op == op_fneg)
+        return fpu_neg(node, FP_S);
+
 
     if (node == NULL) {
 #if AC_DEBUG
@@ -307,6 +589,9 @@ gen_funary(node, flags, size, op)
     enum e_op       op;
 {
     struct amode   *ap;
+    if (fpu_on() && node != NULL && op == op_fneg)
+        return fpu_neg(node, FP_D);
+
 
     if (node == NULL) {
 #if AC_DEBUG
@@ -360,6 +645,9 @@ gen_fsbinary(node, flags, size, op)
     enum e_op       op;
 {
     struct amode   *ap1, *ap2, *ap3;
+    if (fpu_on() && node != NULL && fpu_binop(op) != op_nop)
+        return fpu_binary(node, FP_S, op);
+
 
     if (node == NULL) {
 #if AC_DEBUG
@@ -505,6 +793,9 @@ gen_fbinary(node, flags, size, op)
 {
     int             used;
     struct amode   *ap1, *ap2, *apt;
+    if (fpu_on() && node != NULL && fpu_binop(op) != op_nop)
+        return fpu_binary(node, FP_D, op);
+
 
     if (node == NULL) {
 #if AC_DEBUG
@@ -662,6 +953,9 @@ gen_fsaincdec(node, flags, size, op)
     enum e_op       op;
 {
     struct amode   *ap1, *ap2, *ap3, *apold;
+    if (fpu_on() && node != NULL)
+        return fpu_aincdec(node, FP_S, op);
+
 
     if (node == NULL) {
 #if AC_DEBUG
@@ -750,6 +1044,9 @@ gen_faincdec(node, flags, size, op)
 {
     int             used;
     struct amode   *ap1, *ap2, *ap3;
+    if (fpu_on() && node != NULL)
+        return fpu_aincdec(node, FP_D, op);
+
 
     if (node == NULL) {
 #if AC_DEBUG

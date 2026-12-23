@@ -3,9 +3,9 @@
  *
  * The string and formatting functions come from AmiTLS's
  * mbedtls_port/atls_mbedtls_libc.c (the code amitls.library links), so the
- * test exercises them too.  Here: a size-class heap that reuses freed
- * blocks (a TLS handshake allocates and frees many bignums), host time via
- * m68krun-hostnet.library, and a seeded xorshift entropy source (tests
+ * test exercises them too.  Memory goes through m68krun's fake
+ * AllocVec/FreeVec (emu_AllocVec in exec_support.s) with canary guards.
+ * Host time via m68krun-hostnet.library; seeded xorshift entropy (tests
  * only: not secure).
  */
 #include <stddef.h>
@@ -22,61 +22,37 @@ long hn_time(void);
 
 typedef unsigned long ULONG;
 
-/* blocks of 16 << k bytes, k = 0..19; header holds k */
-#define NCLASS 20
-static void *freelist[NCLASS];
-static unsigned char *heap = (unsigned char *) 0x00400000L;
+#define MEMF_CLEAR 0x00010000UL
+
+void *emu_AllocVec(ULONG size, ULONG flags);
+void emu_FreeVec(void *p);
 
 void *
 malloc(size_t n)
 {
-    ULONG *p;
-    int k;
-
     if (n == 0)
         return NULL;
-    for (k = 0; k < NCLASS && ((ULONG) 16 << k) < n + 4; k++)
-        ;
-    if (k == NCLASS)
-        return NULL;
-    if (freelist[k] != NULL) {
-        p = (ULONG *) freelist[k];
-        freelist[k] = *(void **) (p + 1);
-    } else {
-        p = (ULONG *) heap;
-        heap += (ULONG) 16 << k;
-        if ((ULONG) heap >= 0x00E00000UL)
-            return NULL;
-        p[0] = (ULONG) k;
-    }
-    return p + 1;
+    return emu_AllocVec((ULONG) n, 0);
 }
 
 void *
 calloc(size_t n, size_t m)
 {
-    void *p;
+    size_t k;
 
-    if (m != 0 && n > 0xFFFFFFFFUL / m)
+    if (n == 0 || m == 0)
         return NULL;
-    /* cleared in one memset, as AllocVec(MEMF_CLEAR) does in amitls.library,
-     * so profiles of the handshake are not dominated by this loop */
-    p = malloc(n * m);
-    if (p != NULL)
-        memset(p, 0, n * m);
-    return p;
+    if (n > (size_t) 0xFFFFFFFFUL / m)
+        return NULL;
+    k = n * m;
+    return emu_AllocVec((ULONG) k, MEMF_CLEAR);
 }
 
 void
 free(void *v)
 {
-    ULONG *p;
-
-    if (v == NULL)
-        return;
-    p = (ULONG *) v - 1;
-    *(void **) (p + 1) = freelist[p[0]];
-    freelist[p[0]] = p;
+    if (v != NULL)
+        emu_FreeVec(v);
 }
 
 time_t

@@ -326,11 +326,11 @@ TESTS['exec_string.c'] = {
 
 
 def _heap_ref(x, y):
-    """exec_heap.c t_heap: two AllocVec, fill, free; AvailMem shrinks by 64."""
+    """exec_heap.c t_heap: two AllocVec, fill, free; AvailMem is back."""
     h = 0
     for i in range(8):
         h = s32(h * 31 + ((x + i) & 0xFF))
-    return s32(h + 64)  # 32+8 user + 4 canaries/sizes each = 44+20
+    return h
 
 
 TESTS['exec_heap.c'] = {
@@ -484,7 +484,59 @@ def _as_loop(n, k, v, m, once):
     return s32(s + t * 5 + u * 7 + n * 11 + k * 13 + m * 17 + once)
 
 
+def _many(n):
+    def f(x, y):
+        v = [x, y] + [(y if k & 1 else x) + k - 1 for k in range(2, n)]
+        return s32(sum(a * (i + 1) for i, a in enumerate(v)) + y)
+    return f
+
+
+def _logic_widen(x, y):
+    uc0, uc1, us0, us1 = x & 0xFF, y & 0xFF, x & 0xFFFF, y & 0xFFFF
+    sc0, sc1 = (uc0 ^ 0x80) - 0x80, (uc1 ^ 0x80) - 0x80
+    r = 0
+    for d in (uc0 & ~0x40, uc0 | -65, us0 & ~0x40, us0 ^ -3, uc0 | uc1,
+              us0 ^ us1, sc0 & sc1, sc0 | uc1, uc0 & 0xBF, sc0 & 0xF0,
+              (uc0 & uc1) | 0x81):
+        r = r * 3 + d
+    return r
+
+
+def _narrow_widen(x, y):
+    def sx(v):
+        return ((v & 0xFFFF) ^ 0x8000) - 0x8000
+
+    def div(a, b):
+        q = abs(a) // abs(b)
+        return q if (a < 0) == (b < 0) else -q
+    uc0, uc1, us0, us1 = x & 0xFF, y & 0xFF, x & 0xFFFF, (y | 1) & 0xFFFF
+    ss0, ss1 = sx(x), sx(y | 1)
+    r = 0
+    for d in (div(ss0 * 960, ss1),
+              ss0 * 300 - div(ss0 * 300, ss1) * ss1,
+              div(ss0, ss1), us0 // us1, us0 % us1, uc0 % (uc1 | 1),
+              ss0 * 300 if y & 2 else ss1, uc0 if y & 4 else -1,
+              uc0 if y & 4 else uc1, us0 if y & 1 else ss1):
+        r = r * 3 + d
+    r = (r + 1) * 3 + (uc0 & ~0x40)
+    ub, uw = (x + 3) & 0xFF, us0
+    r = r * 3 + ub
+    r = r * 3 + uw
+    r = r * 3 + ub
+    ub = (ub + 1) & 0xFF
+    uw = (uw + 5) & 0xFFFF
+    r = (r * 3 + uw + ub + uw) & 0xFFFFFFFF
+    return (r ^ 0x80000000) - 0x80000000
+
+
+def _label_block(x, y):
+    return 100 if x & 1 else 105 if y & 1 else 112
+
+
 TESTS['exec_asmreg.c'] = {
+    't_many8': (['i', 'i'], 'i', _many(8)),
+    't_many9': (['i', 'i'], 'i', _many(9)),
+    't_many11': (['i', 'i'], 'i', _many(11)),
     't_as_loop': (['i', 'i'], 'i',
                   lambda x, y: s32(_as_loop(x, y, s32(x - y), x ^ y, s32(x * 3 + y + 9))
                                    + x * 3 * 19 + (y + 9) * 23)),
@@ -698,6 +750,13 @@ def _wmul(x, y):
     return s
 
 
+def _sqrtf_ref(x, y):
+    import struct
+    f32 = lambda v: struct.unpack('>f', struct.pack('>f', v))[0]
+    r = f32(f32(f32(float(x & 0xFFFFF)) ** 0.5) * 1024.0)
+    return s32(int(r) + int(f32(f32(float(y & 0xFFFF)) / 8.0) * 8.0) * 4096)
+
+
 def _notcall(x, y):
     k, h = y & 3, s16(x)
     s = int(h == 0) + int((x & 0x10000) == 0) * 2 + int((y & 0xFF) == 0) * 4
@@ -798,6 +857,9 @@ TESTS['exec_frame.c'] = {
     't_inl6': (['i', 'i'], 'i', lambda x, y: _inl6(x, y)),
     't_andorder': (['i', 'i'], 'i', lambda x, y: _andorder(x, y)),
     't_memcmp': (['i', 'i'], 'i', lambda x, y: 0),
+    't_sqrtf': (['i', 'i'], 'i', lambda x, y: _sqrtf_ref(x, y)),
+    't_gccva': (['i', 'i'], 'i', lambda x, y: s32((x & 7) * 100 + (y & 7) * 10 + 1 + 200 + (x & 3) * 10 + (y & 3) - (x & 15) - 4)),
+    't_typeof': (['i', 'i'], 'i', lambda x, y: s32(4 * 100000 + 4 * 10000 + 1000 + 200 + 20 + 2 + (x & 0xFF) + 1 + 65 + 3 + 7 + 1 + 2 - 1 + 65 + 4 + s16(y))),
 }
 
 TESTS['exec_regargs.c'] = {
@@ -893,6 +955,16 @@ def frexp_e(x):
     return math.frexp(x)[1]
 
 
+def cmp_bits(i):
+    """Reference for exec_float.c t_cmpd/t_cmpf (NaN compares unordered)."""
+    q = s32(i) >> 1
+    x = math.nan if i & 1 else float(math.fmod(q, 3))   # C % truncates
+    y = math.nan if i & 4 else 1.0
+    v = [x < y, x <= y, x > y, x >= y, x == y, x != y]
+    v = v + v + [not (x > y), not (x >= y)]
+    return sum(1 << k for k, b in enumerate(v) if b)
+
+
 TESTS['exec_float.c'] = {
     't_dadd': (['d', 'd'], 'd', D(lambda a, b: a + b), d_finite(lambda a, b: a + b)),
     't_dsub': (['d', 'd'], 'd', D(lambda a, b: a - b), d_finite(lambda a, b: a - b)),
@@ -902,6 +974,26 @@ TESTS['exec_float.c'] = {
     't_dcmp': (['d', 'd'], 'i', cmpbits),
     't_d2l': (['d'], 'i', lambda a: int(a), lambda a: trunc32(a[0])),
     't_l2d': (['i'], 'd', D(float)),
+    't_ftab': (['i'], 'f', lambda i: fbits([-1.5, 2.5, 1.0 / 3.0, -math.inf, math.inf,
+                                            3.0, 3.0, -0.25][i & 7])),
+    't_cmpd': (['i'], 'i', lambda i: cmp_bits(i)),
+    't_cmpf': (['i'], 'i', lambda i: cmp_bits(i)),
+    't_ll2d': (['ll'], 'd', D(float)),
+    't_ull2d': (['ull'], 'd', D(float)),
+    't_u2d': (['u'], 'd', D(float)),
+    't_d2ll': (['d'], 'll', lambda a: int(a), lambda a: abs(a[0]) < 2.0 ** 63),
+    't_d2ull': (['d'], 'ull', lambda a: int(a), lambda a: -1.0 < a[0] < 2.0 ** 64),
+    't_d2u': (['d'], 'u', lambda a: int(a), lambda a: -1.0 < a[0] < 2.0 ** 32),
+    't_ll2f': (['ll'], 'f', lambda i: fbits(float(i))),
+    't_f2ll': (['f'], 'll', lambda a: int(bfloat(a)), lambda a: abs(bfloat(a[0])) < 2.0 ** 63),
+    't_llmix': (['ll', 'd'], 'd', D(lambda i, a: float(i) + a), d_finite(lambda i, a: float(i) + a)),
+    't_llarg': (['ll'], 'd', D(lambda i: float(i) * 0.5)),
+    't_llstat': (['i'], 'll', lambda i: [1 << 40, 3 * 10 ** 9, -3, 10 ** 12, -10 ** 15,
+                                          0x123456789 * 0x1000, -256, 1 << 40][i & 7]),
+    't_dstat': (['i'], 'd', D(lambda i: [5.0, 3e9, 2.0 ** 64, 2.0 ** 40][i & 3])),
+    't_arg_l2d': (['i'], 'd', D(lambda i: float(i) * 2.0 + 3.0)),
+    't_arg_d2l': (['d'], 'i', lambda a: int(a), lambda a: trunc32(a[0])),
+    't_arg_l2f': (['i'], 'f', lambda i: fbits(float(i))),
     't_d2f': (['d'], 'f', lambda a: fbits(a),
               lambda a: a[0] == 0 or 1.2e-38 <= abs(a[0]) < 3.4e38),
     't_f2d': (['f'], 'd', D(bfloat)),
@@ -1118,13 +1210,14 @@ def crt_objects():
         run([os.path.join(TOOLS, 'A68k'), '-q0', '-o' + o, s])
         objs.append(o)
     # the C part of ac_ieee.lib, built with ac like the Amiga CRT
-    s = os.path.join(OUT, 'ac_ieeec.s')
-    o = os.path.join(OUT, 'ac_ieeec.o')
-    run([os.path.join(ROOT, 'AC'), '-q', '-c',
-         '-I' + os.path.join(ROOT, 'src', 'include'), '-o', s,
-         os.path.join(ROOT, 'src', 'crt', 'ac_ieeec.c')])
-    run([os.path.join(TOOLS, 'A68k'), '-q0', '-o' + o, s])
-    objs.append(o)
+    for name in ('ac_ieeec', 'ac_complex'):
+        s = os.path.join(OUT, name + '.s')
+        o = os.path.join(OUT, name + '.o')
+        run([os.path.join(ROOT, 'AC'), '-q', '-c',
+             '-I' + os.path.join(ROOT, 'src', 'include'), '-o', s,
+             os.path.join(ROOT, 'src', 'crt', name + '.c')])
+        run([os.path.join(TOOLS, 'A68k'), '-q0', '-o' + o, s])
+        objs.append(o)
     # atexit/exit stand-ins (the real ones are in ac_crt.c)
     s = os.path.join(ROOT, 'src', 'unittest', 'exec', 'exec_support.s')
     o = os.path.join(OUT, 'exec_support.o')
@@ -1137,7 +1230,7 @@ def crt_objects():
     objs.append(o)
     lib = os.path.join(OUT, 'ac_ieee.lib')
     with open(lib, 'wb') as f:
-        for name in IEEE_UNITS + ('ac_ieeec',):
+        for name in IEEE_UNITS + ('ac_ieeec', 'ac_complex'):
             with open(os.path.join(OUT, name + '.o'), 'rb') as g:
                 f.write(g.read())
     return objs, lib
@@ -1169,6 +1262,46 @@ def _llcond(x, y):
     b = (1 << 40) if y & 1 else ((1 << 2) | (1 << 30))
     m = ((1 << 4) | (1 << 9)) if x & 2 else 2
     return (a & 0xffffffff) + (a >> 32) * 1000 + (b >> 32) * 7 + (b & 0xffff) + m
+
+def _sw_default_first(x, y):
+    """exec_scope.c t_sw_default_first: default above case 0/1."""
+    k = x & 3
+    if k == 2:
+        return 7
+    r = 100 if k == 3 else 0
+    return s32(r + 10 + y)
+
+
+def _assign_cmp(x, y):
+    def sx(v, n):
+        h = 1 << (n - 1)
+        return ((v & (2 * h - 1)) ^ h) - h
+    r = 0
+    for i in range(8):
+        r += 1
+        if i == 7 or (x >> i) & 0xFF == 0:
+            break
+    for d in (sx(x, 16) == sx(y, 16), sx(x, 16) > 5, x & 0xFFFF > y & 0xFFFF,
+              x & 0xFFFF == 65535, x & 0xFF == 200, x & 0xFF < y,
+              sx(x, 8) < 0, True, sx(y, 16) + 1):
+        r = r * 3 + int(d)
+    if y & 0xFFFF == 0:
+        r += 1
+    return s32(r * 3 + (x & 0xFF) + sx(x, 8) + 2 * 0x1234)
+
+
+TESTS['exec_scope.c'] = {
+    't_assign_cmp': (['i', 'i'], 'i', _assign_cmp),
+    't_label_block': (['i', 'i'], 'i', _label_block),
+    't_logic_widen': (['i', 'i'], 'i', _logic_widen),
+    't_narrow_widen': (['i', 'i'], 'i', _narrow_widen),
+    't_td_local': (['i', 'i'], 'i', lambda x, y: s32(x * 3 + y)),
+    't_td_param': (['i', 'i'], 'i', lambda x, y: s32(x - y)),
+    't_td_list': (['i', 'i'], 'i', lambda x, y: s32(x + y * 2 + 1)),
+    't_td_block': (['i', 'i'], 'i', lambda x, y: s32(x + y + 2)),
+    't_sw_default_first': (['i', 'i'], 'i', _sw_default_first),
+}
+
 
 TESTS['exec_init.c'] = {
     't_desig': (['i', 'i'], 'i',
@@ -1568,6 +1701,68 @@ def _switchx(x, y):
 TESTS['exec_init.c']['t_switchx'] = (['i', 'i'], 'i', lambda x, y: _switchx(x, y))
 
 
+AMIGA_KIND = {None: 0, 'i': 1, 'u': 1, 'f': 1, 'll': 2, 'ull': 2, 'd': 2, 'da': 3}
+
+
+def amiga_want(rkind, want):
+    if rkind is None:
+        return 0, 0
+    if rkind in ('ll', 'ull'):
+        v = want & ((1 << 64) - 1)
+        return v >> 32, v & M32
+    if rkind in ('d', 'da'):
+        return want >> 32, want & M32
+    return want & M32, 0
+
+
+def emit_amiga_driver(outdir, cfile, lines, meta):
+    """Write <base>_drv.c: every call of this run with its expected result.
+
+    Each call is one record in a flat table: header (function index << 16 |
+    kind << 8 | argument words), the argument words, then the expected D0
+    and D1.  ac_xcall.s makes the call and checks callee-saved registers and
+    the stack, like m68krun's regs=ok sp=ok."""
+    base = os.path.splitext(cfile)[0]
+    names = []
+    index = {}
+    chunks = [[]]                       # AC caps an initializer at 16384 items
+    for line, (fname, rkind, v, want) in zip(lines, meta):
+        parts = line.split()
+        sym = parts[1][1:]
+        if sym not in index:
+            index[sym] = len(names)
+            names.append(sym)
+        argw = [int(x, 16) for x in parts[2:]]
+        w0, w1 = amiga_want(rkind, want)
+        rec = [(index[sym] << 16) | (AMIGA_KIND[rkind] << 8) | len(argw)] + argw + [w0, w1]
+        if len(chunks[-1]) + len(rec) > 8000:
+            chunks.append([])
+        chunks[-1] += rec
+    out = ['/* generated by m68k_exec.py --emit-amiga: do not edit */',
+           '#include "amiga_exec.h"', '']
+    for n in names:
+        out.append('extern long %s();' % n)
+    out.append('')
+    out.append('static const struct xfn fns[] = {')
+    for n in names:
+        out.append('    { (long (*)())%s, "%s" },' % (n, n))
+    out.append('};')
+    for c, words in enumerate(chunks):
+        out.append('static const unsigned long calls%d[] = {' % c)
+        for i in range(0, len(words), 6):
+            out.append('    ' + ','.join('0x%xUL' % w for w in words[i:i + 6]) + ',')
+        out.append('    0xffffffffUL };')
+    out.append('static const unsigned long *const calls[] = {')
+    out.append('    ' + ', '.join('calls%d' % c for c in range(len(chunks))) + ', 0 };')
+    out.append('')
+    out.append('int main(void)')
+    out.append('{')
+    out.append('    return xrun("%s", fns, %d, calls);' % (cfile, len(names)))
+    out.append('}')
+    with open(os.path.join(outdir, base + '_drv.c'), 'w') as f:
+        f.write('\n'.join(out) + '\n')
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument('--cpu', type=int, default=68000)
@@ -1577,8 +1772,12 @@ def main():
     ap.add_argument('--file', help='run only this C file (e.g. exec_float.c)')
     ap.add_argument('--link', action='store_true',
                     help='link with alink (addsym) and run the load file')
+    ap.add_argument('--emit-amiga', metavar='DIR',
+                    help='write self-checking Amiga drivers (amiga_exec.py) instead of running')
     ap.add_argument('ccflags', nargs='*', help='extra AC flags')
     args = ap.parse_args()
+    if args.emit_amiga:
+        os.makedirs(args.emit_amiga, exist_ok=True)
 
     for tool in ('A68k', 'm68krun') + (('alink',) if args.link else ()):
         if not os.path.exists(os.path.join(TOOLS, tool)):
@@ -1596,8 +1795,11 @@ def main():
     for cfile, funcs in TESTS.items():
         if args.file and args.file != cfile:
             continue
-        obj = build(os.path.join(ROOT, 'src', 'unittest', 'exec', cfile), args.cpu, args.ccflags)
-        if args.link:
+        obj = None if args.emit_amiga else \
+            build(os.path.join(ROOT, 'src', 'unittest', 'exec', cfile), args.cpu, args.ccflags)
+        if args.emit_amiga:
+            sess = None
+        elif args.link:
             exe = obj[:-2] + '.exe'
             run([os.path.join(TOOLS, 'alink'), 'from', obj] + lib_objs
                 + ['library', ieee_lib, 'to', exe, 'addsym', 'quiet'])
@@ -1637,6 +1839,10 @@ def main():
                     words = ARG['i'](x) if kinds else []
                     lines.append('call _%s %s' % (fname, ' '.join('0x%x' % w for w in words)))
                     meta.append((fname, rkind, (x,), x if rkind else None))
+        if args.emit_amiga:
+            emit_amiga_driver(args.emit_amiga, cfile, lines, meta)
+            total_calls += len(meta)
+            continue
         if cfile in LIBSTAT and not args.only:
             lines.append('libstat')
         out = sess.batch(lines)
@@ -1644,7 +1850,12 @@ def main():
             stat = out.pop()
             opened = dict((kv.split('=')[0], int(kv.split('=')[1].split('/')[0]))
                           for kv in stat.split()[1:])
-            for lib, n in LIBSTAT[cfile].items():
+            want_libs = dict(LIBSTAT[cfile])
+            if '-math=68881' in args.ccflags:
+                # FPU code: float operations no longer open the single
+                # precision library (ma.lib's double functions still do)
+                want_libs['mathieeesingbas.library'] = 0
+            for lib, n in want_libs.items():
                 status = 'PASS' if opened.get(lib) == n else 'FAIL'
                 print('%s: %-16s opened %d time(s), want %d'
                       % (status, lib.split('.')[0], opened.get(lib, -1), n))

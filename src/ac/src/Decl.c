@@ -462,14 +462,21 @@ istypedef(TABLE *table)
     SYM            *sp;
 
     if (lastst == id) {
-        if (table != NULL) {
+        if (table != NULL && table != &lsyms && table != &gsyms) {
             sp = search(lastid, table->head);
             if (sp != NULL && sp->tp != NULL && sp->tp->type == bt_typedef)
                 return (sp->tp->btp);
         }
+        /*
+         * The innermost declaration of the name decides (C89 3.1.2.1):
+         * a block-scope variable or parameter named like a file-scope
+         * typedef hides it, e.g. "struct IntuiMessage *Msg;" under the
+         * NDK's "typedef ... *Msg".
+         */
         sp = search(lastid, lsyms.head);
-        if (sp != NULL && sp->tp != NULL && sp->tp->type == bt_typedef)
-            return (sp->tp->btp);
+        if (sp != NULL)
+            return ((sp->tp != NULL && sp->tp->type == bt_typedef)
+                    ? sp->tp->btp : NULL);
         sp = search(lastid, gsyms.head);
         if (sp != NULL && sp->tp != NULL && sp->tp->type == bt_typedef)
             return (sp->tp->btp);
@@ -1776,13 +1783,12 @@ declbegin(table, st)
     TABLE          *table;
     int             st; /* enum e_sym -- int width for ac-self params */
 {
-    TYP            *tp;
-
-    tp = istypedef(table);
-
-    if (tp != NULL)
-        return (FALSE);
-
+    /*
+     * Called only after the comma of a declarator list, where C always
+     * expects a declarator: a name that is a typedef in an outer scope
+     * is the new identifier ("double CurrSeg[3], Point[3];").
+     */
+    table = table;
     return st == star || st == id || st == openpa || st == openbr;
 }
 

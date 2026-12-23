@@ -145,11 +145,14 @@ def main():
         os.path.join(PORT_DIR, 'tls_test_support.c'),
         os.path.join(AMITLS_PORT, 'atls_mbedtls_libc.c'),
         ca_c)]
-    skip = ('emu_support.o', 'emu_cswitch.o', 'ac_string.o', 'probe.o')
+    skip = ('emu_support.o', 'emu_cswitch.o', 'ac_string.o', 'probe.o',
+            'atls_mbedtls_libc.o')
     objs = [o for o in sorted(glob.glob(os.path.join(outdir, '*.o'))) if not o.endswith(skip)]
-    # the AC runtime units amitls.library links (makefile.ac RT_OBJS)
+    # AC runtime units amitls.library links, plus emu_alloc for
+    # emu_AllocVec (m68krun guarded heap used by tls_test_support.c).
     crt = [o for o in mx.crt_objects()[0] if os.path.basename(o) in (
-        'ac_lmath.o', 'ac_llmath.o', 'ac_string.o', 'ac_cswitch.o')]
+        'ac_lmath.o', 'ac_llmath.o', 'ac_string.o', 'ac_cswitch.o',
+        'emu_alloc.o')]
     cmd = [os.path.join(mx.TOOLS, 'm68krun'), '-t', a.cycles, '-c', str(a.cpu)] + objs + extra + crt
     certs = os.path.join(test_dir, 'certs')
     bad = 0

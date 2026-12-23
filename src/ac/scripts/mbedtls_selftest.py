@@ -92,7 +92,8 @@ def main():
         # the runtime units amitls.library links: exec_support.o has its
         # own memcpy & co, and the float units are not needed
         crt = [o for o in crt if os.path.basename(o) in (
-            'ac_lmath.o', 'ac_llmath.o', 'ac_string.o', 'ac_cswitch.o')]
+            'ac_lmath.o', 'ac_llmath.o', 'ac_string.o', 'ac_cswitch.o',
+            'emu_alloc.o')]
     cmd = [os.path.join(mx.TOOLS, 'm68krun'), '-t', a.cycles, '-c', str(a.cpu)] + (['-T'] if a.trace else []) + objs + [eo] + crt
     bad = 0
     for t in tests:

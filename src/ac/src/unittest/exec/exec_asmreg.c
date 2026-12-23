@@ -256,3 +256,66 @@ long t_as_open(long x, long y)
         return -1;
     return lib.open;
 }
+
+/* #pragma libcall with 8 to 11 arguments, through a jump table made here */
+extern char *ManyBase;
+char *ManyBase;
+static short many_lib[12];
+
+long many8(long, long, long, long, long, long, long, long);
+long many9(long, long, long, long, long, long, long, long, long);
+long many11(long, long, long, long, long, long, long, long, long, long, long);
+#pragma libcall ManyBase many8 6 5432109808
+#pragma libcall ManyBase many9 c 543210A9809
+#pragma libcall ManyBase many11 12 A76543291080B
+
+long __asm m8(register __a0 long a, register __a1 long b, register __d0 long c,
+              register __d1 long d, register __d2 long e, register __d3 long f,
+              register __d4 long g, register __d5 long h)
+{
+    return a + b * 2 + c * 3 + d * 4 + e * 5 + f * 6 + g * 7 + h * 8;
+}
+
+long __asm m9(register __a0 long a, register __a1 long b, register __a2 long c,
+              register __d0 long d, register __d1 long e, register __d2 long f,
+              register __d3 long g, register __d4 long h, register __d5 long i)
+{
+    return a + b * 2 + c * 3 + d * 4 + e * 5 + f * 6 + g * 7 + h * 8 + i * 9;
+}
+
+long __asm m11(register __a0 long a, register __d0 long b, register __d1 long c,
+               register __a1 long d, register __d2 long e, register __d3 long f,
+               register __d4 long g, register __d5 long h, register __d6 long i,
+               register __d7 long j, register __a2 long k)
+{
+    return a + b * 2 + c * 3 + d * 4 + e * 5 + f * 6 + g * 7 + h * 8 + i * 9
+        + j * 10 + k * 11;
+}
+
+static void many_open(void)
+{
+    ManyBase = (char *) &many_lib[9];
+    many_lib[0] = many_lib[3] = many_lib[6] = 0x4EF9;      /* jmp abs.l */
+    *(long *) &many_lib[1] = (long) m11;                    /* -18 */
+    *(long *) &many_lib[4] = (long) m9;                     /* -12 */
+    *(long *) &many_lib[7] = (long) m8;                     /* -6 */
+}
+
+long t_many8(long x, long y)
+{
+    many_open();
+    return many8(x, y, x + 1, y + 2, x + 3, y + 4, x + 5, y + 6) + y;
+}
+
+long t_many9(long x, long y)
+{
+    many_open();
+    return many9(x, y, x + 1, y + 2, x + 3, y + 4, x + 5, y + 6, x + 7) + y;
+}
+
+long t_many11(long x, long y)
+{
+    many_open();
+    return many11(x, y, x + 1, y + 2, x + 3, y + 4, x + 5, y + 6, x + 7, y + 8,
+                  x + 9) + y;
+}

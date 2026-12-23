@@ -130,7 +130,8 @@ sb += """* Single-precision helpers for AC (GenFloat): D0 op D1 -> D0, D2/D3/A6
 *
 *   .FSadd .FSsub .FSmul .FSdiv   D0 = D0 op D1
 *   .FSneg .Fl2s .Fs2l            D0 = f(D0)
-*   .FScmp                        D0 = -1/0/1 (D0 vs D1), flags set
+*   .FScmp                        D0 = -1/0/1 (D0 vs D1), 2 if either is
+*                                 a NaN (unordered); flags set
 *
 * Assemble: A68k -ocrt/ac_ieeesb.o crt/ac_ieeesb.s
 *
@@ -143,8 +144,58 @@ for nm, lvo in (('.FSadd', 66), ('.FSsub', 72), ('.FSmul', 78), ('.FSdiv', 84),
     sb += "\tXDEF\t%s\n" % nm
 sb += "\n"
 for nm, lvo in (('.FSadd', 66), ('.FSsub', 72), ('.FSmul', 78), ('.FSdiv', 84),
-                ('.FSneg', 60), ('.Fl2s', 36), ('.Fs2l', 30), ('.FScmp', 42)):
+                ('.FSneg', 60), ('.Fl2s', 36), ('.Fs2l', 30)):
     sb += "%s:\n\tmove.l\tA6,-(A7)\n\tmovea.l\t_MathIeeeSingBasBase,A6\n\tjsr\t-%d(A6)\n\tmovea.l\t(A7)+,A6\n\trts\n\n" % (nm, lvo)
+sb += """* .FScmp: D0 vs D1 in integer code, no library call: IEEE singles
+* order as sign-magnitude integers.  A NaN on either side (bits << 1
+* above $FF000000) returns 2, unordered; +0 and -0 are equal.
+.FScmp:
+\tmove.l\tD2,A1
+\tmove.l\tD0,D2
+\tadd.l\tD2,D2
+\tcmpi.l\t#$FF000000,D2
+\tbhi.s\tFScmp_nan
+\tmove.l\tD1,D2
+\tadd.l\tD2,D2
+\tcmpi.l\t#$FF000000,D2
+\tbhi.s\tFScmp_nan
+\tmove.l\tD0,D2
+\teor.l\tD1,D2
+\tbmi.s\tFScmp_sgn
+\tcmp.l\tD1,D0
+\tbeq.s\tFScmp_eq
+\tbcs.s\tFScmp_lo
+\tmoveq\t#1,D2
+\tbra.s\tFScmp_fix
+FScmp_lo:
+\tmoveq\t#-1,D2
+FScmp_fix:
+\ttst.l\tD0
+\tbpl.s\tFScmp_out
+\tneg.l\tD2
+FScmp_out:
+\tmove.l\tD2,D0
+\tmove.l\tA1,D2
+\ttst.l\tD0
+\trts
+FScmp_sgn:
+\tmove.l\tD0,D2
+\tor.l\tD1,D2
+\tadd.l\tD2,D2
+\tbeq.s\tFScmp_eq
+\tmoveq\t#1,D2
+\ttst.l\tD0
+\tbpl.s\tFScmp_out
+\tmoveq\t#-1,D2
+\tbra.s\tFScmp_out
+FScmp_eq:
+\tmoveq\t#0,D2
+\tbra.s\tFScmp_out
+FScmp_nan:
+\tmoveq\t#2,D2
+\tbra.s\tFScmp_out
+
+"""
 sb += "\tEND\n"
 write('ac_ieeesb.s', sb)
 
@@ -191,7 +242,8 @@ fd += """* GenFloat soft-float ABI (unchanged from math.lib): left operand in
 * clobbered.  -math=inline emits the library calls in place instead.
 *
 *   .FDadd .FDsub .FDmul .FDdiv   D0:D1 op (A0)
-*   .FDcmp                        D0 = -1/0/1, flags set
+*   .FDcmp                        D0 = -1/0/1, 2 if either is a NaN
+*                                 (unordered); flags set
 *   .FDneg                        D0:D1 = -D0:D1
 *   .Fl2d   D0 (long) -> D0:D1     .Fd2l  D0:D1 -> D0 (truncated)
 *   .Fd2s   D0:D1 -> D0 (single, round to nearest even; results below
@@ -207,11 +259,11 @@ fd += """* GenFloat soft-float ABI (unchanged from math.lib): left operand in
 
 \tXREF\t_MathIeeeDoubBasBase
 """
-binops = (('.FDadd', 66), ('.FDsub', 72), ('.FDmul', 78), ('.FDdiv', 84), ('.FDcmp', 42))
+binops = (('.FDadd', 66), ('.FDsub', 72), ('.FDmul', 78), ('.FDdiv', 84))
 unops = (('.FDneg', 60), ('.Fl2d', 36), ('.Fd2l', 30))
 for nm, lvo in binops + unops:
     fd += "\tXDEF\t%s\n" % nm
-fd += "\tXDEF\t.Fd2s\n\tXDEF\t.Fs2d\n"
+fd += "\tXDEF\t.FDcmp\n\tXDEF\t.Fd2s\n\tXDEF\t.Fs2d\n"
 for nm in ('fabs', 'floor', 'ceil'):
     fd += "\tXDEF\t_%s\n\tXDEF\t___LIBCALL_%s\n" % (nm, nm)
 fd += "\n"
@@ -219,7 +271,74 @@ for nm, lvo in binops:
     fd += "%s:\n\tmovem.l\tD2-D3/A6,-(A7)\n\tmovem.l\t(A0),D2-D3\n\tmovea.l\t_MathIeeeDoubBasBase,A6\n\tjsr\t-%d(A6)\n\tmovem.l\t(A7)+,D2-D3/A6\n\trts\n\n" % (nm, lvo)
 for nm, lvo in unops:
     fd += "%s:\n\tmove.l\tA6,-(A7)\n\tmovea.l\t_MathIeeeDoubBasBase,A6\n\tjsr\t-%d(A6)\n\tmovea.l\t(A7)+,A6\n\trts\n\n" % (nm, lvo)
-fd += """_fabs:
+fd += """* .FDcmp: D0:D1 vs (A0) in integer code, no library call: IEEE
+* doubles order as sign-magnitude integers.  A NaN on either side (high
+* word << 1 above $FFE00000, or equal with a non-zero low word) returns
+* 2, unordered; +0 and -0 are equal (checked only when the signs
+* differ: same-sign zeros are equal as integers).
+.FDcmp:
+\tmove.l\tD2,A1
+\tmove.l\tD0,D2
+\tadd.l\tD2,D2
+\tcmpi.l\t#$FFE00000,D2
+\tbcs.s\tFDcmp_l
+\tbhi.s\tFDcmp_nan
+\ttst.l\tD1
+\tbne.s\tFDcmp_nan
+FDcmp_l:
+\tmove.l\t(A0),D2
+\tadd.l\tD2,D2
+\tcmpi.l\t#$FFE00000,D2
+\tbcs.s\tFDcmp_r
+\tbhi.s\tFDcmp_nan
+\ttst.l\t4(A0)
+\tbne.s\tFDcmp_nan
+FDcmp_r:
+\tmove.l\t(A0),D2
+\teor.l\tD0,D2
+\tbmi.s\tFDcmp_sgn
+\tcmp.l\t(A0),D0
+\tbne.s\tFDcmp_ne
+\tcmp.l\t4(A0),D1
+\tbeq.s\tFDcmp_eq
+FDcmp_ne:
+\tbcs.s\tFDcmp_lo
+\tmoveq\t#1,D2
+\tbra.s\tFDcmp_fix
+FDcmp_lo:
+\tmoveq\t#-1,D2
+FDcmp_fix:
+\ttst.l\tD0
+\tbpl.s\tFDcmp_out
+\tneg.l\tD2
+FDcmp_out:
+\tmove.l\tD2,D0
+\tmove.l\tA1,D2
+\ttst.l\tD0
+\trts
+FDcmp_sgn:
+\tmove.l\tD0,D2
+\tadd.l\tD2,D2
+\tor.l\tD1,D2
+\tor.l\t4(A0),D2
+\tbne.s\tFDcmp_ns
+\tmove.l\t(A0),D2
+\tadd.l\tD2,D2
+\tbeq.s\tFDcmp_eq
+FDcmp_ns:
+\tmoveq\t#1,D2
+\ttst.l\tD0
+\tbpl.s\tFDcmp_out
+\tmoveq\t#-1,D2
+\tbra.s\tFDcmp_out
+FDcmp_eq:
+\tmoveq\t#0,D2
+\tbra.s\tFDcmp_out
+FDcmp_nan:
+\tmoveq\t#2,D2
+\tbra.s\tFDcmp_out
+
+_fabs:
 ___LIBCALL_fabs:
 \tmovem.l\t4(A7),D0-D1
 \tbclr\t#31,D0

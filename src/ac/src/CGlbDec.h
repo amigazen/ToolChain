@@ -49,7 +49,7 @@ extern struct OptTab {
     int         Parms;          /* PARMS_STACK / REGISTER / BOTH */
     int         Cpu020;         /* CPU number: 68020+ = muls.l/divs.l code */
     int         CodeFar;        /* SAS/C code=far: jsr, not bsr, in-file */
-    int         MathCall;       /* MATH_AUTO / MATH_STUB / MATH_INLINE */
+    int         MathCall;       /* MATH_AUTO / MATH_STUB / MATH_INLINE / MATH_68881 */
     int         DataNear;       /* SAS/C data=near: globals as sym(A4) */
 }       Options;
 
@@ -86,6 +86,7 @@ extern struct OptTab {
 #define MATH_AUTO       0
 #define MATH_STUB       1
 #define MATH_INLINE     2
+#define MATH_68881      3       /* FPU instructions (68020+ with 68881/2, 040, 080) */
 #define IEEE_A0         0       /* gen_ieee_call: right operand at (A0) */
 #define IEEE_REG        1       /* operands in D0[/D1] */
 #define OPT_REF(off) (*(int *) ((char *) &Options + (off)))

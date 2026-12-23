@@ -413,7 +413,7 @@ math_inline()
     m = OPT_REF(OPT_OFF_MathCall);
     if (m == MATH_INLINE)
         return 1;
-    return m == MATH_AUTO && OPT_REF(OPT_OFF_Optimize);
+    return (m == MATH_AUTO || m == MATH_68881) && OPT_REF(OPT_OFF_Optimize);
 }
 
 void
@@ -546,7 +546,7 @@ gen_pragma_lvo(ptr, argbytes, is_tag, local_base)
     int             len;
     int             num;
     int             ret;
-    int             regs[8];
+    int             regs[16];
     long            liboffset;
 
     len = strlen(LIBCALL_ARGS(ptr));
@@ -558,9 +558,8 @@ gen_pragma_lvo(ptr, argbytes, is_tag, local_base)
         num = 0;
     if (ret < 0)
         ret = 0;
-    num &= 0x7;
-    if (num > 8)
-        num = 8;
+    if (num > 15)               /* one hex digit: BltBitMap takes 11 */
+        num = 15;
 
     /*
      * PreProc reverse_args already stored first-param-first

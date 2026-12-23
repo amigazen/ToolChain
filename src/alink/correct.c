@@ -597,7 +597,28 @@ void correction(struct LinkerContext *ctx)
                 case EXT_DEXT32:
                 case EXT_DEXT16:
                 case EXT_DEXT8:
-                    if (xdef->xdef_sec) {
+                    if (xdef_is_abs(xdef)) {
+                        /*
+                         * Absolute symbol (e.g. an _LVO equate) used as a
+                         * displacement: "jsr _LVOOpenLibrary(a6)" in
+                         * amiga.lib's checkrexx.  Blink stores the value
+                         * as is, with no A4 base.
+                         */
+                        value = xdef_value(xdef);
+                        if (xref->xref_type == EXT_DEXT32) {
+                            write_be32(data + addr, read_be32(data + addr) + value);
+                        } else if (xref->xref_type == EXT_DEXT16) {
+                            unsigned long w = ((unsigned long)data[addr] << 8) | data[addr + 1];
+                            fits(ctx, xref->xref_hunk, addr,
+                                (long)(short)w + s32(value), -32768L, 32767L,
+                                "16-bit absolute displacement", alink_symname(xref->xref_ptr));
+                            w = (w + value) & 0xFFFFUL;
+                            data[addr] = (unsigned char)(w >> 8);
+                            data[addr + 1] = (unsigned char)w;
+                        } else {
+                            data[addr] = (unsigned char)((data[addr] + value) & 0xFFUL);
+                        }
+                    } else if (xdef->xdef_sec) {
                         /* from _LinkerDB, which is NEAR_BIAS into the section */
                         unsigned long vo = xdef_value(xdef) - (unsigned long)NEAR_BIAS;
                         if (xdef->xdef_sec != near_base_sec(ctx)) {

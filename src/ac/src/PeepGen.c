@@ -248,7 +248,7 @@ peep_ext_max(ap, len)
         return 0;
     switch (ap->mode) {
     case am_dreg: case am_areg: case am_ind: case am_ainc: case am_adec:
-    case am_freg: case am_pair:
+    case am_freg: case am_pair: case am_fpreg:
         return 0;
     case am_mask:
         return 2;
@@ -549,7 +549,7 @@ peep_sp_ok(ap)
     case am_indx: case am_indx2:
         return ap->offset != NULL && ap->offset->nodetype == en_icon;
     case am_dreg: case am_immed: case am_direct: case am_mask:
-    case am_freg: case am_pair:
+    case am_freg: case am_pair: case am_fpreg:
         return 1;           /* D7, not A7 */
     default:
         return 0;           /* A7 itself, (A7), (A7)+ */
@@ -1260,7 +1260,8 @@ of_frame_a5(ap)
     if ((int) ap->preg == AREG_FRAME && ap->mode != am_dreg
         && ap->mode != am_immed
         && ap->mode != am_direct && ap->mode != am_mask
-        && ap->mode != am_freg && ap->mode != am_pair)
+        && ap->mode != am_freg && ap->mode != am_pair
+        && ap->mode != am_fpreg)
         ap->preg = (enum e_am) 5;
 }
 
@@ -1726,6 +1727,8 @@ equal_address(ap1, ap2)
     switch (ap1->mode) {
     case am_freg:
         return TRUE;
+    case am_fpreg:
+        return ap1->preg == ap2->preg;
     case am_areg:
     case am_dreg:
     case am_ainc:
@@ -2788,7 +2791,8 @@ peep_is_bcc(op)
     case op_bne: case op_bpl: case op_bvc: case op_bvs:
         return 1;
     default:
-        return 0;
+        /* 68881 FBcc: a conditional branch on the FPU condition codes */
+        return is_fpu_bcc(op);
     }
 }
 
@@ -3146,6 +3150,9 @@ static int
 peep_bytes(ip)
     struct ocode   *ip;
 {
+    /* an FPU .d (or .x) access is 8 bytes; .s / .l are 4 */
+    if (is_fpu_op(ip->opcode) && ip->length >= FP_D)
+        return 8;
     return (ip->length == 1 || ip->length == 2) ? ip->length : 4;
 }
 
@@ -3226,7 +3233,7 @@ peep_writes_mem(ip)
         return 0;
     switch (ap->mode) {
     case am_dreg: case am_areg: case am_immed: case am_freg: case am_pair:
-    case am_mask:
+    case am_mask: case am_fpreg:
         return 0;
     case am_adec:
         return (int) ap->preg != 7;     /* pushes go below the frame */
@@ -3761,7 +3768,7 @@ xj_amode_eq(a, b)
         return 0;
     switch (a->mode) {
     case am_dreg: case am_areg: case am_ind: case am_ainc: case am_adec:
-    case am_freg:
+    case am_freg: case am_fpreg:
         return 1;
     case am_mask:
         return a->offset == b->offset;

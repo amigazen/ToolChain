@@ -93,6 +93,10 @@ Usage: AC [options] file...
     -math=inline      Call the IEEE maths libraries in place (default
                       when optimizing)
     -math=stub        Call the smaller .FD/.FS helpers instead
+    -math=68881       Use FPU instructions (68881/68882, 68040, 68080);
+                      implies -cpu=68020 (also MATH=68881, -m68881).
+                      Doubles are still returned in D0:D1, so FPU code
+                      links with libraries built without it
     -defer=KB         Compiler memory for holding functions back until
                       the end of the file, so that functions defined
                       later can be inlined into them (default 128;
