@@ -319,3 +319,92 @@ long t_many11(long x, long y)
     return many11(x, y, x + 1, y + 2, x + 3, y + 4, x + 5, y + 6, x + 7, y + 8,
                   x + 9) + y;
 }
+
+/*
+ * Result type of a #pragma libcall / flibcall whose prototype comes first,
+ * as in the NDK's proto/ headers (clib/, then pragmas/): the call was an
+ * int, so FindTask(0)->tc_Node was "No Pointer", and a double or 64-bit
+ * result was converted from D0.
+ */
+struct ResNode {
+    long            pad;
+    char           *name;
+};
+struct ResTask {
+    short           type;
+    struct ResNode  node;
+    long            val;
+};
+
+struct ResTask *res_find(long i);
+struct ResTask *res_ffind(long i);
+long long       res_ll(long a, long b);
+double          res_dbl(long i);
+
+extern char    *ResBase;
+#pragma libcall ResBase res_find 6 901
+#pragma flibcall ResBase res_ffind 6 901
+#pragma libcall ResBase res_ll c 1002
+#pragma libcall ResBase res_dbl 12 001
+
+char           *ResBase;
+static short    res_lib[10];
+static struct ResTask res_task[2];
+
+struct ResTask *__asm rs_find(register __a1 long i)
+{
+    return &res_task[i];
+}
+
+long long __asm rs_ll(register __d0 long a, register __d1 long b)
+{
+    return ((long long) a << 32) | (unsigned long) b;
+}
+
+double __asm rs_dbl(register __d0 long i)
+{
+    return i ? 2.5 : -1.5;
+}
+
+static void res_open(long x, long y)
+{
+    ResBase = (char *) &res_lib[9];
+    res_lib[0] = res_lib[3] = res_lib[6] = 0x4EF9;         /* jmp abs.l */
+    *(long *) &res_lib[1] = (long) rs_dbl;                  /* -18 */
+    *(long *) &res_lib[4] = (long) rs_ll;                   /* -12 */
+    *(long *) &res_lib[7] = (long) rs_find;                 /* -6 */
+    res_task[0].node.name = (char *) x;
+    res_task[1].node.name = (char *) y;
+    res_task[0].val = x ^ y;
+    res_task[1].val = x - y;
+}
+
+long t_res_arrow(long x, long y)
+{
+    res_open(x, y);
+    return (long) res_find(0)->node.name * 3
+        + (long) (res_find(1))->node.name * 5
+        + (*res_find(0)).val * 7 + res_find(0)[1].val * 11
+        + (res_find(0) + 1)->val * 13
+        + (long) res_ffind(1)->node.name * 17;
+}
+
+long t_res_store(long x, long y)
+{
+    res_open(x, y);
+    res_find(1)->val = x + 1;
+    (res_find(0))->val += y;
+    return res_task[1].val * 3 + res_task[0].val;
+}
+
+long long t_res_ll(long x, long y)
+{
+    res_open(x, y);
+    return res_ll(x, y) + 1;
+}
+
+long t_res_dbl(long x, long y)
+{
+    res_open(x, y);
+    return (long) (res_dbl(x & 1) * 2.0) + sizeof(res_dbl(0)) * 100;
+}

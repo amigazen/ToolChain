@@ -45,8 +45,11 @@
 #include    "Cglbdec.h"
 #include    "FrontEnd.h"
 #include    "ErrRexx.h"
+#include    "PpToken.h"
 
-#define LINDEPTH    20
+extern int      in_function;    /* Func.c */
+
+#define LINDEPTH    64
 
 extern char    *itoa();
 extern SYM     *search();
@@ -140,6 +143,8 @@ int             dbxlnum = 0;    /* Line number for DBX      */
 int             current_column = 1;  /* Current column position */
 unsigned char  *linstack[LINDEPTH]; /* stack for substitutions      */
 unsigned char   chstack[LINDEPTH];  /* place to save lastch     */
+/* the macros each substitution came from (PpToken.h) */
+static struct pp_hide *hidestack[LINDEPTH];
 
 /*
  * Amiga source is Latin-1.  UTF-8 from modern editors is common in comments;
@@ -432,9 +437,12 @@ static int      splice_lines = 0;
 static int
 splice_line()
 {
-    int             n, k, len;
+    int             n, k, len, seg, quote;
+    char           *p;
 
     n = 0;
+    seg = 0;
+    quote = 0;
     for (;;) {
         len = (int) strlen(in_line);
         if (len >= 2 && in_line[len - 2] == '\\' && in_line[len - 1] == '\n')
@@ -444,6 +452,26 @@ splice_line()
             k = len - 3;
         else
             break;
+        /*
+         * Long macros line their backslashes up: outside a string one
+         * blank before the backslash is as good as sixty, and MAX_LINE
+         * goes further.
+         */
+        for (p = in_line + seg; p < in_line + k; p++) {
+            if (quote != 0 && *p == '\\' && p + 1 < in_line + k)
+                ++p;
+            else if (quote != 0) {
+                if (*p == quote)
+                    quote = 0;
+            }
+            else if (*p == '"' || *p == '\'')
+                quote = *p;
+        }
+        if (quote == 0)
+            while (k >= 2 && (in_line[k - 1] == ' ' || in_line[k - 1] == '\t')
+                   && (in_line[k - 2] == ' ' || in_line[k - 2] == '\t'))
+                --k;
+        seg = k;
         if (k >= MAX_LINE - 8)
             break;              /* no room: leave the backslash */
         if (fgets(in_line + k, MAX_LINE - 1 - k, input) == NULL) {
@@ -1600,10 +1628,16 @@ restart:            /* we come back here after comments */
         lastst = eof;
     else if (lastch >= '0' && lastch <= '9')
         getnumber();
+    else if (lastch == PP_NOEXP) {      /* a name already expanded once */
+        getch();
+        getid();
+    }
     else if (isidch(lastch)) {
         int             prevst;
+        struct pp_hide *hide;   /* of the text the name starts in */
 
         prevst = lastst;
+        hide = lstackptr > 0 ? hidestack[lstackptr - 1] : NULL;
         getid();
         /*
          * In #if/#elif, `defined` is an operator, never a macro name.
@@ -1624,8 +1658,14 @@ restart:            /* we come back here after comments */
          */
         if (!inpreproc && (sp = search(lastid, defsyms.head)) != NULL
             && !((prevst == kw_struct || prevst == kw_union
-                  || prevst == kw_enum) && pragma_alias(sp))) {
+                  || prevst == kw_enum) && pragma_alias(sp))
+            && !pp_hidden(hide, sp)) {
+            pp_call_hide = hide;
+            i = lstackptr;
             loc = (unsigned char *) prepdefine(sp);
+            /* a call that ends in the text around it takes that context */
+            if (sp->tp != NULL && lstackptr < i)
+                hide = lstackptr > 0 ? hidestack[lstackptr - 1] : NULL;
             if (loc != NULL) {
                 if (lstackptr >= LINDEPTH) {
                     error(ERR_DEFINE, NULL);
@@ -1635,6 +1675,7 @@ restart:            /* we come back here after comments */
                 }
                 else {
                     linstack[lstackptr] = lptr;
+                    hidestack[lstackptr] = pp_hide_add(hide, sp);
                     chstack[lstackptr++] = lastch;
                     lptr = loc;
                     getch();
@@ -2001,6 +2042,29 @@ restart:            /* we come back here after comments */
         /* GCC __extension__ only silences -pedantic: no token at all */
         else if (lastst == id && strcmp(lastid, "__extension__") == 0)
             getsym();
+        /* C99 _Pragma("..."): none of GCC's pragmas means anything here */
+        else if (lastst == id && !inpreproc && strcmp(lastid, "_Pragma") == 0) {
+            getsym();
+            if (lastst == openpa)
+                getsym();
+            if (lastst == sconst)
+                getsym();
+            else
+                error(ERR_SYNTAX, "_Pragma needs a string literal");
+            if (lastst == closepa)
+                getsym();
+            else
+                error(ERR_PUNCT, NULL);
+        }
+        /* C99 6.4.2.2: the name of the function being compiled */
+        else if (lastst == id && in_function && lastfunc != NULL && !inpreproc
+                 && (strcmp(lastid, "__func__") == 0
+                     || strcmp(lastid, "__FUNCTION__") == 0
+                     || strcmp(lastid, "__PRETTY_FUNCTION__") == 0)) {
+            strcpy(laststr, lastfunc->name);
+            laststr_len = (int) strlen(laststr);
+            lastst = sconst;
+        }
     }
 }
 

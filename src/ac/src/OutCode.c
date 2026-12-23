@@ -336,6 +336,17 @@ putsingle(d)
     fprintf( output, "%d", temp.ival[0] );
 }
 
+/* the IEEE single bits of d, for data output */
+long
+single_bits(d)
+    double          d;
+{
+    union double_int temp;
+
+    temp.fval = d;
+    return (long) temp.ival[0];
+}
+
 void
 putdouble(d)
     double          d;
@@ -1207,7 +1218,8 @@ gen_labref(n, offset)
     if (gentype == longgen && outcol < 58) {
         fprintf( output, ",L%d", n );
         if (offset != 0) {
-            fprintf( output, "%c%d", (offset > 0) ? '+' : '-', offset );
+            fprintf( output, "%c%d", (offset > 0) ? '+' : '-',
+                     (offset > 0) ? offset : -offset );
         }
         outcol += 6;
     }
@@ -1215,7 +1227,8 @@ gen_labref(n, offset)
         nl();
         fprintf( output, "\tDC.l\tL%d", n );
         if (offset != 0) {
-            fprintf( output, "%c%d", (offset > 0) ? '+' : '-', offset );
+            fprintf( output, "%c%d", (offset > 0) ? '+' : '-',
+                     (offset > 0) ? offset : -offset );
         }
         outcol = 22;
         gentype = longgen;

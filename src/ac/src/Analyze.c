@@ -778,6 +778,18 @@ ra_reg_ok(csp, reg)
     return 1;
 }
 
+/*
+ * A char or short variable needs a data register: move.b has no address
+ * register form, and move.w to one sign-extends.
+ */
+static int
+ra_narrow(ep)
+    struct enode   *ep;
+{
+    return ep->nodetype == en_b_ref || ep->nodetype == en_ub_ref
+        || ep->nodetype == en_w_ref || ep->nodetype == en_uw_ref;
+}
+
 /* the first register of lo..hi (and A6 if a6) that csp may have, or -1 */
 static int
 ra_pick(csp, lo, hi, a6)
@@ -913,10 +925,11 @@ allocate(void)
             /* a parameter in D2-D7/A2/A3/A6 stays where it arrives */
             pr = ra_fn != NULL ? ra_param_slot(ra_fn, csp->exp) : -1;
             if (((pr >= 2 && pr <= 7 && lvalue(csp->exp))
-                 || pr == 10 || pr == 11 || (pr == 14 && a6_ok))
+                 || ((pr == 10 || pr == 11 || (pr == 14 && a6_ok))
+                     && !ra_narrow(csp->exp)))
                 && ra_reg_ok(csp, pr))
                 csp->reg = pr;
-            if (csp->reg == -1 && csp->duses > 0)
+            if (csp->reg == -1 && csp->duses > 0 && !ra_narrow(csp->exp))
                 csp->reg = ra_pick(csp, 10, 11, a6_ok);
             if (csp->reg == -1 && lvalue(csp->exp))
                 csp->reg = ra_pick(csp, 2, 7, 0);

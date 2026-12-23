@@ -643,6 +643,271 @@ peep_defer_pop()
     }
 }
 
+/*
+ * Code no path reaches (statements after a return, a loop only entered by
+ * one): removed.  The passes that follow registers and the stack depth
+ * start from reachable labels, so it was left half translated.
+ */
+static char    *ur_lab;
+static long     ur_nlab;
+static int      ur_new;
+
+static void
+ur_mark(ep)
+    struct enode   *ep;
+{
+    if (ep == NULL)
+        return;
+    if (ep->nodetype == en_labcon) {
+        if (ep->v.i >= 0 && ep->v.i < ur_nlab && !ur_lab[ep->v.i]) {
+            ur_lab[ep->v.i] = 1;
+            ur_new = 1;
+        }
+    }
+    else if (ep->nodetype == en_add || ep->nodetype == en_sub) {
+        ur_mark(ep->v.p[0]);
+        ur_mark(ep->v.p[1]);
+    }
+}
+
+static void
+ur_operand(ap)
+    struct amode   *ap;
+{
+    if (ap == NULL)
+        return;
+    switch (ap->mode) {
+    case am_direct: case am_immed: case am_xpc:
+    case am_indx: case am_indx2: case am_indx3:
+        ur_mark(ap->offset);
+        break;
+    }
+}
+
+static void
+peep_unreached()
+{
+    struct ocode   *p, *nx;
+    int             live, del;
+
+    ur_nlab = 0;
+    for (p = peep_head; p != NULL; p = p->fwd) {
+        if (p->opcode == op_asm)
+            return;
+        if (p->opcode == op_label && (long) p->oper1 >= ur_nlab)
+            ur_nlab = (long) p->oper1 + 1;
+    }
+    if (ur_nlab == 0)
+        return;
+    ur_lab = (char *) xalloc((int) ur_nlab);
+    memset(ur_lab, 0, (size_t) ur_nlab);
+    /* the last round, with nothing new to learn, deletes */
+    ur_new = 1;
+    do {
+        del = !ur_new;
+        ur_new = 0;
+        live = 1;
+        for (p = peep_head; p != NULL; p = nx) {
+            nx = p->fwd;
+            if (p->opcode == op_label) {
+                /*
+                 * live: 0 dead, 1 code, 2 a jump table may follow (after
+                 * a jmp), 3 the same at a label that is used
+                 */
+                if (ur_lab[(long) p->oper1])
+                    live = live >= 2 ? 3 : 1;
+                continue;
+            }
+            if (live >= 2) {
+                if (p->opcode == op_dc)
+                    live = 2;
+                else if (!is_comment(p->opcode))
+                    live = live == 3;
+            }
+            if (live == 0 && p->opcode != op_link && p->opcode != op_unlk
+                && !is_comment(p->opcode)) {
+                if (del)
+                    peep_delete(p);
+                continue;
+            }
+            if (live == 0)
+                continue;
+            ur_operand(p->oper1);
+            ur_operand(p->oper2);
+            switch (p->opcode) {
+            case op_jmp:
+                live = 2;
+                break;
+            case op_bra: case op_rts: case op_rte: case op_rtr:
+                live = 0;
+                break;
+            }
+        }
+    } while (!del);
+}
+
+/* insert op.l #k,<dst> after p; returns the new instruction */
+static struct ocode *
+far_insert(p, op, k, dst)
+    struct ocode   *p;
+    enum e_op       op;
+    long            k;
+    struct amode   *dst;
+{
+    struct ocode   *np;
+
+    np = (struct ocode *) xalloc(sizeof(struct ocode));
+    np->opcode = op;
+    np->length = 4;
+    np->oper1 = make_immed(k);
+    np->oper2 = dst;
+    np->fwd = p->fwd;
+    np->back = p;
+    if (p->fwd != NULL)
+        p->fwd->back = np;
+    else
+        peep_tail = np;
+    p->fwd = np;
+    return np;
+}
+
+/* is ap d(An) with d out of (d16,An)'s reach?  *off is d */
+static int
+far_operand(ap, off)
+    struct amode   *ap;
+    long           *off;
+{
+    if (ap == NULL || ap->offset == NULL)
+        return 0;
+    if (ap->mode == am_direct && ap->offset->nodetype == en_autocon)
+        *off = frame_disp(icon_unpoison(ap->offset->v.i));
+    else if (ap->mode == am_indx && ap->offset->nodetype == en_icon)
+        *off = ap->offset->v.i;
+    else
+        return 0;
+    return !d16_ok(*off);
+}
+
+/* does ap use address register r? */
+static int
+far_uses(ap, r)
+    struct amode   *ap;
+    int             r;
+{
+    if (ap == NULL)
+        return 0;
+    switch (ap->mode) {
+    case am_direct:
+        return ap->offset != NULL && ap->offset->nodetype == en_autocon
+            && r == frame_areg();
+    case am_areg: case am_ind: case am_ainc: case am_adec:
+    case am_indx: case am_indx2:
+        return (int) ap->preg == r;
+    case am_indx3:
+        return (int) ap->preg == r || (int) ap->sreg == r;
+    default:
+        return 0;
+    }
+}
+
+/*
+ * d(An) past the 16-bit displacement, the last thing before output.
+ *   pea d(An)      ->  move.l An,-(A7) / add.l #d,(A7)
+ *   lea d(An),Am   ->  move.l An,Am / adda.l #d,Am
+ *   op  d(An)      ->  adda.l #d,An / op (An) / suba.l #d,An
+ * No register is needed and adda/suba leave the flags alone.
+ */
+static void
+legal_far()
+{
+    struct ocode   *p, *q;
+    struct amode   *ap, *other, *base, *mem;
+    long            off;
+    int             r, first;
+
+    for (p = peep_head; p != NULL; p = p->fwd) {
+        if (p->opcode == op_label || is_comment(p->opcode)
+            || p->opcode == op_dc || p->opcode == op_asm
+            || p->opcode == op_link || p->opcode == op_unlk)
+            continue;
+        first = far_operand(p->oper1, &off);
+        if (!first && !far_operand(p->oper2, &off))
+            continue;
+        ap = first ? p->oper1 : p->oper2;
+        other = first ? p->oper2 : p->oper1;
+        r = ap->mode == am_direct ? frame_areg() : (int) ap->preg;
+        base = makeareg((enum e_am) r);
+        if (p->opcode == op_pea) {
+            p->oper2 = (struct amode *) xalloc(sizeof(struct amode));
+            p->oper2->mode = am_adec;
+            p->oper2->preg = (enum e_am) 7;
+            mem = (struct amode *) xalloc(sizeof(struct amode));
+            mem->mode = am_ind;
+            mem->preg = (enum e_am) 7;
+            p->opcode = op_move;
+            p->length = 4;
+            p->oper1 = base;
+            p = far_insert(p, op_add, off, mem);
+            continue;
+        }
+        if (p->opcode == op_lea) {
+            if (equal_address(base, p->oper2)) {
+                p->opcode = op_adda;
+                p->length = 4;
+                p->oper1 = make_immed(off);
+                continue;
+            }
+            p->opcode = op_move;
+            p->length = 4;
+            p->oper1 = base;
+            p = far_insert(p, op_adda, off, copy_addr(p->oper2));
+            continue;
+        }
+        if (p->opcode == op_move && other != NULL && far_uses(other, r)
+            && !(first && other->mode == am_areg)) {
+            /* both sides use An: through the stack, each on its own */
+            mem = (struct amode *) xalloc(sizeof(struct amode));
+            mem->mode = am_ainc;
+            mem->preg = (enum e_am) 7;
+            q = far_insert(p, op_move, 0L, p->oper2);
+            q->length = p->length;
+            q->oper1 = mem;
+            mem = copy_addr(mem);
+            mem->mode = am_adec;
+            p->oper2 = mem;
+            legal_far();        /* the two halves, and the rest */
+            return;
+        }
+        mem = copy_addr(ap);
+        mem->mode = am_ind;
+        mem->preg = (enum e_am) r;
+        mem->offset = NULL;
+        if (first)
+            p->oper1 = mem;
+        else
+            p->oper2 = mem;
+        q = (struct ocode *) xalloc(sizeof(struct ocode));
+        *q = *p;
+        p->opcode = op_adda;
+        p->length = 4;
+        p->oper1 = make_immed(off);
+        p->oper2 = base;
+        q->back = p;
+        q->fwd = p->fwd;
+        if (p->fwd != NULL)
+            p->fwd->back = q;
+        else
+            peep_tail = q;
+        p->fwd = q;
+        /* move.l d(An),An: the old An is gone */
+        if (first && q->opcode == op_move && other != NULL
+            && other->mode == am_areg && (int) other->preg == r)
+            p = q;
+        else
+            p = far_insert(q, op_suba, off, copy_addr(base));
+    }
+}
+
 void
 flush_peep()
 
@@ -653,8 +918,11 @@ flush_peep()
     int             nflush;
 
     fix_word_tables();
-    if (Options.Optimize)
+    if (Options.Optimize) {
+        peep_unreached();
         opt3();     /* do the peephole optimizations */
+        peep_unreached();
+    }
     else
         legal_autocon();
     /*
@@ -680,6 +948,7 @@ flush_peep()
     }
     if (Options.Optimize)
         peep_defer_pop();
+    legal_far();
     peep_movem1();
     if (func_final_flush)
         pool_pcrel();
@@ -1108,7 +1377,7 @@ opt_omit_frame_calls(linkp, unlkp)
             }
             if (skipping) {
                 unknown = 1;
-                if (p->opcode == op_jmp)
+                if (p->opcode == op_jmp || p->opcode == op_jsr)
                     djmp = -1;  /* its table's depth is unknown too */
                 continue;
             }

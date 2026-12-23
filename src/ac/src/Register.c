@@ -310,10 +310,13 @@ check_float(ap)
         return (NULL);
     }
 
-    if (float_auto == 0) {
-        lc_auto += 8;
-        float_auto = lc_auto;   /* double temp at -float_auto(A6) */
-    }
+    /*
+     * A fresh slot each time: with one shared slot a second call result
+     * overwrote a first still in use ((double)u1 + (double)u2 + (double)u3,
+     * f(x) + g(y) + h(z)).
+     */
+    lc_auto += 8;
+    float_auto = lc_auto;       /* double temp at -float_auto(A6) */
 
     loc = ap->deep;
 

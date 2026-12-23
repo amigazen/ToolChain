@@ -977,9 +977,10 @@ pp_rewrite_defined(head)
 static PPTOKEN *pp_expand_replacement();
 
 static PPTOKEN *
-pp_expand_call(sp, tp)
+pp_expand_call(sp, tp, hide)
     SYM            *sp;
     PPTOKEN       **tp;
+    struct pp_hide *hide;
 {
     PPTOKEN        *t, *ahead, *atail, *repl, *res;
     SYM            *f;
@@ -1026,7 +1027,7 @@ pp_expand_call(sp, tp)
     --global_flag;
     *tp = t;
     repl = pp_tokenize(sp->value.s != NULL ? sp->value.s : "");
-    res = pp_expand_replacement(repl, sp->tp->lst.head);
+    res = pp_expand_replacement(repl, sp->tp->lst.head, hide);
     for (k = 0, f = sp->tp->lst.head; f != NULL && k < 32; f = f->next, k++)
         f->value.s = saved[k];
     return res;
@@ -1038,9 +1039,10 @@ pp_expand_call(sp, tp)
  * a function-like name without arguments stays an identifier (0).
  */
 static PPTOKEN *
-pp_expand_object_macros(head, depth)
+pp_expand_object_macros(head, depth, hide)
     PPTOKEN        *head;
     int             depth;
+    struct pp_hide *hide;       /* macros this text came from */
 {
     PPTOKEN        *out;
     PPTOKEN        *tail;
@@ -1055,11 +1057,18 @@ pp_expand_object_macros(head, depth)
 
     for (t = head; t != NULL; t = t->next) {
         if (t->kind == PPT_IDENT && t->text != NULL
-            && !pp_is_defined_kw(t->text)) {
+            && t->punct != PP_NOEXP && !pp_is_defined_kw(t->text)) {
             sp = search(t->text, defsyms.head);
+            if (sp != NULL && pp_hidden(hide, sp)) {
+                exp = pp_tok_dup(t);
+                exp->punct = PP_NOEXP;
+                pp_list_append(&out, &tail, exp);
+                continue;
+            }
             if (sp != NULL && sp->value.s != NULL && sp->tp == NULL) {
                 exp = pp_tokenize(sp->value.s);
-                exp = pp_expand_object_macros(exp, depth + 1);
+                exp = pp_expand_object_macros(exp, depth + 1,
+                                              pp_hide_add(hide, sp));
                 while (exp != NULL) {
                     pp_list_append(&out, &tail, pp_tok_dup(exp));
                     exp = exp->next;
@@ -1068,8 +1077,9 @@ pp_expand_object_macros(head, depth)
             }
             if (sp != NULL && sp->tp != NULL && t->next != NULL
                 && t->next->kind == PPT_PUNCT && t->next->punct == '(') {
-                exp = pp_expand_call(sp, &t);
-                exp = pp_expand_object_macros(exp, depth + 1);
+                exp = pp_expand_call(sp, &t, hide);
+                exp = pp_expand_object_macros(exp, depth + 1,
+                                              pp_hide_add(hide, sp));
                 while (exp != NULL) {
                     pp_list_append(&out, &tail, pp_tok_dup(exp));
                     exp = exp->next;
@@ -1146,7 +1156,7 @@ pp_ev_primary()
             }
             saved = pp_ev_cur->next;
             exp = pp_tokenize(sp->value.s);
-            exp = pp_expand_object_macros(exp, 0);
+            exp = pp_expand_object_macros(exp, 0, NULL);
             pp_ev_cur = exp;
             ++pp_ev_depth;
             v = pp_eval_lor();
@@ -1522,7 +1532,7 @@ pp_eval_line()
     ++global_flag;
     toks = pp_tokenize(line);
     toks = pp_rewrite_defined(toks);
-    toks = pp_expand_object_macros(toks, 0);
+    toks = pp_expand_object_macros(toks, 0, NULL);
     pp_ev_cur = toks;
     pp_ev_depth = 0;
     v = pp_eval_lor();
@@ -1696,6 +1706,21 @@ pp_collect_arg(stop_comma)
     for (;;) {
         if (lastch == EOF || lastch == -1)
             break;
+        /* a comment is one space: its quotes, commas and ) are not ours */
+        if (state == 0 && lastch == '/' && *lptr == '/') {
+            while (lastch != '\n' && lastch != -1)
+                getch();
+            continue;
+        }
+        if (state == 0 && lastch == '/' && *lptr == '*') {
+            getch();
+            getch();
+            while (lastch != -1 && !(lastch == '*' && *lptr == '/'))
+                getch();
+            if (lastch != -1)
+                getch();                /* on the final slash */
+            lastch = ' ';
+        }
         if (state == 0) {
             if (lastch == QUOT)
                 state = 1;
@@ -1898,9 +1923,10 @@ pp_arg_tokens(formal)
  * Expand function-macro replacement list with # / ## / arg substitution.
  */
 static PPTOKEN *
-pp_expand_replacement(repl, formals)
+pp_expand_replacement(repl, formals, hide)
     PPTOKEN        *repl;
     SYM            *formals;
+    struct pp_hide *hide;       /* of the call, for its arguments */
 {
     PPTOKEN        *out;
     PPTOKEN        *tail;
@@ -2009,7 +2035,7 @@ pp_expand_replacement(repl, formals)
             formal = pp_find_formal(formals, t->text);
             if (formal != NULL) {
                 argtoks = pp_arg_tokens(formal);
-                argtoks = pp_expand_object_macros(argtoks, 0);
+                argtoks = pp_expand_object_macros(argtoks, 0, hide);
                 for (p = argtoks; p != NULL; p = p->next)
                     pp_list_append(&out, &tail, pp_tok_dup(p));
                 t = t->next;
@@ -2086,7 +2112,7 @@ prepdefine(sp)
      */
     ++global_flag;
     repl = pp_tokenize(sp->value.s != NULL ? sp->value.s : "");
-    expanded = pp_expand_replacement(repl, sp->tp->lst.head);
+    expanded = pp_expand_replacement(repl, sp->tp->lst.head, pp_call_hide);
 
     prepbuffer[0] = '$';
     n = pp_list_to_text(expanded, prepbuffer + 1, MAX_LINE - 1);

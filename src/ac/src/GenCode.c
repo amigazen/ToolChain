@@ -91,6 +91,7 @@ extern TYP     *call_noted_type();
 
 struct amode   *gen_expr();                          /* forward declaration */
 void            swap_nodes(), truejp(), falsejp(), gen_compare();   /* ditto               */
+void            load_pair(), ll_unindex();
 
 int
 istemp(ap)
@@ -260,9 +261,9 @@ make_delta(ap1, delta)
         if (ap1->offset->nodetype == en_icon) {
             long sum;
 
+            /* past d16: PeepGen.c legal_far() */
             sum = icon_unpoison(ap1->offset->v.i) + (long) delta;
-            if (d16_ok(sum))
-                ap1->offset = makenode(en_icon, sum, NULL);
+            ap1->offset = makenode(en_icon, sum, NULL);
         }
         break;
     case am_indx2:
@@ -343,6 +344,11 @@ ll_to_mem(ap)
         gen_code(op_move, 4, make_immed(0L), dst);
         dst = make_delta(dst, 4);
         gen_code(op_move, 4, ap, dst);
+    } else if (ap->mode == am_freg) {
+        /* a call's result in D0:D1, as in (n = f()) > 0 */
+        gen_code(op_move, 4, makedreg((enum e_am) 0), dst);
+        dst = make_delta(dst, 4);
+        gen_code(op_move, 4, makedreg((enum e_am) 1), dst);
     } else {
         gen_code(op_move, 4, ap, dst);
         dst = make_delta(dst, 4);
@@ -518,12 +524,11 @@ make_legal(ap, flags, size)
             fprintf(AC_DIAG_STREAM, "DIAG -- Error in make_legal\n" );
 #endif
         } else {
-            ap3 = temp_float();
+            validate(ap);
             ap2 = copy_addr(ap);
             freeop(ap);
-            gen_code(op_move, 4, ap2, makedreg((enum e_am) 0));
-            ap2 = make_delta(ap2, 4);
-            gen_code(op_move, 4, ap2, makedreg((enum e_am) 1));
+            ap3 = temp_float();
+            load_pair(ap2);
 
             ap->mode = ap3->mode;
             ap->preg = ap3->preg;
@@ -1260,8 +1265,10 @@ d16_ok(v)
 }
 
 /*
- * Frame local/param addressing.  68000 (d16,An) and link #d only span
- * +/-32K; beyond that materialize Fp+off into an A-temp and return (At).
+ * Frame local/param addressing.  (d16,An) spans +/-32K; an offset past
+ * that is written all the same, and PeepGen.c legal_far() makes it legal
+ * last of all.  It took an address temporary here, but the slot may be
+ * named where A0/A1 already hold arguments of a call.
  */
 struct amode   *
 make_frame_ref(off)
@@ -1270,20 +1277,12 @@ make_frame_ref(off)
     struct amode   *ap1;
 
     off = frame_disp(icon_unpoison(off));
-    if (d16_ok(off)) {
-        ap1 = (struct amode *) xalloc(sizeof(struct amode));
-        ap1->signedflag = 1;
-        ap1->mode = am_indx;
-        ap1->preg = (enum e_am) frame_areg();
-        ap1->deep = 0;
-        ap1->offset = makenode(en_icon, off, NULL);
-        return ap1;
-    }
-    ap1 = temp_addr();
-    gen_code(op_move, 4, makeareg((enum e_am) frame_areg()), ap1);
-    gen_code(op_adda, 4, make_immed(off), ap1);
-    ap1->mode = am_ind;
+    ap1 = (struct amode *) xalloc(sizeof(struct amode));
     ap1->signedflag = 1;
+    ap1->mode = am_indx;
+    ap1->preg = (enum e_am) frame_areg();
+    ap1->deep = 0;
+    ap1->offset = makenode(en_icon, off, NULL);
     return ap1;
 }
 
@@ -1801,7 +1800,9 @@ gen_llwiden(node, flags)
 
     if (node == NULL)
         return NULL;
-    ap = gen_expr(node->v.p[0], F_DREG | F_IMMED | F_MEM, 4);
+    /* a frame address is not an immediate: it needs a lea */
+    ap = gen_expr(node->v.p[0], node->v.p[0]->nodetype == en_autocon
+                  ? F_AREG : F_DREG | F_IMMED | F_MEM, 4);
     validate(ap);
     lc_auto += 8;
     res = make_autocon(-lc_auto);
@@ -1971,7 +1972,7 @@ ll_src(node)
  * D0/D1 as temporaries and would push the index away from under the
  * address.  lea it into an address register first: ap becomes (Am).
  */
-static void
+void
 ll_unindex(ap)
     struct amode   *ap;
 {
@@ -3453,6 +3454,26 @@ am_uses_dreg(ap, r)
     return 0;
 }
 
+/*
+ * The 8 bytes at AP to D0:D1.  With D0 as the index of d8(An,D0.l) the
+ * low half goes first: loading D0 would lose the address of the other.
+ */
+void
+load_pair(ap)
+    struct amode   *ap;
+{
+    struct amode   *lo;
+
+    lo = make_delta(copy_addr(ap), 4);
+    if (am_uses_dreg(ap, 0)) {
+        gen_code(op_move, 4, lo, makedreg((enum e_am) 1));
+        gen_code(op_move, 4, copy_addr(ap), makedreg((enum e_am) 0));
+        return;
+    }
+    gen_code(op_move, 4, copy_addr(ap), makedreg((enum e_am) 0));
+    gen_code(op_move, 4, lo, makedreg((enum e_am) 1));
+}
+
 static void
 lmath_load(ap, r)
     struct amode   *ap;
@@ -4687,6 +4708,7 @@ gen_hook(node, flags, size)
         /* long long: both arms store into one 8-byte slot */
         struct amode   *res, *hi, *lo;
 
+        flush_regs();           /* as below */
         falsejp(node->v.p[0], false_label);
         node = node->v.p[1];
         res = ll_newslot();
@@ -4758,10 +4780,7 @@ gen_hook(node, flags, size)
         if (size <= 4)
             gen_code(op_move, size, ap2, ap1);
         else {
-            ap3 = copy_addr(ap2);
-            gen_code(op_move, 4, ap3, makedreg((enum e_am) 0));
-            ap3 = make_delta(ap3, 4);
-            gen_code(op_move, 4, ap3, makedreg((enum e_am) 1));
+            load_pair(ap2);
         }
     }
     freeop(ap2);
@@ -5074,7 +5093,8 @@ gen_massign(node, flags, size)
 
 /*
  * generate code for an memory assignment node. It requires that an en_m_ref
- * assignment is passed as the *node parameter
+ * assignment is passed as the *node parameter.  The value of a structure
+ * expression is its address: a = b = c and f(a = b) read the copy there.
  */
 
     struct enode   *node;
@@ -5083,7 +5103,9 @@ gen_massign(node, flags, size)
     struct enode   *ep1, *ep2;
     struct amode   *ap1, *ap2, *ap3, *ap4, *ap5;
     int             ssize, begin_label, inplace;
+    int             novalue, total;
 
+    novalue = (flags & F_NOVALUE) != 0;
     flags = F_ALL;
 
     ep1 = node->v.p[0];
@@ -5094,7 +5116,7 @@ gen_massign(node, flags, size)
     validate(ap2);
     validate(ap1);
 
-    ssize = (ep1->v.p[1]->v.i);
+    total = ssize = (ep1->v.p[1]->v.i);
 
     if (ssize > size)
         size = ssize;
@@ -5103,8 +5125,11 @@ gen_massign(node, flags, size)
         gen_code(op_move, ssize, ap2, ap1);
         freeop(ap2);
         freeop(ap1);
-        ap3 = request_reg(ap1);
-        return (ap3);
+        if (novalue)
+            return request_reg(ap1);
+        ap3 = temp_addr();
+        gen_code(ap1->mode == am_areg ? op_move : op_lea, 4, ap1, ap3);
+        return ap3;
     }
 
     inplace = 0;
@@ -5198,8 +5223,12 @@ gen_massign(node, flags, size)
         freeop(ap3);
     }
 
-    ap3 = request_reg(ap1);
-    return (ap3);
+    if (novalue)
+        return request_reg(ap1);
+    /* ap5 was left just past the copy */
+    ap3 = temp_addr();
+    gen_code(op_lea, 0, make_indx((int) ap5->preg, (long) -total), ap3);
+    return ap3;
 }
 
 struct amode   *
@@ -5467,6 +5496,7 @@ gen_aincdec(node, flags, size, op)
 
         ap1 = gen_expr(node->v.p[0], F_MEM, 8);
         ap1 = ll_to_mem(ap1);
+        ll_unindex(ap1);        /* hist[i]++: ll_binop takes D0/D1 */
         validate(ap1);
         h1 = copy_addr(ap1);
         l1 = make_delta(copy_addr(ap1), 4);
@@ -5520,6 +5550,9 @@ getsize(node)
 
     if (node == NULL)
         return 0;
+    if (node->nodetype == en_assign && node->v.p[0] != NULL
+        && node->v.p[0]->nodetype == en_m_ref)
+        return 4;               /* the value of a struct copy: its address */
     switch (node->nodetype) {
     case en_icon:
         if (node->size == 8)
@@ -5592,6 +5625,10 @@ getsize(node)
     case en_le:
     case en_gt:
     case en_ge:
+    case en_ult:
+    case en_ule:
+    case en_ugt:
+    case en_uge:
     case en_land:
     case en_lor:
     case en_not:
@@ -5605,6 +5642,8 @@ getsize(node)
         return getsize(node->v.p[0]);
     case en_add:
     case en_sub:
+    case en_uadd:
+    case en_usub:
     case en_mul:
     case en_umul:
     case en_div:
@@ -5619,6 +5658,8 @@ getsize(node)
 
     case en_asadd:
     case en_assub:
+    case en_asuadd:
+    case en_asusub:
     case en_asmul:
     case en_asdiv:
     case en_asmod:
@@ -5636,8 +5677,14 @@ getsize(node)
             return siz1;
         else
             return siz0;
-    case en_void:
     case en_cond:
+        if (node->v.p[1] != NULL && node->v.p[1]->nodetype == en_void) {
+            siz0 = getsize(node->v.p[1]->v.p[0]);
+            siz1 = getsize(node->v.p[1]->v.p[1]);
+            return siz1 > siz0 ? siz1 : siz0;
+        }
+        /* fall through */
+    case en_void:
         return getsize(node->v.p[1]);
     default:
 #if AC_DEBUG
@@ -6855,6 +6902,15 @@ gen_expr(node, flags, size)
         }
         lab0 = nextlabel++;
         lab1 = nextlabel++;
+        /*
+         * && and || skip part of their code: a live temporary pushed
+         * there would be pushed on one path only.  Push it here.
+         */
+        for (ep = node; ep->nodetype == en_not; ep = ep->v.p[0])
+            ;
+        if (ep->nodetype == en_land || ep->nodetype == en_lor
+            || is_llcmp(ep) || is_ll_expr(ep))
+            flush_regs();
         falsejp(node, lab0);
         ap1 = temp_data();
         gen_code(op_moveq, 0, make_immed(1L), ap1);
@@ -6895,6 +6951,9 @@ natural_size(node)
 
     if (node == NULL)
         return 0;
+    if (node->nodetype == en_assign && node->v.p[0] != NULL
+        && node->v.p[0]->nodetype == en_m_ref)
+        return 4;               /* the value of a struct copy: its address */
     switch (node->nodetype) {
     case en_clf:
     case en_cdf:
@@ -6982,6 +7041,8 @@ natural_size(node)
     case en_uw_ref:
         return 2;
     case en_not:
+        siz0 = natural_size(node->v.p[0]);
+        return siz0 > 4 ? 4 : siz0;     /* !double is an int */
     case en_compl:
     case en_uminus:
     case en_assign:
@@ -7017,6 +7078,8 @@ natural_size(node)
     case en_lor:
     case en_asadd:
     case en_assub:
+    case en_asuadd:
+    case en_asusub:
     case en_asmul:
     case en_asdiv:
     case en_asmod:
@@ -7703,6 +7766,10 @@ truejp(node, label)
         return;
     }
     switch (node->nodetype) {
+    case en_icon:       /* known: x && 0, 1 && x */
+        if (node->v.i != 0)
+            gen_code(op_bra, 0, make_label(label), NULL);
+        break;
     case en_eq:
         gen_compare(node);
         cmp_jump(op_beq, label, 0);
@@ -7800,6 +7867,10 @@ falsejp(node, label)
         return;
     }
     switch (node->nodetype) {
+    case en_icon:       /* known: x && 0, 1 && x */
+        if (node->v.i == 0)
+            gen_code(op_bra, 0, make_label(label), NULL);
+        break;
     case en_eq:
         gen_compare(node);
         cmp_jump(op_bne, label, 1);

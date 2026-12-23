@@ -556,6 +556,12 @@ TESTS['exec_asmreg.c'] = {
                                    + ((x + 1) ^ (y + 2)) * 11)),
     # as_open(&lib): A6 library pointer used as base->open and return base
     't_as_open': (['i', 'i'], 'i', lambda x, y: s32(s16(s16(x) + 1))),
+    # result type of a pragma call whose prototype comes before the pragma
+    't_res_arrow': (['i', 'i'], 'i',
+                    lambda x, y: s32(x * 3 + y * 5 + (x ^ y) * 7 + (x - y) * 24 + y * 17)),
+    't_res_store': (['i', 'i'], 'i', lambda x, y: s32((x + 1) * 3 + (x ^ y) + y)),
+    't_res_ll': (['i', 'i'], 'll', lambda x, y: s64(((x & M32) << 32 | (y & M32)) + 1)),
+    't_res_dbl': (['i', 'i'], 'i', lambda x, y: 805 if x & 1 else 797),
 }
 
 def _st_loop(n, k):

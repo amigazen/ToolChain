@@ -60,6 +60,15 @@ static int      decl_asm_pending = 0;
  * TYP, and the return type is not the function.
  */
 static int      decl_cc_spec = 0;
+
+/*
+ * Declaration specifiers come in any order (C89 3.5).  dodecl() keeps the
+ * qualifiers it reads ahead of a storage class (const static int x) in
+ * decl_pre_qual; decl() leaves a storage class that follows the type
+ * (int static x) in decl_late_class, or 0.
+ */
+static int      decl_pre_qual = 0;
+static int      decl_late_class = 0;
 static int      decl_cc_pending = 0;
 
 extern int      lc_complit;
@@ -489,10 +498,6 @@ is_class_error(void)
 {
     if (lastst == kw_auto) {
         error( ERR_SYNTAX, "auto keyword in wrong position" );
-        getsym();
-    }
-    else if (lastst == kw_static) {
-        error( ERR_SYNTAX, "static keyword in wrong position" );
         getsym();
     }
     else if (lastst == kw_register) {
@@ -946,8 +951,12 @@ decl(TABLE *table)
      * "char const *p" or "S volatile v".  Same effect as leading ones.
      */
     while (lastst == kw_const || lastst == kw_volatile
-           || lastst == kw_restrict || lastst == kw_complex) {
-        if (lastst == kw_const)
+           || lastst == kw_restrict || lastst == kw_complex
+           || lastst == kw_inline || lastst == kw_noreturn
+           || lastst == kw_static || lastst == kw_extern) {
+        if (lastst == kw_static || lastst == kw_extern)
+            decl_late_class = lastst;
+        else if (lastst == kw_const)
             qualify_head(QUAL_CONST);
         else if (lastst == kw_volatile)
             qualify_head(QUAL_VOLATILE);
@@ -1181,6 +1190,41 @@ decl1(void)
     }
 }
 
+/*
+ * The bound of a parameter's array: int a[n] is only int *a, so a value
+ * that is not constant does not matter (0).
+ */
+static int      decl_in_parm = 0;
+
+static int
+parm_bound()
+{
+    TYP            *tp;
+    struct enode   *node;
+    long            val;
+    extern TYP     *exprnc();
+    extern int      icon_const_value();
+
+    if (lastst == star) {               /* int a[*] */
+        getsym();
+        if (lastst == closebr)
+            return 0;
+        error(ERR_SYNTAX, NULL);
+        return 0;
+    }
+    tp = exprnc(&node);
+    if (tp == NULL) {
+        error(ERR_SYNTAX, NULL);
+        return 0;
+    }
+    opt0(&node);
+    if (icon_const_value(node, &val))
+        return (int) val;
+    if (declid == NULL && decl_group_depth > 0)
+        error(ERR_SYNTAX, "variable length arrays are not supported");
+    return 0;
+}
+
 void
 decl2(void)
 {
@@ -1205,10 +1249,19 @@ decl2(void)
             TYP            *save_head, *save_tail;
             char           *save_declid;
 
+            /* C99: qualifiers and static in a parameter's [] */
+            while (lastst == kw_static || lastst == kw_const
+                   || lastst == kw_volatile || lastst == kw_restrict)
+                getsym();
             save_head = head;
             save_tail = tail;
             save_declid = declid;
-            temp1->size = intexpr();
+            if (lastst == closebr)
+                temp1->size = 0;
+            else if (decl_in_parm)
+                temp1->size = parm_bound();
+            else
+                temp1->size = intexpr();
             head = save_head;
             tail = save_tail;
             declid = save_declid;
@@ -1258,8 +1311,8 @@ decl2(void)
                 SYM            *save_h;
                 SYM            *save_t;
                 char           *save_declid;
-                int             save_cc_spec;
-                TYP            *save_tail;
+                int             save_cc_spec, save_depth;
+                TYP            *save_tail, *save_pend;
 
                 save_h = lsyms.head;
                 save_t = lsyms.tail;
@@ -1267,7 +1320,18 @@ decl2(void)
                 save_declid = declid;
                 save_cc_spec = decl_cc_spec;
                 proto_ellipsis = 0;
+                /*
+                 * A grouping in the list is not one of ours: with
+                 * T (*f(int))(int (*)(void)) { ... } the parameter's (*)
+                 * settled f as a mere declaration.
+                 */
+                save_depth = decl_group_depth;
+                save_pend = decl_pend_func;
+                decl_group_depth = 0;
+                decl_pend_func = NULL;
                 declproto(&temp1->lst);
+                decl_group_depth = save_depth;
+                decl_pend_func = save_pend;
                 /* Parameter keywords must not leak to the outer declarator. */
                 decl_cc_spec = save_cc_spec;
                 decl_cc_pending = 0;
@@ -1433,14 +1497,18 @@ declare(table, al, ilc, ztype, ral)
     SYM            *sp, *sp1;
     TYP            *dhead, *tp2;
     int             nbytes = 0, num;
-    int             save_cc_spec, cc_spec;
+    int             save_cc_spec, cc_spec, pre_qual;
 
+    pre_qual = decl_pre_qual;
+    decl_pre_qual = 0;
     /* Local copy: nested declare() (struct members) must not clobber it. */
     save_cc_spec = decl_cc_spec;
     decl_cc_spec = 0;
     if (lastst == kw_typedef) {
         getsym();
         decl(table);
+        if (pre_qual != 0)
+            qualify_head(pre_qual);
         cc_spec = decl_cc_spec;
         decl_cc_spec = save_cc_spec;
         dhead = head;
@@ -1474,7 +1542,20 @@ declare(table, al, ilc, ztype, ral)
         return (0);
     }
 
+    decl_late_class = 0;
     decl(table);
+    if (pre_qual != 0)
+        qualify_head(pre_qual);
+    if (decl_late_class != 0 && al != sc_member && ral != sc_member) {
+        if (decl_late_class == kw_static)
+            al = sc_static;
+        else {
+            al = sc_external;
+            table = &gsyms;
+        }
+        ilc = 0;
+    }
+    decl_late_class = 0;
     cc_spec = decl_cc_spec;
     decl_cc_spec = save_cc_spec;
     dhead = head;
@@ -1515,6 +1596,15 @@ declare(table, al, ilc, ztype, ral)
                 head = param_fn_pointer(head);
         }
 
+        /*
+         * C11 anonymous struct or union: a member with the name "",
+         * whose members member_find() (Expr.c) looks through.
+         */
+        if (declid == NULL && al == sc_member && lastst == semicolon
+            && (head->type == bt_struct || head->type == bt_union)
+            && head->sname == NULL && head->size > 0)
+            declid = "";
+
         if (declid != NULL || (al == sc_member && lastst == colon)) {
             /*
              * C89 bitfields: type declarator_opt : width ;
@@ -1543,7 +1633,7 @@ declare(table, al, ilc, ztype, ral)
                     /* Zero-width: align to next unit boundary. */
                     bf_bits_used = unit_bits;
                 } else {
-                    int             bitpos;
+                    int             bitpos, acc_off;
 
                     if (bf_bits_used < 0 || bf_unit_bytes != unit_bytes
                         || bf_bits_used + width > unit_bits) {
@@ -1577,6 +1667,19 @@ declare(table, al, ilc, ztype, ral)
                     bitpos = unit_bits - bf_bits_used - width;
                     if (bitpos < 0)
                         bitpos = 0;
+                    /*
+                     * Fields are read and written as a long: a char or
+                     * short unit is the top of the long that starts at
+                     * it, or at the even address before it.
+                     */
+                    acc_off = byte_off;
+                    if (unit_bytes < 4) {
+                        bitpos += 32 - unit_bits;
+                        if (byte_off & 1) {
+                            acc_off--;
+                            bitpos -= 8;
+                        }
+                    }
 
                     if (declid != NULL) {
                         sp = (SYM *) xalloc(SZ_SYM);
@@ -1585,7 +1688,7 @@ declare(table, al, ilc, ztype, ral)
                         sp->storage_type = ral;
                         sp->next = NULL;
                         sp->tp = head;
-                        sp->value.i = SYM_BF_ENC(byte_off, bitpos, width);
+                        sp->value.i = SYM_BF_ENC(acc_off, bitpos, width);
                         insert(sp, table);
 #ifdef  GENERATE_DBX
                         dbx_ident(sp);
@@ -1851,10 +1954,8 @@ declenum(TABLE *table)
             sp->tp->btp = NULL;
             sp->tp->sname = sp->name;
             getsym();
-            if (lastst != begin)
-                error(ERR_INCOMPLETE, NULL);
-            else {
-                insert(sp, &tagtable);
+            insert(sp, &tagtable);  /* GNU C: "enum E;" may come first */
+            if (lastst == begin) {
                 getsym();
                 enumbody(sp, table);
 #ifdef  GENERATE_DBX
@@ -1862,8 +1963,13 @@ declenum(TABLE *table)
 #endif
             }
         }
-        else
+        else {
             getsym();
+            if (lastst == begin) {
+                getsym();
+                enumbody(sp, table);
+            }
+        }
         head = sp->tp;
     }
     else {
@@ -1898,7 +2004,11 @@ enumbody(SYM *sym_sp, TABLE *table)
 {
     int             evalue;
     SYM            *sp, *sp2;
+    extern int      in_function;
 
+    /* constants named in a struct or a cast belong to the scope around it */
+    if (table != &gsyms && table != &lsyms)
+        table = in_function ? &lsyms : &gsyms;
     evalue = 0;
     /*
      * SAS/C compiler.h: typedef enum { false, true } bool;
@@ -2142,10 +2252,25 @@ dodecl(defclass)
             goto do_decl;
         case kw_const:
         case kw_volatile:
+        case kw_inline:
+        case kw_noreturn:
             /*
-             * Type qualifiers, not storage classes - leave the token for
-             * decl() so QUAL_CONST / QUAL_VOLATILE are applied to the type.
+             * A storage class may follow (const static int x; inline
+             * static int f()).  declare() applies the qualifiers.
              */
+            decl_pre_qual = 0;
+            while (lastst == kw_const || lastst == kw_volatile
+                   || lastst == kw_inline || lastst == kw_noreturn) {
+                if (lastst == kw_const)
+                    decl_pre_qual |= QUAL_CONST;
+                else if (lastst == kw_volatile)
+                    decl_pre_qual |= QUAL_VOLATILE;
+                getsym();
+            }
+            if (lastst == kw_static || lastst == kw_extern
+                || lastst == kw_typedef || lastst == kw_register
+                || lastst == kw_auto || lastst == kw_alignas)
+                break;          /* round again, for the storage class */
             goto do_decl;
         case id:
             if ((tp = istypedef(&lsyms)) != NULL)
@@ -2183,8 +2308,6 @@ dodecl(defclass)
         case kw_size_t:
         case kw_typeof:
         case kw_restrict:
-        case kw_inline:
-        case kw_noreturn:
         case kw_asm:
         case kw_aligned:
         case kw_chip:
@@ -2418,6 +2541,7 @@ declproto(TABLE *table)  /* table is the argument table for the function */
     nbytes = 8;     /* return block */
     proto_ellipsis = 0;
     global_flag++;
+    decl_in_parm++;
     preg = ASMREG_NONE;
 
     /*
@@ -2428,6 +2552,7 @@ declproto(TABLE *table)  /* table is the argument table for the function */
         getsym();
         if (lastst == closepa) {
             global_flag--;
+            decl_in_parm--;
             return nbytes;
         }
         /*
@@ -2535,5 +2660,6 @@ declproto_one:
     }
 
     global_flag--;
+    decl_in_parm--;
     return nbytes;
 }

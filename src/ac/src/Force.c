@@ -727,6 +727,37 @@ cast_narrow(node, tp1, tp2)
     return 1;
 }
 
+/* C99 6.3.1.2: conversion to _Bool is a comparison with zero */
+static void
+to_bool(node, tp)
+    struct enode  **node;
+    TYP            *tp;
+{
+    struct enode   *zero;
+    extern TYP     *forcefit();
+
+    if (node == NULL || *node == NULL)
+        return;
+    switch ((*node)->nodetype) {
+    case en_eq: case en_ne: case en_lt: case en_le: case en_gt: case en_ge:
+    case en_ult: case en_ule: case en_ugt: case en_uge:
+    case en_not: case en_land: case en_lor:
+        return;                 /* 0 or 1 already */
+    case en_icon:
+        if ((*node)->size != 8) {
+            *node = makenode(en_icon, U32((*node)->v.i) != 0 ? 1L : 0L, NULL);
+            (*node)->constflag = 1;
+            return;
+        }
+        break;
+    }
+    zero = makenode(en_icon, 0L, NULL);
+    zero->constflag = 1;
+    if (tp->type != bt_func && tp->type != bt_ifunc)
+        (void) forcefit(node, tp, &zero, &stdint);
+    *node = makenode(en_ne, *node, zero);
+}
+
 /*
  * asforcefit will coerce the nodes passed into compatable types and return
  * the type of the resulting expression.
@@ -784,11 +815,28 @@ asforcefit(node1, tp1, node2, tp2)
         && cast_narrow(node2, tp1, tp2))
         return tp1;
 
+    /*
+     * An assignment, initializer or return that narrows long long takes
+     * the low 32 bits: the store would otherwise use the first (most
+     * significant) byte or word of the 8-byte value.
+     */
+    if (node1 != NULL && IS_WIDE(tp2)
+        && (tp1->type == bt_char || tp1->type == bt_uchar
+            || tp1->type == bt_short || tp1->type == bt_ushort)) {
+        *node2 = makenode(en_llcl, *node2, NULL);
+        return tp1;
+    }
+
     switch (tp1->type) {
     case bt_bool:
-        /* Any scalar assigns to bool (C99/C23 conversion to 0/1 at runtime). */
-        if (isscalar(tp2) || tp2->type == bt_bool || tp2->type == bt_enum)
+        if (tp2->type == bt_bool)
             return tp1;
+        if (isscalar(tp2) || tp2->type == bt_enum || tp2->type == bt_pointer
+            || tp2->type == bt_func || tp2->type == bt_ifunc || IS_FP(tp2)) {
+            to_bool(node2, tp2);
+            /* a cast: the value is an int, 0 or 1 */
+            return node1 == NULL ? &stdint : tp1;
+        }
         break;
     case bt_char:
         switch (tp2->type) {
@@ -929,6 +977,11 @@ asforcefit(node1, tp1, node2, tp2)
         }
         break;
     case bt_pointer:
+        if (IS_WIDE(tp2)) {
+            if (node2 != NULL && *node2 != NULL)
+                *node2 = makenode(en_llcl, *node2, NULL);
+            return tp1;
+        }
         if (isscalar(tp2) || tp2->type == bt_pointer || tp2->type == bt_enum)
             return tp1;
         if (tp2->type == bt_ifunc || tp2->type == bt_func)

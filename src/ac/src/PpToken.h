@@ -36,7 +36,24 @@
 #define PP_GE           262 /* >= */
 #define PP_SHL          263 /* << */
 #define PP_SHR          264 /* >> */
+#define PP_OTHER        265 /* ++ -- -> and the op= operators */
 #define PP_HASH         '#' /* single # (stringize) */
+
+/*
+ * A name that must not be macro-expanded again (C89 3.8.3.4) is preceded
+ * by this character in expanded text; in a token list it is an identifier
+ * with punct == PP_NOEXP.
+ */
+#define PP_NOEXP        1
+
+/* the macros a piece of expanded text came from: not expanded inside it */
+struct pp_hide {
+    struct pp_hide *next;
+    struct sym     *sp;
+};
+int             pp_hidden(struct pp_hide *h, struct sym *sp);
+struct pp_hide *pp_hide_add(struct pp_hide *h, struct sym *sp);
+extern struct pp_hide *pp_call_hide;    /* for the arguments of prepdefine */
 
 struct pptoken {
     struct pptoken *next;

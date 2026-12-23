@@ -1050,6 +1050,14 @@ opt0(node)
             icons_fold_dooper(node);
             break;
         }
+        /* 0 && x and 1 || x: x is not evaluated, so its calls go too */
+        if ((ep->nodetype == en_land || ep->nodetype == en_lor)
+            && ep->v.p[0]->nodetype == en_icon && ep->v.p[0]->size != 8
+            && (ep->v.p[0]->v.i != 0) == (ep->nodetype == en_lor)) {
+            ep->v.i = ep->nodetype == en_lor;
+            ep->nodetype = en_icon;
+            break;
+        }
         /*
          * (x + c) << k -> (x << k) + (c << k), so p[i + 2] indexes with a
          * displacement (8(A0,D0.l)) instead of addq / asl / add.  Shifts

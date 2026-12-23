@@ -51,7 +51,7 @@ extensions (~p.153 / ~line 8117) — those are **post-MVP**.
 - **Non-ANSI comments:** nested `/* */` (`commentnest`), `//` under `ansi` (SAS warns; we already have `//` as C99 — keep but not MVP gate)
 - **Trigraphs:** off by default; optional `-f trigraph` later
 - **Chapter 11 Amiga extensions:** `__chip`/`__far`/`__asm`/`__saveds`/…, `#pragma libcall`, unnamed unions, implicit member refs, structure equivalence, zero-length arrays, sized enums, `sizeof`/`,` in `#if`, national chars in identifiers, common-model linkage — **post-MVP** (many already partially parsed)
-- **Remaining C99 / C23:** designated init (`.field` / `[i]`), compound literals, VLAs, `_Generic`, long long mul/div polish — **post-MVP** (do not block C89 gate; BearSSL path did not need designators)
+- **Remaining C99 / C23:** VLAs, hex float constants, `_Generic`, long long mul/div polish — **post-MVP** (do not block C89 gate; BearSSL path did not need designators)
 - **Console diagnostic redesign** (`[AC E n] …`) — **parked** (see §1.5.0 / §1.5.1a); fix only blockers like `(null)` if they impede MVP testing
 - **Full libc / F.3.14–F.3.15** — library & locale, not language MVP
 
@@ -634,8 +634,8 @@ Goal for **AC mode** (`frontend_mode != FE_CC`, default `-f` / native): friendly
 - [ ] **Struct literals** - `(struct point){1, 2}` syntax
 
 #### 2.1.4 Designated Initializers
-- [ ] **Array designators** - `int a[10] = {[5] = 1, [7] = 2}`
-- [ ] **Struct designators** - `struct s = {.x = 1, .y = 2}`
+- [x] **Array designators** - `int a[10] = {[5] = 1, [7] = 2}`
+- [x] **Struct designators** - `struct s = {.x = 1, .y = 2}`
 - **Note:** AmiTLS BearSSL uses positional nested braces, not designators.
 
 #### 2.1.5 Initializers / sizeof / callbacks (BearSSL-driven)
@@ -708,7 +708,7 @@ Goal for **AC mode** (`frontend_mode != FE_CC`, default `-f` / native): friendly
 - [x] **`restrict` / `inline` / `_Noreturn`** - accepted as no-op declaration qualifiers
 - [x] **`<stdint.h>` / `<iso646.h>` / `<stdnoreturn.h>` / `<stdbool.h>`** - freestanding headers (`stdbool.h` does not redefine keyword `true`/`false`)
 - [x] **`<stdbool.h>` keyword clash** - fixed: no `#define true`/`false`
-- [x] **iso646 operator keywords** - `and`/`or`/`not`/… as aliases of `&&`/`||`/`!`/…
+- [x] **iso646 operator spellings** - `and`/`or`/`not`/… are macros in `<iso646.h>`, not keywords
 - [x] **POSIX host struct sizes** - `SZ_SYM`/`SZ_TYP`/`SZ_ENODE` use `sizeof` on Mac/Linux; `xalloc` 8-byte-aligns on LP64
 - [x] **`long long` on m68k** - hi/lo memory + D0:D1 ops; see §2.1.1
 

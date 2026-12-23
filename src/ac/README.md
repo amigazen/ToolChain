@@ -29,9 +29,10 @@ AC aims to be a compiler for that SAS/C code which also accepts the C99-C23 feat
   - `//` comments.
   - Declarations after statements and in `for (int i = ...)`.
   - Variadic macros.
-  - Designated initialisers (`.member =`, `[index] =`) and compound literals `(T){ ... }`.
+  - Designated initialisers (`.member =`, `[index] =`, nested and in any order) and compound literals `(T){ ... }`, `(T[]){ ... }`, at file scope too.
+  - `__func__` and `_Pragma`.
   - `<stdint.h>` and `<inttypes.h>`.
-- **C11/C23** - `static_assert`, `alignof`/`alignas`, `bool`/`true`/`false`, `nullptr`, `restrict`, `inline`, `noreturn`, `0b` binary literals, `'` digit separators and the iso646 spellings.
+- **C11/C23** - `static_assert`, `alignof`/`alignas`, `bool`/`true`/`false`, `nullptr`, `restrict`, `inline`, `noreturn`, `0b` binary literals, `'` digit separators.
 - **POSIX type names** - `size_t`, `ssize_t`, `off_t`, `mode_t` and `time_t` are built in.
 - **Not supported** - Variable-length arrays, `_Complex`, threads and atomics (`__STDC_NO_VLA__`, `__STDC_NO_COMPLEX__`, `__STDC_NO_THREADS__` and `__STDC_NO_ATOMICS__` are defined).
 

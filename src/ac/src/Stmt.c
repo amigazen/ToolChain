@@ -452,6 +452,123 @@ ifstmt()
     return snp;
 }
 
+/*
+ * Case labels inside another statement of the switch body (Duff's device,
+ * "switch (n) do { case 0: ... } while (...)"): the label becomes an
+ * ordinary one, and the switch gets a case that goes to it.  These cases
+ * are collected here and put ahead of the others.
+ */
+static struct snode *sw_extra = NULL;
+static int      sw_in = 0;              /* inside a switch */
+static int      sw_direct = 0;          /* the next statement is a case's own */
+static int      sw_far = 0;             /* 64-bit cases that are far apart */
+
+/* the value after "case"; *hi gets the high half of a 64-bit one */
+static long
+case_value(hi)
+    long           *hi;
+{
+    long            v;
+
+    *hi = 0;
+    if (!sw_ll)
+        return intexpr();
+    v = intexpr_ll(hi);
+    if (v >= 0 ? (sw_hpos_set && *hi != sw_hpos)
+        : (sw_hneg_set && *hi != sw_hneg))
+        sw_far = 1;
+    if (v >= 0) {
+        sw_hpos = *hi;
+        sw_hpos_set = 1;
+    }
+    else {
+        sw_hneg = *hi;
+        sw_hneg_set = 1;
+    }
+    return v;
+}
+
+/* a case (or default, if dflt) that goes to label lab */
+static void
+extra_case(v, hi, dflt, lab)
+    long            v, hi;
+    int             dflt;
+    long            lab;
+{
+    struct snode   *cs, *go, *p;
+
+    go = makesnode(st_goto);
+    go->label = (long *) lab;
+    cs = makesnode(st_case);
+    cs->label = (long *) v;
+    cs->value = hi;
+    cs->s2 = dflt ? (struct snode *) 1 : NULL;
+    cs->s1 = go;
+    if (sw_extra == NULL)
+        sw_extra = cs;
+    else {
+        for (p = sw_extra; p->next != NULL; p = p->next)
+            ;
+        p->next = cs;
+    }
+}
+
+#define MAX_RANGE   1024
+
+/*
+ * The values of GNU C "case v ... last:" after the first, once the ...
+ * has been read: cases that go to the label returned.
+ */
+static long
+case_range(v, hi)
+    long            v, hi;
+{
+    long            last, h, lab;
+    int             n;
+
+    getsym();
+    last = case_value(&h);
+    lab = nextlabel++;
+    if (last < v || h != hi) {
+        error(ERR_SYNTAX, "empty case range");
+        return lab;
+    }
+    for (n = 0; v < last; n++) {
+        if (n >= MAX_RANGE) {
+            error(ERR_SYNTAX, "case range too large");
+            break;
+        }
+        v++;
+        extra_case(v, hi, 0, lab);
+    }
+    return lab;
+}
+
+/* case / default as a labelled statement below the switch's own level */
+static struct snode *
+nestedcase()
+{
+    struct snode   *snp;
+    long            v, hi, lab;
+    int             dflt;
+
+    dflt = (lastst == kw_default);
+    getsym();
+    v = hi = 0;
+    lab = nextlabel++;
+    if (!dflt)
+        v = case_value(&hi);
+    extra_case(v, hi, dflt, lab);
+    snp = makesnode(st_label);
+    snp->label = (long *) lab;
+    if (!dflt && lastst == ellipsis) {
+        snp->next = makesnode(st_label);
+        snp->next->label = (long *) case_range(v, hi);
+    }
+    needpunc(colon);
+    return snp;
+}
+
 struct snode   *
 casestmt()
 
@@ -462,31 +579,18 @@ casestmt()
 {
     struct snode   *snp;
     struct snode   *head, *tail;
-    long            caselab;
+    long            caselab, hi, rlab;
 
+    rlab = 0;
     snp = makesnode(st_case);
     if (lastst == kw_case) {
         getsym();
         snp->s2 = (struct snode *) NULL;
         snp->stype = st_case;
-        if (sw_ll) {
-            long            hi;
-
-            caselab = intexpr_ll(&hi);
-            if (caselab >= 0 ? (sw_hpos_set && hi != sw_hpos)
-                : (sw_hneg_set && hi != sw_hneg))
-                error(ERR_SYNTAX, "64-bit case values this far apart");
-            if (caselab >= 0) {
-                sw_hpos = hi;
-                sw_hpos_set = 1;
-            }
-            else {
-                sw_hneg = hi;
-                sw_hneg_set = 1;
-            }
-        }
-        else
-            caselab = intexpr();    /* This is rather strange code */
+        caselab = case_value(&hi);  /* This is rather strange code */
+        snp->value = hi;
+        if (lastst == ellipsis)
+            rlab = case_range(caselab, hi);
         snp->label = (long *) caselab;  /* To recase the label, as
                          * ptr */
     }
@@ -500,10 +604,15 @@ casestmt()
     }
     needpunc(colon);
     head = NULL;
+    if (rlab != 0) {
+        head = tail = makesnode(st_label);
+        head->label = (long *) rlab;
+    }
 
     while (lastst != end && lastst != kw_case && lastst != kw_default) {
         struct snode   *s;
 
+        sw_direct = 1;
         s = statement();        /* NULL for an empty statement: case 1: ; */
         if (s == NULL)
             continue;
@@ -535,7 +644,8 @@ checkcases(head)
         cur = top->next;
         while (cur != NULL) {
             /* s2 marks default; s1 is the body, which does not matter */
-            if ((!cur->s2 && !top->s2 && cur->label == top->label)
+            if ((!cur->s2 && !top->s2 && cur->label == top->label
+                 && (!sw_ll || cur->value == top->value))
                 || (cur->s2 && top->s2)) {
 #if AC_DEBUG
                 fprintf(AC_DIAG_STREAM, " duplicate case label %d\n", cur->label);
@@ -549,14 +659,58 @@ checkcases(head)
     return FALSE;
 }
 
+/*
+ * A 64-bit switch whose cases do not share a high half: select on
+ * (t = v, t == c1 ? 1 : t == c2 ? 2 : ... 0) and number the cases.
+ */
+static void
+far_switch(node, tp, cases)
+    struct enode  **node;
+    TYP            *tp;
+    struct snode   *cases;
+{
+    struct enode   *sel, *t, *c;
+    struct snode   *cs;
+    long            off, n;
+
+    lc2_auto += 8;
+    off = -(long) ((lc2_auto + 1) & ~1);
+    lc2_auto = (int) -off;
+    sel = makenode(en_icon, 0L, NULL);
+    sel->constflag = 1;
+    n = 0;
+    for (cs = cases; cs != NULL; cs = cs->next) {
+        if (cs->stype != st_case || cs->s2 != NULL)
+            continue;
+        n++;
+        t = makenode(en_autocon, off, NULL);
+        (void) deref(&t, tp);
+        c = makenode(en_icon, (long) cs->label,
+                     makenode(en_icon, (long) cs->value, NULL));
+        c->size = 8;
+        c->constflag = 1;
+        c->v.p[1]->constflag = 1;
+        t = makenode(en_eq, t, c);
+        c = makenode(en_icon, n, NULL);
+        c->constflag = 1;
+        sel = makenode(en_cond, t, makenode(en_void, c, sel));
+        cs->label = (long *) n;
+    }
+    t = makenode(en_autocon, off, NULL);
+    (void) deref(&t, tp);
+    t = makenode(en_assign, t, *node);
+    *node = makenode(en_void, t, sel);
+}
+
 struct snode   *
 switchstmt()
 {
     struct snode   *snp;
     struct snode   *head, *tail;
     TYP            *tp;
-    int             o_ll, o_ps, o_ns;
+    int             o_ll, o_ps, o_ns, o_in, o_far;
     long            o_hp, o_hn;
+    struct snode   *o_extra;
 
     snp = makesnode(st_switch);
     getsym();
@@ -573,7 +727,25 @@ switchstmt()
         && (tp->type == bt_longlong || tp->type == bt_ulonglong);
     sw_hpos_set = sw_hneg_set = 0;
     sw_hpos = sw_hneg = 0;
-    needpunc(begin);
+    o_in = sw_in;
+    o_far = sw_far;
+    o_extra = sw_extra;
+    sw_in = 1;
+    sw_far = 0;
+    sw_extra = NULL;
+    head = NULL;
+    if (lastst != begin) {
+        /* one statement with the cases inside it */
+        head = statement();
+        for (tail = sw_extra; tail != NULL && tail->next != NULL;
+             tail = tail->next)
+            ;
+        if (tail != NULL)       /* reached only through its labels */
+            tail->s1->next = head;
+        head = sw_extra;
+        goto done;
+    }
+    getsym();
     /*
      * C89 compound-statement: declarations may appear before the first
      * case/default (BearSSL ec_prime_i15 run_code, x509 T0 engines).
@@ -584,20 +756,39 @@ switchstmt()
             lc2_auto = lc_auto;
         autohead = autotail = NULL;
     }
-    head = NULL;
+    while (lastst != end && lastst != eof) {
+        struct snode   *cs;
 
-    while (lastst != end) {
+        cs = casestmt();
+        if (cs == NULL) {
+            getsym();           /* not a case: already reported */
+            continue;
+        }
         if (head == NULL)
-            head = tail = casestmt();
+            head = tail = cs;
         else
-            tail->next = casestmt();
+            tail->next = cs;
         while (tail->next != NULL)
             tail = tail->next;
     }
-    snp->s1 = head;
     getsym();
+    if (sw_extra != NULL) {
+        for (tail = sw_extra; tail->next != NULL; tail = tail->next)
+            ;
+        tail->next = head;
+        head = sw_extra;
+    }
+done:
     if (checkcases(head))
         error(ERR_DUPCASE, NULL);
+    if (sw_far) {
+        far_switch(&(snp->exp), tp, head);
+        sw_ll = 0;
+    }
+    snp->s1 = head;
+    sw_in = o_in;
+    sw_far = o_far;
+    sw_extra = o_extra;
     /*
      * long long switch (codegen tells by is_ll_expr): value is the high
      * half of the cases with a low half >= 0, label that of the others.
@@ -645,6 +836,16 @@ retstmt()
             || ((ftype == bt_float || ftype == bt_double)
                 && (tp->type == bt_longlong || tp->type == bt_ulonglong
                     || tp->type == bt_unsigned || tp->type == bt_ulong)))) {
+        asforcefit(NULL, lastfunc->tp->btp, &(snp->exp), tp);
+        tp = NULL;
+    }
+
+    /* to _Bool, and 64 bits to char or short */
+    if (tp != NULL && tp->type != ftype
+        && (ftype == bt_bool
+            || ((tp->type == bt_longlong || tp->type == bt_ulonglong)
+                && (ftype == bt_char || ftype == bt_uchar
+                    || ftype == bt_short || ftype == bt_ushort)))) {
         asforcefit(NULL, lastfunc->tp->btp, &(snp->exp), tp);
         tp = NULL;
     }
@@ -984,6 +1185,16 @@ statement2()
     case kw_switch:
         snp = switchstmt();
         break;
+    case kw_case:
+    case kw_default:
+        if (sw_in) {
+            snp = nestedcase();
+            break;
+        }
+        error(ERR_NOCASE, NULL);
+        getsym();
+        snp = NULL;
+        break;
     case id:
         while (isspace(lastch))
             getch();
@@ -1023,8 +1234,10 @@ statement()
  */
 {
     struct snode   *snp, *snc, *ptr;
-    int             valid, has_label, is_block;
+    int             valid, has_label, is_block, direct;
 
+    direct = sw_direct;
+    sw_direct = 0;
     if (lastst == eof)
         return (NULL);
 
@@ -1051,7 +1264,10 @@ statement()
         }
     }
 
-    if (!valid && has_label && !is_block) {
+    /* "L: case 1:" and, as in C23, "L: }" */
+    if (!valid && has_label && !is_block && lastst != end
+        && !(direct && (lastst == kw_case || lastst == kw_default))) {
+        sw_direct = direct;
         snc = statement();
         snp = joinsnode(snp, snc);
     }

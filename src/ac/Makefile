@@ -104,7 +104,7 @@ AMIGA_OBJECTS = $(CSOURCES:%.c=$(AMIGA_OBJDIR)/%.o)
 BOOT_ASM = $(CSOURCES:%.c=$(BOOTDIR)/%.s)
 BOOT_ASM_GEN2 = $(CSOURCES:%.c=$(BOOTDIR)/gen2/%.s)
 
-.PHONY: all mac amiga clean test test-exec test-aclib test-malib malib aclib dist cclib-lib cclib-stubs test-link amiga-exec host-tools check-ascii test-demo test-unittest test-demo-suite test-feature bootstrap bootstrap-report bootstrap-self selfhost check-bootstrap check-selfhost validate-asm validate-selfhost test-bearssl test-ndk
+.PHONY: all mac amiga clean test test-exec test-probes test-aclib test-malib malib aclib dist cclib-lib cclib-stubs test-link amiga-exec host-tools check-ascii test-demo test-unittest test-demo-suite test-feature bootstrap bootstrap-report bootstrap-self selfhost check-bootstrap check-selfhost validate-asm validate-selfhost test-bearssl test-ndk
 
 all: mac
 
@@ -174,6 +174,10 @@ test-exec: mac host-tools
 	python3 scripts/m68k_exec.py --cpu 68040 --link -- -math=68881
 	python3 scripts/m68k_exec.py --cpu 68000 --link -- -data=near
 	python3 scripts/m68k_exec.py --cpu 68020 --link -- -data=near
+
+# Whole programs, output compared with the host cc (src/unittest/probes).
+test-probes: mac dist
+	python3 scripts/probe_test.py
 
 # ac.lib: AC's own small static C library (src/aclib) plus the compiler
 # helpers in src/crt, built by this AC and the host A68k.  A hunk library

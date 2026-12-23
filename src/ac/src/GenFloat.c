@@ -50,6 +50,7 @@ void            swap_nodes();   /* ditto */
 
 extern int      avail_data(), avail_addr();
 extern struct amode *check_float();
+extern void     flush_regs();
 
 extern struct amode push[], pop[];
 
@@ -415,6 +416,7 @@ gen_fsconvert(node, flags, size)
     struct amode   *ap1, *ap2, *ap3;
     if (fpu_on())
         return fpu_convert(node);
+    flush_regs();               /* the call changes D0/D1/A0/A1 */
 
 
     flags = F_DREG;
@@ -478,6 +480,7 @@ gen_fconvert(node, flags, size)
     struct amode   *ap1, *ap2, *apt;
     if (fpu_on())
         return fpu_convert(node);
+    flush_regs();               /* the call changes D0/D1/A0/A1 */
 
 
     /*
@@ -498,9 +501,7 @@ gen_fconvert(node, flags, size)
         return NULL;
 
     validate(ap1);
-    gen_code(op_move, 4, ap1, makedreg((enum e_am) 0));
-    apt = make_delta(copy_addr(ap1), 4);
-    gen_code(op_move, 4, apt, makedreg((enum e_am) 1));
+    load_pair(ap1);
     freeop(ap1);
 
     switch (node->nodetype) {
@@ -539,6 +540,7 @@ gen_fsunary(node, flags, size, op)
     struct amode   *ap, *ap2;
     if (fpu_on() && node != NULL && op == op_fneg)
         return fpu_neg(node, FP_S);
+    flush_regs();               /* the call changes D0/D1/A0/A1 */
 
 
     if (node == NULL) {
@@ -591,6 +593,7 @@ gen_funary(node, flags, size, op)
     struct amode   *ap;
     if (fpu_on() && node != NULL && op == op_fneg)
         return fpu_neg(node, FP_D);
+    flush_regs();               /* the call changes D0/D1/A0/A1 */
 
 
     if (node == NULL) {
@@ -610,9 +613,7 @@ gen_funary(node, flags, size, op)
         if (ap->mode == am_freg)
             ap = check_float(ap);
         validate(ap);
-        gen_code(op_move, 4, ap, makedreg((enum e_am) 0));
-        gen_code(op_move, 4, make_delta(copy_addr(ap), 4),
-                 makedreg((enum e_am) 1));
+        load_pair(ap);
     }
     else
         validate(ap);
@@ -647,6 +648,7 @@ gen_fsbinary(node, flags, size, op)
     struct amode   *ap1, *ap2, *ap3;
     if (fpu_on() && node != NULL && fpu_binop(op) != op_nop)
         return fpu_binary(node, FP_S, op);
+    flush_regs();               /* the call changes D0/D1/A0/A1 */
 
 
     if (node == NULL) {
@@ -795,6 +797,7 @@ gen_fbinary(node, flags, size, op)
     struct amode   *ap1, *ap2, *apt;
     if (fpu_on() && node != NULL && fpu_binop(op) != op_nop)
         return fpu_binary(node, FP_D, op);
+    flush_regs();               /* the call changes D0/D1/A0/A1 */
 
 
     if (node == NULL) {
@@ -820,6 +823,7 @@ gen_fbinary(node, flags, size, op)
     }
     if (ap2 != NULL && ap2->mode == am_freg)
         ap2 = check_float(ap2);
+    ll_unindex(ap2);            /* the left operand takes D0:D1 */
 
     /* Left operand -> memory EA, then load into D0:D1 below. */
     if (node->v.p[0]->nodetype == en_d_ref) {
@@ -851,9 +855,7 @@ gen_fbinary(node, flags, size, op)
         if (ap1->mode == am_freg)
             ap1 = check_float(ap1);
         validate(ap1);
-        gen_code(op_move, 4, ap1, makedreg((enum e_am) 0));
-        apt = make_delta(copy_addr(ap1), 4);
-        gen_code(op_move, 4, apt, makedreg((enum e_am) 1));
+        load_pair(ap1);
     }
     else {
         validate(ap1);
@@ -938,6 +940,54 @@ gen_fbinary(node, flags, size, op)
  * the result.
  */
 
+/*
+ * The object x++ stores back to, across the library call that changes
+ * D0/D1/A0/A1: an address in one of those is kept in a frame slot.
+ * inc_hold() returns the slot (NULL: ap needs no temporary) and leaves
+ * ap as (An); inc_target() is ap again after the call, to be freed.
+ */
+static struct amode *
+inc_hold(ap)
+    struct amode   *ap;
+{
+    struct amode   *an, *slot;
+
+    if (ap->mode == am_direct || ap->mode == am_immed
+        || ((int) ap->preg > 1
+            && (ap->mode == am_ind || ap->mode == am_indx)))
+        return NULL;
+    ll_unindex(ap);
+    if (ap->mode != am_ind) {
+        validate(ap);
+        an = copy_addr(ap);
+        freeop(ap);
+        ap->deep = 0;
+        *ap = *temp_addr();
+        gen_code(op_lea, 0, an, copy_addr(ap));
+        ap->mode = am_ind;
+    }
+    lc_auto += 4;
+    slot = make_autocon(-lc_auto);
+    an = copy_addr(ap);
+    an->mode = am_areg;
+    gen_code(op_move, 4, an, copy_addr(slot));
+    return slot;
+}
+
+static struct amode *
+inc_target(ap, slot)
+    struct amode   *ap, *slot;
+{
+    struct amode   *an;
+
+    if (slot == NULL)
+        return ap;
+    an = temp_addr();
+    gen_code(op_move, 4, slot, copy_addr(an));
+    an->mode = am_ind;
+    return an;
+}
+
 struct amode   *
 gen_fsaincdec(node, flags, size, op)
 
@@ -952,9 +1002,10 @@ gen_fsaincdec(node, flags, size, op)
     int             flags, size;
     enum e_op       op;
 {
-    struct amode   *ap1, *ap2, *ap3, *apold;
+    struct amode   *ap1, *ap2, *ap3, *apold, *slot;
     if (fpu_on() && node != NULL)
         return fpu_aincdec(node, FP_S, op);
+    flush_regs();               /* the call changes D0/D1/A0/A1 */
 
 
     if (node == NULL) {
@@ -980,6 +1031,7 @@ gen_fsaincdec(node, flags, size, op)
 
     validate(ap1);
     validate(ap2);
+    slot = inc_hold(ap1);
 
     ap3 = copy_addr(ap1);
 
@@ -1000,8 +1052,6 @@ gen_fsaincdec(node, flags, size, op)
     freeop(ap1);
     freeop(ap2);
 
-    ap3 = request_reg(ap3);
-
     switch (op) {
     case op_fadd:
         PdcFlags |= PDC_IEEESINGLE;
@@ -1018,6 +1068,7 @@ gen_fsaincdec(node, flags, size, op)
         break;
     }
 
+    ap3 = inc_target(ap3, slot);
     gen_code(op_move, 4, makedreg((enum e_am) 0), ap3);
     freeop(ap3);
 
@@ -1043,9 +1094,10 @@ gen_faincdec(node, flags, size, op)
     enum e_op       op;
 {
     int             used;
-    struct amode   *ap1, *ap2, *ap3;
+    struct amode   *ap1, *ap2, *ap3, *slot;
     if (fpu_on() && node != NULL)
         return fpu_aincdec(node, FP_D, op);
+    flush_regs();               /* the call changes D0/D1/A0/A1 */
 
 
     if (node == NULL) {
@@ -1071,6 +1123,8 @@ gen_faincdec(node, flags, size, op)
     validate( ap1 );
     validate( ap2 );
 
+    slot = inc_hold(ap1);
+    validate(ap2);
     ap3 = copy_addr( ap1 );
 
     make_legal(ap1, F_FREG, 8);
@@ -1113,8 +1167,6 @@ gen_faincdec(node, flags, size, op)
     freeop(ap1);
     freeop(ap2);
 
-    ap3 = request_reg( ap3 );
-
     switch (op) {
     case op_fadd:
         PdcFlags |= PDC_IEEEDOUBLE;
@@ -1131,6 +1183,7 @@ gen_faincdec(node, flags, size, op)
         break;
     }
 
+    ap3 = inc_target(ap3, slot);
     gen_code(op_move, 4, makedreg((enum e_am) 0), make_delta( ap3, 0));
     gen_code(op_move, 4, makedreg((enum e_am) 1), make_delta( ap3, 4));
 
@@ -1156,6 +1209,10 @@ gen_builtin_fabs(arg)
 {
     struct amode   *ap1, *apt;
 
+    ap1 = temp_data();          /* D0:D1 are written: push live ones */
+    apt = temp_data();
+    freeop(apt);
+    freeop(ap1);
     ap1 = gen_expr(arg, F_MEM | F_IMMED, 8);
     make_legal(ap1, F_MEM | F_IMMED, 8);
     if (ap1 != NULL && ap1->mode == am_freg)
@@ -1163,9 +1220,7 @@ gen_builtin_fabs(arg)
     if (ap1 == NULL)
         return NULL;
     validate(ap1);
-    gen_code(op_move, 4, ap1, makedreg((enum e_am) 0));
-    apt = make_delta(copy_addr(ap1), 4);
-    gen_code(op_move, 4, apt, makedreg((enum e_am) 1));
+    load_pair(ap1);
     freeop(ap1);
     gen_code(op_bclr, 0, make_immed(31L), makedreg((enum e_am) 0));
     return float_result_mem();

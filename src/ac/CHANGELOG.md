@@ -22,7 +22,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`long long` <-> floating point** - `(double) ll`, `(long long) d`, `unsigned long long` and `float` forms, in casts, assignments, arguments, returns and mixed arithmetic, through helpers in `crt/ac_ieee.lib` (`__ac_lltod`, `__ac_dtoll`, ...); constant ones fold in static initialisers
 - **`_Complex` and `<complex.h>`** - C99 complex types (`float`, `double`, `long double _Complex`, also `__complex__`), `I`, `CMPLX`/`CMPLXF`/`CMPLXL`, arithmetic, comparisons, conversions, `?:`, compound assignment, arguments, returns (in D0/D1, A0/A1) and constant static initialisers. Operations call helpers in `crt/ac_complex.c`. ma.lib has all 22 C99 complex functions in each form (`ma.lib/src/ac/ac_c*.c`), checked against Python's cmath by `scripts/cmath_test.py` (part of `make test-malib`)
 - **ALink: CHIP/FAST hunks** - Per-hunk memory flags are kept and written, so `__chip` data links
+- **C99 initialisers** - Designators in any order, nested (`.p.name =`, `.a[2].x =`), mixed with plain values and in local initialisers and compound literals; `(T[]){ ... }` of unknown size; compound literals at file scope and their address
+- **`__func__`** and **`_Pragma("...")`**
+- **GNU case ranges** (`case 1 ... 5:`) and `case` labels inside nested blocks of a `switch`
+- **Constant 64-bit `/` and `%`** fold, also in `case` labels and static initialisers
+- **`make test-probes`** - Runs the programs in `src/unittest/probes`, each a construct AC once compiled wrongly, on 68000, 68020 and 68040 with an FPU, and compares their output with the host compiler's
+
 ### Changed
+- `and`, `or`, `not` and the other iso646 spellings are macros from `<iso646.h>`, not keywords, as in C (a struct member may be called `not` or `xor`)
+- Code that cannot be reached is removed, and constant operands of `&&` and `||` are folded, so `if (HAVE_THREADS && x) f();` with `HAVE_THREADS` 0 leaves no reference to `f`
 - On the Amiga, headers are searched in the `-I` directories, then `AC:Include/`, then `include:`. The development tree's own paths are no longer built in; `src/Makefile` passes them with `-I`
 - The cclib start-up (`crt/ac_crt.c`) calls exec and dos through the library bases, so programs need no `amiga.lib`
 - `sys/types.h` is cclib's (the PDC one is gone)
@@ -31,6 +39,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The PDC `Math.lib` is retired (moved to `archive/pdc-math`); ma.lib and `crt/ac_ieee.lib` replace it
 
 ### Fixed
+- **Result type of `#pragma libcall` and `flibcall` calls** whose prototype comes before the pragma, as in the NDK's `proto/` headers, was `int`. `FindTask(NULL)->tc_Node` was "No Pointer", `double` and 64-bit results were converted from 32 bits, `ULONG` results compared as signed, and `UWORD` and `WORD` results were not widened (`t_res_arrow`, `t_res_store`, `t_res_ll`, `t_res_dbl`)
+- **Calls with floating-point or 64-bit results in one expression** - `f(a) + f(b) + f(c)` with `double` results, or several unsigned-to-`double` conversions, shared one frame slot and lost a value. Values still needed in D0/D1/A0/A1 are now saved before every soft-float operation, and before a `&&`, `||` or `?:` used as a value
+- **Narrow and 64-bit mixes** - Storing a `long long` in a `char`, `short` or bit-field, or returning one from a function of narrower type, used the wrong half; so did pointer + `long long`
+- **Calls through function pointers** convert their arguments to the parameter types, as named calls do. `ops->read(ctx, 1)` for a `long long` or `double` parameter pushed 4 bytes where the callee reads 8
+- **`a = b = c` for structures**, and `f(a = b)` or `(a = b).x`, copied from a wrong address after the first copy
+- **`(n = f()) > 0`** with a 64-bit call result lost the low half of the value being tested
+- **64-bit arguments for `enum` and `bool` parameters**, and `enum` arguments for 64-bit parameters, were not converted
+- **Casting a `long long` to a pointer** took the wrong half; the address of a local converted to `long long` did not assemble
+- **Reaching the end of `main`** returns 0 (C99)
+- **Conversion to `bool`** gives 0 or 1 for every type (`bool b = 256` was 0)
+- **Unsigned narrow `?:`, `+`, `-` and comparisons**, and `!x`, were evaluated at too small a size
+- **`&(T){ ... }`** gave the value instead of the address
+- **`char` and `short` variables** could be put in an address register (`move.b D0,A6`)
+- **Labels in dead code** - `if (0)` and `while (0)` bodies that contain a label are kept
+- **Structures over 32K** - Member offsets past 32,767 gave addresses that did not assemble
+- **Preprocessor** - A macro that expands to its own name (`#define X X`), including through another macro, no longer loops; comments with apostrophes, commas or parentheses in macro arguments; adjacent operators are no longer pasted together; long backslash-continued macros use less of the line limit
+- **Functions returning a function pointer** whose own parameters include one
 - **Compared narrow assignments** - `while ((*d++ = *s++) != 0)` stored the byte and then tested the 32 bits at the destination, so the copy ran past the end of the string. The value of an assignment to a `char` or `short` is now compared at its own width, and widened when an `int` is needed
 - **`long d = u & ~0x40`** with `u` an `unsigned char` or `unsigned short` (also `|` and `^`, and operands of different signedness) was computed at the narrow width and then sign-extended, so 0x82 became -126 (`t_logic_widen`)
 - **Assigning a narrow expression to a `long`**: `r = (s * 960) / t` kept only the low word of the quotient, and `/`, `%`, `?:`, comma and chained assignments of `unsigned char`/`unsigned short` values were sign-extended (`t_narrow_widen`)

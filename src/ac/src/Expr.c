@@ -343,6 +343,8 @@ types_compatible(tp1, tp2)
 }
 
 
+static TYP     *ptr_index();
+
 TYP            *
 deref(node, tp)
 
@@ -621,8 +623,8 @@ call_noted_type(info)
 }
 
 struct enode   *
-parmlist(sp)
-    SYM            *sp;
+parmlist(ftp)
+    TYP            *ftp;            /* the function's type, or NULL */
 
 /*
  * parmlist will build a list of parameter expressions in a function call and
@@ -646,8 +648,8 @@ parmlist(sp)
      * An old-style (K&R) definition is not a prototype (C89 6.3.2.2):
      * arguments get the default promotions only, never a type check.
      */
-    if (sp != NULL && sp->tp != NULL && !sp->tp->kr_func)
-        sp1 = sp->tp->lst.head;
+    if (ftp != NULL && !ftp->kr_func)
+        sp1 = ftp->lst.head;
 
     while (lastst != closepa) {
         tp1 = exprnc(&ep2); /* evaluate a parameter                         */
@@ -665,14 +667,13 @@ parmlist(sp)
              * argument pushed 4 bytes where the callee reads 8.
              */
             if (tp2 != NULL && is_ll_type(tp2) && !is_ll_type(tp1)
-                && (isscalar(tp1) || tp1->type == bt_pointer)
-                && tp1->type != bt_float && tp1->type != bt_double) {
+                && (is_inttype(tp1) || tp1->type == bt_pointer)) {
                 widen_ll(&ep2, tp1);
                 tp1 = tp2;
             }
             else if (tp2 != NULL && is_ll_type(tp1) && !is_ll_type(tp2)
-                     && (isscalar(tp2) || tp2->type == bt_pointer)
-                     && tp2->type != bt_float && tp2->type != bt_double) {
+                     && tp2->type != bt_bool
+                     && (is_inttype(tp2) || tp2->type == bt_pointer)) {
                 ep2 = makenode(en_llcl, ep2, NULL);
                 tp1 = tp2;
             }
@@ -681,6 +682,11 @@ parmlist(sp)
              * convert as a cast would, or an int is pushed 4 bytes where the
              * callee reads 8.  The float/double paths below push the result.
              */
+            else if (tp2 != NULL && tp2->type == bt_bool
+                     && tp1->type != bt_bool && !IS_CPLX(tp1)
+                     && tp1->type != bt_struct && tp1->type != bt_union) {
+                tp1 = asforcefit(NULL, tp2, &ep2, tp1);
+            }
             /* complex parameter, or complex argument to a real one */
             else if (tp2 != NULL && (IS_CPLX(tp1) || IS_CPLX(tp2))
                      && !(IS_CPLX(tp1) && IS_CPLX(tp2)
@@ -845,6 +851,35 @@ castbegin(st)
 }
 
 /*
+ * The member of tp called name, looking through anonymous structs and
+ * unions (C11 6.7.2.1).  *off is the offset of the one it was found in.
+ */
+SYM            *
+member_find(name, tp, off)
+    char           *name;
+    TYP            *tp;
+    long           *off;
+{
+    SYM            *sp, *ap;
+    long            o;
+
+    *off = 0;
+    sp = search(name, tp->lst.head);
+    if (sp != NULL)
+        return sp;
+    for (ap = tp->lst.head; ap != NULL; ap = ap->next) {
+        if (ap->name == NULL || ap->name[0] != '\0' || ap->tp == NULL)
+            continue;
+        sp = member_find(name, ap->tp, &o);
+        if (sp != NULL) {
+            *off = (long) ap->value.i + o;
+            return sp;
+        }
+    }
+    return NULL;
+}
+
+/*
  * <complex.h> builtins: __builtin_complex(re, im) (CMPLX, _Complex_I) is
  * a double _Complex; __builtin_creal(z) / __builtin_cimag(z) a double.
  */
@@ -880,6 +915,8 @@ cplx_builtin(node)
     return &stddouble;
 }
 
+static TYP     *postfix();
+
 TYP            *
 primary(node)
 
@@ -892,10 +929,10 @@ primary(node)
     struct enode  **node;
 {
     int             index;
-    struct enode   *pnode, *qnode, *rnode;
-    SYM            *sp, *sp2;
-    TYP            *tptr, *tp, *tp2, *ctp;
+    struct enode   *pnode;
+    TYP            *tptr, *tp;
 
+    pnode = NULL;
     switch (lastst) {
     case id:
         if (strncmp(lastid, "__builtin_c", 11) == 0
@@ -1029,7 +1066,7 @@ primary(node)
             needpunc(closepa);
             if (lastst == begin) {
                 /* C99 compound literal (T){ ... }: a postfix-expression */
-                pnode = compound_literal(tptr);
+                pnode = compound_literal(&tptr);
                 if (pnode == NULL)
                     tptr = NULL;
                 break;
@@ -1049,6 +1086,52 @@ primary(node)
     if (tptr == NULL) {
         return (NULL);
     }
+    return postfix(node, pnode, tptr);
+}
+
+/*
+ * #pragma libcall / flibcall makes a function name a macro for
+ * __LIBCALL_name / __FLIBCALL_name, which nameref() enters as an implicit
+ * int function.  When the prototype came before the pragma (as in the
+ * NDK's proto/ headers), copy its parameters and result type: with the
+ * int result FindTask(0)->tc_Node had no pointer to follow, and double
+ * and 64-bit results were converted from an int.
+ * Only these are copied: the pragma, not the prototype, says how the
+ * arguments are passed.  Returns the type to call name with; tp when it
+ * is no pragma name or has no prototype.
+ */
+static TYP     *
+pragma_call_type(name, tp)
+    char           *name;
+    TYP            *tp;
+{
+    SYM            *sp, *psp;
+
+    if (strncmp(name, "__LIBCALL_", 10) != 0
+        && strncmp(name, "__FLIBCALL_", 11) != 0)
+        return tp;
+    sp = gsearch(name);
+    psp = gsearch(call_basename(name));
+    if (sp == NULL || sp->tp == NULL || psp == NULL || psp->tp == NULL
+        || (psp->tp->type != bt_func && psp->tp->type != bt_ifunc))
+        return tp;
+    if (psp->tp->lst.head != NULL)
+        sp->tp->lst = psp->tp->lst;
+    if (psp->tp->btp != NULL)
+        sp->tp->btp = psp->tp->btp;
+    return sp->tp;
+}
+
+/* the [], ., -> and () operators that follow the operand pnode */
+static TYP     *
+postfix(node, pnode, tptr)
+    struct enode  **node, *pnode;
+    TYP            *tptr;
+{
+    struct enode   *qnode, *rnode;
+    SYM            *sp;
+    TYP            *tp, *tp2, *ctp;
+    long            moff;
 
     for (;;) {
         switch (lastst) {
@@ -1077,9 +1160,7 @@ primary(node)
                 break;
             }
 
-            /*
-             * we could check the type of the expression here...
-             */
+            tp = ptr_index(&rnode, tp);
 
             {
                 int             esz;
@@ -1124,7 +1205,7 @@ primary(node)
             if (lastst != id)
                 error(ERR_IDEXPECT, NULL);
             else {
-                sp = search(lastid, tptr->lst.head);
+                sp = member_find(lastid, tptr, &moff);
                 if (sp == NULL)
                     error(ERR_NOMEMBER, NULL);
                 else {
@@ -1135,7 +1216,7 @@ primary(node)
                          * (size=256+width, signedflag=bitpos) for assign/RMW.
                          */
                         qnode = makenode(en_icon,
-                            (long) SYM_BF_BYTE(sp->value.i), NULL);
+                            moff + (long) SYM_BF_BYTE(sp->value.i), NULL);
                         qnode->constflag = 1;
                         pnode = makenode(en_add, pnode, qnode);
                         pnode->constflag = pnode->v.p[0]->constflag;
@@ -1144,7 +1225,7 @@ primary(node)
                         pnode->signedflag = (short) SYM_BF_POS(sp->value.i);
                     } else {
                         qnode = makenode(en_icon,
-                            icon_unpoison(sp->value.i), NULL);
+                            moff + icon_unpoison(sp->value.i), NULL);
                         qnode->constflag = 1;
                         pnode = makenode(en_add, pnode, qnode);
                         pnode->constflag = pnode->v.p[0]->constflag;
@@ -1163,6 +1244,8 @@ primary(node)
              * value for auto/global fp; only peel the type here.
              * ctp keeps the pointer: int (* __regargs fp)() marks it.
              */
+            if (pnode->nodetype == en_nacon)
+                tptr = pragma_call_type(pnode->v.sp, tptr);
             ctp = tptr;
             if (tptr->type == bt_pointer && tptr->btp != NULL
                 && (tptr->btp->type == bt_func
@@ -1175,16 +1258,15 @@ primary(node)
 
             if (pnode->nodetype != en_nacon)
                 sp = NULL;
-            else {
+            else
                 sp = gsearch(pnode->v.sp);
-                if (strncmp( pnode->v.sp, "__LIBCALL_", 10) == 0) {
-                    sp2 = gsearch(&pnode->v.sp[10]);
-                    if (sp2 != NULL && sp2->tp->lst.head != NULL)
-                        sp->tp->lst = sp2->tp->lst;
-                }
-            }
 
-            pnode = makenode(en_fcall, pnode, parmlist(sp));
+            /* a call through a pointer converts by the pointer's type */
+            if (sp != NULL)
+                tp2 = sp->tp;
+            else
+                tp2 = ctp->type == bt_pointer ? ctp->btp : ctp;
+            pnode = makenode(en_fcall, pnode, parmlist(tp2));
             if (pnode->v.p[0]->nodetype != en_nacon)
                 call_note_type(pnode->v.p[1], ctp);
             else
@@ -1411,6 +1493,14 @@ unary(node)
          */
         if (lvalue(ep1) && (tp->val_flag == 0 || ep1->nodetype == en_m_ref))
             ep1 = ep1->v.p[0];
+        else if (ep1->nodetype == en_void && tp->val_flag == 0) {
+            /* &(int){ x }: a scalar compound literal is (init, object) */
+            ep2 = ep1;
+            while (ep2->v.p[1] != NULL && ep2->v.p[1]->nodetype == en_void)
+                ep2 = ep2->v.p[1];
+            if (ep2->v.p[1] != NULL && lvalue(ep2->v.p[1]))
+                ep2->v.p[1] = ep2->v.p[1]->v.p[0];
+        }
         tp1 = (TYP *) xalloc(SZ_TYP);
         tp1->size = 4;
         tp1->type = bt_pointer;
@@ -1540,6 +1630,8 @@ unary(node)
             else
                 error(ERR_LVALUE, NULL);
             getsym();
+            if (lastst == openbr || lastst == pointsto)     /* p++[-1] */
+                tp = postfix(&ep1, ep1, tp);
         }
         else if (lastst == autodec) {
             if (lvalue(ep1)) {
@@ -1563,6 +1655,8 @@ unary(node)
             else
                 error(ERR_LVALUE, NULL);
             getsym();
+            if (lastst == openbr || lastst == pointsto)
+                tp = postfix(&ep1, ep1, tp);
         }
         break;
     }
@@ -1751,6 +1845,7 @@ addops(node)
             if (tp2->type != bt_pointer) {
                 int             stride;
 
+                tp2 = ptr_index(&ep2, tp2);
                 tp2 = forcefit(NULL, &stdint, &ep2, tp2);
                 stride = pointer_stride(tp1->btp);
                 if (stride > 1) {
@@ -1765,6 +1860,7 @@ addops(node)
             if (tp1->type != bt_pointer) {
                 int             stride;
 
+                tp1 = ptr_index(&ep1, tp1);
                 tp1 = forcefit(NULL, &stdint, &ep1, tp1);
                 stride = pointer_stride(tp2->btp);
                 if (stride > 1) {
@@ -2110,6 +2206,37 @@ orop(node)
     return binop(node, BINLEVEL_ANDOP, en_lor, lor);
 }
 
+/*
+ * A 64-bit index or offset added to a pointer: pointers are 32 bits, so
+ * only its low half counts.
+ */
+static TYP *
+ptr_index(node, tp)
+    struct enode  **node;
+    TYP            *tp;
+{
+    if (tp != NULL
+        && (tp->type == bt_longlong || tp->type == bt_ulonglong)) {
+        *node = makenode(en_llcl, *node, NULL);
+        return &stdint;
+    }
+    return tp;
+}
+
+/* C89 3.2.2.1: a function used as a value is a pointer to it */
+static TYP     *
+fn_decay(tp)
+    TYP            *tp;
+{
+    TYP            *p;
+
+    if (tp->type != bt_func && tp->type != bt_ifunc)
+        return tp;
+    p = maketype(bt_pointer, 4);
+    p->btp = tp;
+    return p;
+}
+
 TYP            *
 conditional(node)
 
@@ -2137,6 +2264,8 @@ conditional(node)
             error(ERR_IDEXPECT, NULL);
             goto cexit;
         }
+        tp2 = fn_decay(tp2);
+        tp3 = fn_decay(tp3);
         switch (tp2->type) {
         case bt_float:
         case bt_double:
@@ -2238,6 +2367,9 @@ asnop(node)
                 if (is_bf_lvalue(ep2))
                     ep2 = bf_rvalue(ep2);
                 /* Convert RHS only - LHS carries bitfield pos/width markers. */
+                if (tp1->type == bt_bool)
+                    tp2 = asforcefit(NULL, tp1, &ep2, tp2);
+                tp2 = ptr_index(&ep2, tp2);
                 forcefit(NULL, &stdint, &ep2, tp2);
                 ep1 = bf_assign(ep1, ep2);
             }
@@ -2247,7 +2379,24 @@ asnop(node)
             else {
                 if (is_bf_lvalue(ep2))
                     ep2 = bf_rvalue(ep2);
-                if (op2 == en_void) {
+                if (tp1->type == bt_bool && op != en_assign) {
+                    /* b op= x: b = (_Bool) (b op x) */
+                    enum e_node     bop;
+
+                    bop = op == en_asadd ? en_add : op == en_assub ? en_sub
+                        : op == en_asmul ? en_mul : op == en_asdiv ? en_div
+                        : op == en_asmod ? en_mod : op == en_aslsh ? en_lsh
+                        : op == en_asrsh ? en_rsh : op == en_asand ? en_and
+                        : op == en_asor ? en_or : en_xor;
+                    ep3 = makenode(en_cbl, ep1, NULL);
+                    ep3->signedflag = 0;
+                    tp2 = ptr_index(&ep2, tp2);
+                    tp2 = asforcefit(NULL, &stdint, &ep2, tp2);
+                    ep3 = makenode(bop, ep3, ep2);
+                    asforcefit(&ep1, tp1, &ep3, &stdint);
+                    ep1 = makenode(en_assign, ep1, ep3);
+                }
+                else if (op2 == en_void) {
                     tp1 = asforcefit(&ep1, tp1, &ep2, tp2);
                     ep1 = makenode(op, ep1, ep2);
                     if (op == en_asrsh) {
@@ -2288,6 +2437,7 @@ asnop(node)
             if (tp1->type == bt_pointer) {
                 int             stride;
 
+                tp2 = ptr_index(&ep2, tp2);
                 stride = pointer_stride(tp1->btp);
                 if (stride > 1) {
                     ep3 = makenode(en_icon, (long) stride, NULL);

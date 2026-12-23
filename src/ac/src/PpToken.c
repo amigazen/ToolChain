@@ -155,6 +155,34 @@ pp_list_len(head)
     return n;
 }
 
+struct pp_hide *pp_call_hide = NULL;
+
+int
+pp_hidden(h, sp)
+    struct pp_hide *h;
+    struct sym     *sp;
+{
+    for (; h != NULL; h = h->next)
+        if (h->sp == sp)
+            return 1;
+    return 0;
+}
+
+struct pp_hide *
+pp_hide_add(h, sp)
+    struct pp_hide *h;
+    struct sym     *sp;
+{
+    struct pp_hide *n;
+
+    ++global_flag;
+    n = (struct pp_hide *) xalloc(sizeof(struct pp_hide));
+    --global_flag;
+    n->next = h;
+    n->sp = sp;
+    return n;
+}
+
 int
 pp_is_defined_kw(text)
     char           *text;
@@ -249,6 +277,19 @@ pp_multi_punct(p, punct_out, n_out)
         *n_out = 2;
         return 1;
     }
+    /* one token each: + +4 is not ++4 when a macro's text is joined */
+    if ((p[0] == '<' || p[0] == '>') && p[1] == p[0] && p[2] == '=') {
+        *punct_out = PP_OTHER;
+        *n_out = 3;
+        return 1;
+    }
+    if ((p[0] == '+' && p[1] == '+') || (p[0] == '-' && p[1] == '-')
+        || (p[0] == '-' && p[1] == '>')
+        || (p[1] == '=' && p[0] != '\0' && strchr("+-*/%&|^", p[0]) != NULL)) {
+        *punct_out = PP_OTHER;
+        *n_out = 2;
+        return 1;
+    }
     if (p[0] == '=' && p[1] == '=') {
         *punct_out = PP_EQ;
         *n_out = 2;
@@ -313,6 +354,11 @@ pp_tokenize(src)
             continue;
         }
 
+        punct = 0;
+        if (*p == PP_NOEXP && pp_is_idstart((int) p[1])) {
+            punct = PP_NOEXP;
+            p++;
+        }
         if (pp_is_idstart((int) *p)) {
             len = 0;
             while (pp_is_idchar((int) *p)) {
@@ -322,7 +368,7 @@ pp_tokenize(src)
             pp_lexbuf[len] = '\0';
             text = pp_heap_str(pp_lexbuf, len);
             pp_list_append(&head, &tail,
-                           pp_tok_new(PPT_IDENT, 0, text));
+                           pp_tok_new(PPT_IDENT, punct, text));
             continue;
         }
 
@@ -438,9 +484,23 @@ pp_needs_space(a, b)
     cb = b->text[0];
     if (pp_is_idchar((int) ca) && pp_is_idchar((int) cb))
         return 1;
-    if (ca == '#' && cb == '#')
+    if (a->kind == PPT_NUMBER) {
+        /* 0xe +1 and 1 .5 would read as one number */
+        if (cb == '.')
+            return 1;
+        return (cb == '+' || cb == '-')
+            && (ca == 'e' || ca == 'E' || ca == 'p' || ca == 'P');
+    }
+    if (ca == '.' && b->kind == PPT_NUMBER)
         return 1;
-    return 0;
+    if (a->kind != PPT_PUNCT || b->kind != PPT_PUNCT)
+        return 0;
+    /* two operators that would read as another one, or as a comment */
+    if (ca == cb)
+        return strchr("+-&|<>=#/", ca) != NULL;
+    if (cb == '=')
+        return strchr("+-*/%&|^!<>", ca) != NULL;
+    return (ca == '-' && cb == '>') || (ca == '/' && cb == '*');
 }
 
 int
@@ -469,6 +529,11 @@ pp_list_to_text(head, dst, dstsz)
             if (pos + 1 >= dstsz)
                 return -1;
             dst[pos++] = ' ';
+        }
+        if (head->kind == PPT_IDENT && head->punct == PP_NOEXP) {
+            if (pos + 1 >= dstsz)
+                return -1;
+            dst[pos++] = PP_NOEXP;
         }
         n = (int) strlen(s);
         if (pos + n >= dstsz)
@@ -571,7 +636,7 @@ pp_paste_text(left, right)
         right = "";
     n = (int) strlen(left) + (int) strlen(right) + 1;
     r = (char *) xalloc(n);
-    strcpy(r, left);
-    strcat(r, right);
+    strcpy(r, left[0] == PP_NOEXP ? left + 1 : left);
+    strcat(r, right[0] == PP_NOEXP ? right + 1 : right);
     return r;
 }

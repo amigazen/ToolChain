@@ -52,6 +52,7 @@ extern struct ocode *peep_head;
 extern struct ocode *peep_tail;
 extern struct amode *ll_to_mem();
 extern struct amode *copy_addr();
+static int      stmt_has_label();
 extern struct amode *make_delta();
 extern struct snode *makesnode();
 extern SYM     *gsearch();
@@ -330,6 +331,9 @@ genwhile(stmt)
         }
     }
 
+    if (determine && !cond && stmt_has_label(stmt->s1))
+        determine = 0;      /* a goto may enter the loop */
+
     if (determine && !cond) /* Condition is always false */
         return;
 
@@ -461,8 +465,9 @@ genif(stmt)
     if (Options.Optimize) { /* Check for constant conditions */
         opt4(&stmt->exp);
         if (stmt->exp != NULL && (stmt->exp->nodetype == en_icon)) {
-            determine = 1;
             cond = (stmt->exp->v.i != 0);
+            /* the arm not taken goes, unless a goto may enter it */
+            determine = !stmt_has_label(cond ? stmt->s2 : stmt->s1);
         }
     }
 
@@ -967,9 +972,7 @@ genreturn(stmt)
              * leave a memory EA after parking Fl2d/.FD* results - reload.
              */
             if (ap != NULL && ap->mode != am_freg) {
-                gen_code(op_move, 4, ap, makedreg((enum e_am) 0));
-                gen_code(op_move, 4, make_delta(copy_addr(ap), 4),
-                         makedreg((enum e_am) 1));
+                load_pair(ap);
             }
         }
         else if (IS_CPLX(lastfunc->tp->btp)) {
@@ -985,9 +988,7 @@ genreturn(stmt)
             freeop(ap);
             ap = makeareg((enum e_am) 0);
             ap->mode = am_ind;
-            gen_code(op_move, 4, ap, makedreg((enum e_am) 0));
-            gen_code(op_move, 4, make_delta(copy_addr(ap), 4),
-                     makedreg((enum e_am) 1));
+            load_pair(ap);
             if (type_size(lastfunc->tp->btp) > 8) {
                 gen_code(op_move, 4, make_delta(copy_addr(ap), 12),
                          makeareg((enum e_am) 1));
@@ -1031,9 +1032,7 @@ genreturn(stmt)
             /* Return hi in D0, lo in D1 (m68k two-word convention). */
             ap = gen_expr(ep, F_ALL | F_MEM | F_IMMED, 8);
             ap = ll_to_mem(ap);
-            gen_code(op_move, 4, copy_addr(ap), makedreg((enum e_am) 0));
-            gen_code(op_move, 4, make_delta(copy_addr(ap), 4),
-                     makedreg((enum e_am) 1));
+            load_pair(ap);
             freeop(ap);
         }
         else {
@@ -1059,6 +1058,11 @@ genreturn(stmt)
         gen_code(op_bra, 0, make_label(retlab), NULL);
         return;
     }
+    /* C99 5.1.2.2.3: reaching the end of main returns 0 */
+    if (stmt == NULL && lastfunc != NULL && lastfunc->tp != NULL
+        && lastfunc->tp->btp != NULL && lastfunc->tp->btp->type == bt_long
+        && fn_is_main_name(lastfunc->name))
+        gen_code(op_moveq, 0, make_immed(0L), makedreg(am_dreg));
     if (stmt == NULL && retlab != -1 && Options.Optimize) {
         gen_label(retlab);
         retlab = -1;
@@ -1183,6 +1187,27 @@ stmt_has_asm(stmt)
             return 1;
         if (stmt->stype != st_for && stmt->stype != st_case
             && stmt->stype != st_switch && stmt_has_asm(stmt->s2))
+            return 1;
+    }
+    return 0;
+}
+
+/* a label (goto target, or a case inside a nested statement)? */
+static int
+stmt_has_label(stmt)
+    struct snode   *stmt;
+{
+    for (; stmt != NULL; stmt = stmt->next) {
+        if (stmt->stype == st_label)
+            return 1;
+        if (stmt->stype == st_goto || stmt->stype == st_asm
+            || stmt->stype == st_comment || stmt->stype == st_stabn
+            || stmt->stype == st_stabs)
+            continue;
+        if (stmt_has_label(stmt->s1))
+            return 1;
+        if (stmt->stype != st_for && stmt->stype != st_case
+            && stmt->stype != st_switch && stmt_has_label(stmt->s2))
             return 1;
     }
     return 0;
