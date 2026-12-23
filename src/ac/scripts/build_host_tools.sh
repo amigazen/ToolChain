@@ -1,7 +1,7 @@
 #!/bin/sh
 # build_host_tools.sh - host tools for make test-exec (scripts/m68k_exec.py)
 #
-#   A68k     the github/a68k-amiga assembler (4.x, the one AC targets),
+#   A68k     the src/a68k assembler (a68k-amiga 4.x, the one AC targets),
 #            built from a patched copy; the repository is not touched
 #   m68krun  tools/m68krun: Amiga hunk loader + Musashi 680x0 core
 #   alink    the TCC linker (src/alink), built from the tree as it is

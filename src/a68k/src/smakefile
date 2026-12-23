@@ -1,0 +1,22 @@
+# Simple makefile to compile and link the A68k Assembler.
+# Created 23Jun87 by J.A. Lydiatt.
+# Output file name corrected June 18, 1989 by Charlie Gibbs.
+# protos.h added April 16, 1991 by Charlie Gibbs.
+
+OBJ=	A68kmain.o Opcodes.o Operands.o Adirect.o A68kmisc.o\
+	Symtab.o Codegen.o Fpu.o Ammx.o wb_parse.o
+
+SHARLIB1= A68k.doc Makefile A68kdef.h A68kglb.h A68kmain.c Opcodes.c Operands.c\
+	Adirect.c A68kmisc.c Symtab.c Codegen.c Fpu.c Ammx.c wb_parse.c
+
+SRC=	A68kmain.c Opcodes.c Operands.c Adirect.c A68kmisc.c\
+	Symtab.c Codegen.c Fpu.c Ammx.c wb_parse.c
+
+.c.o:
+	sc OPTIMIZE FROM $*.c
+
+A68k:	$(OBJ) 
+	slink TO A68k FROM sc:lib/c.o $(OBJ) lib sc:lib/sc.lib lib:small.lib
+
+$(OBJ):	A68kdef.h A68kglb.h protos.h
+

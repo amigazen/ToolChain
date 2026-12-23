@@ -145,11 +145,11 @@ $(AMIGA_OBJDIR)/%.o: $(SRCDIR)/%.c | $(AMIGA_OBJDIR)
 
 test: check-ascii mac test-unittest
 
-# Execution tests: AC output assembled by the a68k-amiga assembler (4.x)
+# Execution tests: AC output assembled by A68k 4.x (src/a68k, from a68k-amiga)
 # and run on the Musashi 680x0 core (tools/m68krun), checked against
 # Python reference results for 68000 and 68020 code; add --cycles to
 # scripts/m68k_exec.py for per-function cycle counts.
-A68K_SRC    ?= ../../../a68k-amiga/src
+A68K_SRC    ?= ../a68k/src
 MUSASHI_DIR ?= ../../../../../Redox/Musashi
 ALINK_SRC   ?= ../alink
 HOST_TOOLS   = $(OBJDIR)/host-tools

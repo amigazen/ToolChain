@@ -5,7 +5,7 @@
 		     with special thanks to
 		Brian R. Anderson and Jeff Lydiatt
 
-                (Version 2.61 - January 11, 1990)
+                (Version 2.70 - February 25, 1991)
 
      Note:  This program is Freely Distributable, as opposed to Public
 Domain.  Permission is given to freely distribute this program provided no
@@ -249,6 +249,56 @@ EXTENSIONS
 	circumstances) can be displayed by specifying the -f switch
 	(see below).  Branch optimization is disabled by the -n switch.
 
+      o The INCBIN directive allows the contents of any file to be
+	included in A68k's object code output.  Its format is the same
+	as the INCLUDE directive, but the file can contain any data
+	at all, printable or not.  Rather than being processed as
+	source code by the assembler, the entire contents of the file
+	is copied directly to the current position in the object code
+	output file with no reformatting whatsoever.  The effect is
+	the same as if DC statements whose constants represent the
+	file's contents were inserted in place of the INCBIN directive.
+
+      o The opcode TTL is accepted as a synonym for TITLE.
+
+      o The DEBUGFILE and DEBUGLINE directives record source line
+	information for symbolic debuggers.  DEBUGFILE "name" names
+	the source file (usually a C file) and DEBUGLINE n marks the
+	code that follows as line n of it:
+
+		DEBUGFILE	"prog.c"
+		DEBUGLINE	12
+		move.l	8(A7),D0
+
+	At the end of each hunk the lines are written as HUNK_DEBUG
+	blocks in the SAS/C "LINE" format, one block per source file:
+	base offset (0), "LINE", the length and name of the file, then
+	(line, offset) pairs.  Linkers add the hunk's position in the
+	merged section to the base offset.  Lines in BSS sections are
+	ignored.  AC writes these directives when given -g; combine
+	them with -d!L to get HUNK_SYMBOL for all but AC's local labels.
+
+      o A command-line option (-g) causes A68k to treat any undefined
+	symbol as XREF.
+
+      o sym(A4), where sym is a label in a DATA or BSS section or an
+	XREF, is a small-data reference: A68k writes HUNK_DREL16 (or
+	EXT_DEXT16 for an XREF) with sym's offset in its hunk, and the
+	linker makes it relative to _LinkerDB, which is the __MERGED
+	section + $7FFE (SAS/C near data).  The register is A4, or the
+	one a NEAR directive named.  The code must load A4 with
+	_LinkerDB first ("lea _LinkerDB,A4").  Unlike the NEAR model
+	below, the program may have any number of sections.
+
+      o XREF may follow the first use of a symbol: "bsr _f" before
+	"XREF _f" makes _f external, the same as with the XREF first.
+	A "bsr" to an XREF is a 16-bit PC-relative reference; the
+	linker sends it through a JMP stub (an ALV) when the target is
+	out of reach.
+
+      o The register list in a MOVEM instruction can be an
+	immediate operand which specifies the actual mask bits.
+
 
 THE SMALL CODE / SMALL DATA MODEL
 
@@ -314,12 +364,13 @@ size of assembled programs, several restrictions apply:
 	All external references must be left as absolute long.
 
       o A68k assumes that the base register (normally A4) points to
-	the start of the DATA/BSS section plus 32768 bytes.  The
-	register must be preloaded with this value before executing
+	the start of the DATA/BSS section plus 32768 bytes.  (This
+	assumed offset can be changed by the -m command-line parameter.)
+	The register must be preloaded with this value before executing
 	any code converted by the NEAR directive.  One way to do this
 	is to code the instruction that loads the register prior to
 	the NEAR directive.  Another way is to use a MOVE.L with
-	immediate mode, which is never 	converted.  Here are examples
+	immediate mode, which is never converted.  Here are examples
 	of the two methods:
 
 		LEA	data+32768,a4		NEAR
@@ -415,10 +466,12 @@ HOW TO USE A68k
 		[-d[[!]<prefix>]]
 		[-e[<equate file name>]]
 		[-f]
+		[-g]
 		[-h<header file name>]
 		[-i<INCLUDE directory list>]
 		[-k]
 		[-l[<listing file name>]]
+		[-m<small data offset>]
 		[-n]
 		[-o<object file name>]
 		[-p<page depth>]
@@ -472,6 +525,9 @@ Switches perform the following actions:
 	will be shortened, but all branches which could be shortened
 	will be flagged.
 
+     -g causes any undefined symbols to be treated as if they were
+	externally defined (XREF), rather than being flagged as errors.
+
      -h causes a header file to be read prior to the source code file.
 	A file name must be given.  The action is the same as if the
 	first statement of the source file were an INCLUDE statement
@@ -496,6 +552,12 @@ Switches perform the following actions:
 	file to include a symbol table dump and cross-reference, use
 	the -x switch instead (see below).
 
+     -m changes the assumed offset from the start of the DATA/BSS
+	section to the base register used when the small code /
+	small data option is activated by the NEAR directive.
+	If this parameter is not specified, the offset defaults
+	to 32768.
+
      -n causes all object code optimization (see above) to be disabled.
 
      -o allows the default name for the object code file (see above)
@@ -507,7 +569,7 @@ Switches perform the following actions:
 
      -q changes the interval at which A68k displays the line number
 	it has reached in its progress through the assembly.  The
-	default is to display every 10 lines (-q10).  Specifying
+	default is to display every 100 lines (-q100).  Specifying
 	larger values reduces console I/O, making assemblies run
 	slightly faster.
 
