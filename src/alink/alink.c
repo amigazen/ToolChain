@@ -127,6 +127,23 @@ static int is_slink_keyword(const char *s)
     return 0;
 }
 
+/* Make room in the list of argument strings for all the words of a line. */
+static int room_for_line(struct LinkerContext *ctx, char ***list, int *cap, int used)
+{
+    char **p;
+
+    if (*cap - used >= ALINK_LINE / 2)
+        return 1;
+    p = (char **)realloc(*list, (size_t)(*cap * 2 + ALINK_LINE) * sizeof(char *));
+    if (!p) {
+        alink_error(ctx, "out of memory");
+        return 0;
+    }
+    *list = p;
+    *cap = *cap * 2 + ALINK_LINE;
+    return 1;
+}
+
 static void usage(void)
 {
     fprintf(stderr, "usage: alink [from|root] <files...> [to <file>] [with <file>] [ver <file>]\n");
@@ -322,7 +339,7 @@ int alink_link(struct LinkerContext *ctx, int argc, char **argv)
                 static char line2[ALINK_LINE];
                 char *q;
                 char *end2;
-                while (fgets(buf, (int)sizeof(buf), atf) && n_to_free < to_free_cap) {
+                while (fgets(buf, (int)sizeof(buf), atf) && room_for_line(ctx, &to_free, &to_free_cap, n_to_free)) {
                     if (line_too_long(ctx, buf, atf, argv[i])) {
                         fclose(atf);
                         for (ei = 0; ei < n_to_free; ei++)
@@ -414,7 +431,7 @@ int alink_link(struct LinkerContext *ctx, int argc, char **argv)
                 return 1;
             }
             if (atf) {
-                while (fgets(buf, (int)sizeof(buf), atf) && n_to_free < to_free_cap) {
+                while (fgets(buf, (int)sizeof(buf), atf) && room_for_line(ctx, &to_free, &to_free_cap, n_to_free)) {
                     p = buf;
                     while (*p == ' ' || *p == '\t')
                         p++;
@@ -514,7 +531,7 @@ int alink_link(struct LinkerContext *ctx, int argc, char **argv)
                 p = av[i];
                 if (strchr(p, ',') || strchr(p, '+')) {
                     start = p;
-                    while (*start && n_to_free < to_free_cap) {
+                    while (*start && room_for_line(ctx, &to_free, &to_free_cap, n_to_free)) {
                         q = start;
                         while (*q && *q != ',' && *q != '+')
                             q++;
@@ -571,7 +588,7 @@ int alink_link(struct LinkerContext *ctx, int argc, char **argv)
                 p = av[i];
                 if (strchr(p, ',') || strchr(p, '+')) {
                     start = p;
-                    while (*start && n_to_free < to_free_cap) {
+                    while (*start && room_for_line(ctx, &to_free, &to_free_cap, n_to_free)) {
                         q = start;
                         while (*q && *q != ',' && *q != '+')
                             q++;
@@ -638,7 +655,7 @@ int alink_link(struct LinkerContext *ctx, int argc, char **argv)
                         lev++;
                         p++;
                     }
-                    if (*p && overlay_spec_n < overlay_spec_cap && n_to_free < to_free_cap) {
+                    if (*p && overlay_spec_n < overlay_spec_cap && room_for_line(ctx, &to_free, &to_free_cap, n_to_free)) {
                         to_free[n_to_free] = strdup(p);
                         if (to_free[n_to_free]) {
                             overlay_spec_paths[overlay_spec_n] = to_free[n_to_free];
@@ -1053,7 +1070,7 @@ int alink_link(struct LinkerContext *ctx, int argc, char **argv)
                 return 1;
             }
             if (atf) {
-                while (fgets(buf, (int)sizeof(buf), atf) && ninputs < cap && n_to_free < to_free_cap) {
+                while (fgets(buf, (int)sizeof(buf), atf) && ninputs < cap && room_for_line(ctx, &to_free, &to_free_cap, n_to_free)) {
                     p = buf;
                     while (*p == ' ' || *p == '\t')
                         p++;

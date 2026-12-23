@@ -39,6 +39,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The PDC `Math.lib` is retired (moved to `archive/pdc-math`); ma.lib and `crt/ac_ieee.lib` replace it
 
 ### Fixed
+- **A test of a register parameter used another register's flags** - In a static function that calls nothing, `if (!g)` on a parameter arriving in D0 or D1 could lose its `tst`, so the branch followed the flags of the instruction before (FFmpeg aac encoder, `ff_pns_bits`; probe `param_flags.c`)
+- **`float` parameters were `double` in the function's body** - `&x` pointed at a `double`, `sizeof(x)` was 8, arithmetic used the double library calls, and an argument kept more than `float` precision (`sinf((i + 0.5) * k)`). The body now has a `float` local; the calling convention is unchanged (probe `float_params.c`)
+- **`*=`, `/=` and `%=` on a `char` or `short` in memory** computed the result and did not store it (FFmpeg `block[0] *= scale`)
+- **`a[i++] += x`, `*p++ *= x` and `++*p++` on `float` and `double`** evaluated the left side twice. An address that must not be read again is now kept in a hidden pointer
+- **`a op= b` is computed in the common type of `a` and `b`** - `i *= 2.5` truncated 2.5 to 2, `f *= 0.1` rounded 0.1 to `float`, `i /= u` and `i %= ll` divided as the wrong type
+- **`op=`, `++` and `--` on bit-fields** changed the whole word, or were rejected (`++b.x`); the value of a bit-field assignment is now the field's, and `b[i++].x = v` evaluates `i++` once
+- **The value of a narrow `op=`** - `x = (s <<= 1)` read a long at the short's address, `x = (uc += 200)` sign-extended (probes `compound_types.c`, `compound_once.c`, `increments.c`)
+- **Static functions returning a structure, called through a pointer** - The stack-to-register stub of such a function (and of every one under `-parms=both`) took the hidden result pointer for the first argument, so all arguments were shifted by one (FFmpeg aac encoder; probe `struct_result_pointer.c`)
 - **Result type of `#pragma libcall` and `flibcall` calls** whose prototype comes before the pragma, as in the NDK's `proto/` headers, was `int`. `FindTask(NULL)->tc_Node` was "No Pointer", `double` and 64-bit results were converted from 32 bits, `ULONG` results compared as signed, and `UWORD` and `WORD` results were not widened (`t_res_arrow`, `t_res_store`, `t_res_ll`, `t_res_dbl`)
 - **Calls with floating-point or 64-bit results in one expression** - `f(a) + f(b) + f(c)` with `double` results, or several unsigned-to-`double` conversions, shared one frame slot and lost a value. Values still needed in D0/D1/A0/A1 are now saved before every soft-float operation, and before a `&&`, `||` or `?:` used as a value
 - **Narrow and 64-bit mixes** - Storing a `long long` in a `char`, `short` or bit-field, or returning one from a function of narrower type, used the wrong half; so did pointer + `long long`

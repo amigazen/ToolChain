@@ -895,6 +895,11 @@ static void lib_trap(unsigned long l, unsigned long slot)
             m68k_set_reg(M68K_REG_D0, 0);
         else if (slot == 132 / 6 || slot == 138 / 6) /* Forbid/Permit */
             ;
+        else if (slot >= 558 / 6 && slot <= 576 / 6) {
+            /* Init/Obtain/Release/AttemptSemaphore: one task, never held */
+            if (slot == 576 / 6)
+                m68k_set_reg(M68K_REG_D0, 1);
+        }
         else if (slot == 624 / 6) {             /* CopyMem(a0,a1,d0) */
             unsigned long s0 = m68k_get_reg(NULL, M68K_REG_A0);
             unsigned long d0 = m68k_get_reg(NULL, M68K_REG_A1);

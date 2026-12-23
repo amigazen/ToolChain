@@ -344,6 +344,8 @@ types_compatible(tp1, tp2)
 
 
 static TYP     *ptr_index();
+static struct enode *op_assign(), *bf_postinc();
+static int      bf_keep = 0;    /* the next unary() is ++ or --'s operand */
 
 TYP            *
 deref(node, tp)
@@ -1358,9 +1360,11 @@ unary(node)
 {
     TYP            *tp, *tp1;
     struct enode   *ep1, *ep2, *ep3;
-    int             flag, seen;
+    int             flag, seen, keep;
     long            i;
 
+    keep = bf_keep;
+    bf_keep = 0;
     flag = 0;
     ep1 = NULL;
     ep2 = NULL;
@@ -1372,6 +1376,7 @@ unary(node)
         /* fall through to common increment */
     case autoinc:
         getsym();
+        bf_keep = 1;
         tp = unary(&ep1);
         if (tp == NULL) {
             error(ERR_IDEXPECT, NULL);
@@ -1379,6 +1384,10 @@ unary(node)
         }
         if (! lvalue(ep1) || IS_CPLX(tp))
             error(ERR_LVALUE, NULL);
+        else if (is_bf_lvalue(ep1) || tp->type == bt_float
+                 || tp->type == bt_double || tp->type == bt_bool)
+            ep1 = op_assign(flag ? '-' : '+', ep1, tp,
+                           makenode(en_icon, 1L, NULL), &stdint);
         else {
             if (tp->type == bt_pointer)
                 ep2 = makenode(en_icon, (long) pointer_stride(tp->btp), NULL);
@@ -1386,23 +1395,7 @@ unary(node)
                 ep2 = makenode(en_icon, 1L, NULL);
             ep2->constflag = 1;
 
-            switch (tp->type) {
-            case bt_float:
-                ep3 = ep1;
-                ep2 = makenode( en_clf, ep2, NULL );
-                ep1 = makenode(flag ? en_fsubs : en_fadds, ep1, ep2);
-                ep1 = makenode( en_assign, ep3, ep1 );
-                break;
-            case bt_double:
-                ep3 = ep1;
-                ep2 = makenode( en_cld, ep2, NULL );
-                ep1 = makenode(flag ? en_fsubd : en_faddd, ep1, ep2);
-                ep1 = makenode( en_assign, ep3, ep1 );
-                break;
-            default:
-                ep1 = makenode(flag ? en_assub : en_asadd, ep1, ep2);
-                break;
-            }
+            ep1 = makenode(flag ? en_assub : en_asadd, ep1, ep2);
         }
         break;
     case plus:
@@ -1610,52 +1603,25 @@ unary(node)
             i = pointer_stride(tp->btp);
         else
             i = 1;
-        if (lastst == autoinc) {
-            if (lvalue(ep1)) {
-                ep2 = makenode( en_icon, (long) i, NULL );
-                switch (tp->type) {
-                case bt_float:
-                    ep2 = makenode( en_clf, ep2, NULL );
-                    ep1 = makenode( en_faincs, ep1, ep2 );
-                    break;
-                case bt_double:
-                    ep2 = makenode( en_cld, ep2, NULL );
-                    ep1 = makenode( en_faincd, ep1, ep2 );
-                    break;
-                default:
-                    ep1 = makenode( en_ainc, ep1, ep2 );
-                    break;
-                }
+        if (lastst == autoinc || lastst == autodec) {
+            flag = (lastst == autodec);
+            ep2 = makenode(en_icon, (long) i, NULL);
+            ep2->constflag = 1;
+            if (!lvalue(ep1) || IS_CPLX(tp))
+                error(ERR_LVALUE, NULL);
+            else if (is_bf_lvalue(ep1))
+                ep1 = bf_postinc(ep1, tp, flag);
+            else if (tp->type == bt_float || tp->type == bt_double) {
+                ep2 = makenode(tp->type == bt_float ? en_clf : en_cld,
+                               flag ? makenode(en_uminus, ep2, NULL) : ep2,
+                               NULL);
+                ep1 = makenode(tp->type == bt_float ? en_faincs : en_faincd,
+                               ep1, ep2);
             }
             else
-                error(ERR_LVALUE, NULL);
+                ep1 = makenode(flag ? en_adec : en_ainc, ep1, ep2);
             getsym();
             if (lastst == openbr || lastst == pointsto)     /* p++[-1] */
-                tp = postfix(&ep1, ep1, tp);
-        }
-        else if (lastst == autodec) {
-            if (lvalue(ep1)) {
-                ep2 = makenode( en_icon, (long) i, NULL );
-                switch (tp->type) {
-                case bt_float:
-                    ep2 = makenode( en_uminus, ep2, NULL );
-                    ep2 = makenode( en_clf, ep2, NULL );
-                    ep1 = makenode( en_faincs, ep1, ep2 );
-                    break;
-                case bt_double:
-                    ep2 = makenode( en_uminus, ep2, NULL );
-                    ep2 = makenode( en_cld, ep2, NULL );
-                    ep1 = makenode( en_faincd, ep1, ep2 );
-                    break;
-                default:
-                    ep1 = makenode( en_adec, ep1, ep2 );
-                    break;
-                }
-            }
-            else
-                error(ERR_LVALUE, NULL);
-            getsym();
-            if (lastst == openbr || lastst == pointsto)
                 tp = postfix(&ep1, ep1, tp);
         }
         break;
@@ -1664,7 +1630,7 @@ unary(node)
      * Bitfield members stay as marked lvalues only for assignment targets
      * (asnop looks at lastst after unary returns).  All other uses extract.
      */
-    if (is_bf_lvalue(ep1)
+    if (is_bf_lvalue(ep1) && !keep
         && lastst != assign
         && lastst != asplus && lastst != asminus
         && lastst != astimes && lastst != asdivide
@@ -2300,6 +2266,297 @@ cexit:
     return tp1;
 }
 
+/*
+ * Assignment with an operator: a op= b, ++a, bit-field stores.
+ *
+ * C evaluates a once and computes in the common type of a and b, then
+ * converts to a's type.  GenCode's en_as* nodes do that for integers of
+ * one width.  op_assign() handles the rest (floating point, bit-fields,
+ * _Bool, 64-bit quotients) as a = (type of a) (a op b), where a's address
+ * is used twice; lv_once() saves it in a hidden pointer first when
+ * reading it again could have an effect or give another address.
+ */
+extern int      in_function, lc_complit;
+
+#define IS_FLT(t)   ((t)->type == bt_float || (t)->type == bt_double)
+
+/* No side effects; no loads either (their value may change) unless MEM. */
+static int
+quiet_expr(n, mem)
+    struct enode   *n;
+    int             mem;
+{
+    if (n == NULL)
+        return 1;
+    switch (n->nodetype) {
+    case en_icon: case en_fcon: case en_labcon: case en_nacon:
+    case en_autocon:
+        return 1;
+    case en_b_ref: case en_w_ref: case en_l_ref: case en_ub_ref:
+    case en_uw_ref: case en_ul_ref: case en_ll_ref: case en_ull_ref:
+    case en_f_ref: case en_d_ref:
+        return mem && quiet_expr(n->v.p[0], mem);
+    case en_cbw: case en_cbl: case en_cwl: case en_clf: case en_cld:
+    case en_cfd: case en_cdf: case en_cfl: case en_cdl: case en_cbll:
+    case en_cwll: case en_clll: case en_cull: case en_llcl: case en_llcul:
+    case en_uminus: case en_compl: case en_not: case en_fnegd:
+    case en_fnegs:
+        return quiet_expr(n->v.p[0], mem);
+    case en_add: case en_uadd: case en_sub: case en_usub:
+    case en_mul: case en_umul: case en_div: case en_udiv:
+    case en_mod: case en_umod: case en_lsh: case en_rsh:
+    case en_and: case en_or: case en_xor:
+    case en_lladd: case en_ulladd: case en_llsub: case en_ullsub:
+    case en_llmul: case en_ullmul:
+    case en_faddd: case en_fsubd: case en_fmuld: case en_fdivd:
+    case en_fadds: case en_fsubs: case en_fmuls: case en_fdivs:
+        return quiet_expr(n->v.p[0], mem) && quiet_expr(n->v.p[1], mem);
+    }
+    return 0;
+}
+
+static struct enode *
+copy_ref(n)
+    struct enode   *n;
+{
+    struct enode   *c;
+
+    c = (struct enode *) xalloc(SZ_ENODE);
+    memcpy((char *) c, (char *) n, SZ_ENODE);
+    return c;
+}
+
+/*
+ * *LV will be used twice, with RHS (or NULL) evaluated in between.  If its
+ * address must be kept, *LV becomes a reference through a hidden local and
+ * the assignment to that local is returned, to go first; else NULL.
+ */
+static struct enode *
+lv_once(lv, rhs)
+    struct enode  **lv, *rhs;
+{
+    struct enode   *ref, *ptr, *init;
+    TYP            *tp;
+    int             base;
+
+    ref = *lv;
+    if (!in_function || ref->nodetype < en_b_ref || ref->nodetype > en_d_ref
+        || quiet_expr(ref->v.p[0], quiet_expr(rhs, 1)))
+        return NULL;
+    /* a slot below every local, as compound_literal() (Init.c) */
+    base = lc_auto > lc_complit ? lc_auto : lc_complit;
+    base = ((base + 1) & ~1) + 4;
+    lc_complit = base;
+    if (lc_complit > lc2_auto)
+        lc2_auto = lc_complit;
+    tp = maketype(bt_pointer, 4);
+    tp->btp = &stdchar;
+    ptr = makenode(en_autocon, -(long) base, NULL);
+    (void) deref(&ptr, tp);
+    init = makenode(en_assign, ptr, ref->v.p[0]);
+    ref = copy_ref(ref);
+    ref->v.p[0] = copy_ref(ptr);
+    *lv = ref;
+    return init;
+}
+
+#define BF_VALUE    7       /* signedflag of an en_void: (store, field) */
+
+/* EP's value is not wanted: do not read back a bit-field just stored. */
+struct enode   *
+no_value(ep)
+    struct enode   *ep;
+{
+    struct enode   *n;
+
+    n = ep;
+    while (n != NULL && (n->nodetype == en_and || n->nodetype == en_rsh
+                         || n->nodetype == en_add || n->nodetype == en_sub)
+           && n->v.p[1] != NULL && n->v.p[1]->nodetype == en_icon)
+        n = n->v.p[0];
+    if (n == NULL || n->nodetype != en_void)
+        return ep;
+    if (n->signedflag == BF_VALUE)
+        return n->v.p[0];
+    n->v.p[1] = no_value(n->v.p[1]);
+    return n;
+}
+
+/* Store RV in the bit-field LV; the value is the field's, not the word's. */
+static struct enode *
+bf_store(lv, rv)
+    struct enode   *lv, *rv;
+{
+    struct enode   *init, *ep;
+
+    init = lv_once(&lv, rv);
+    ep = bf_assign(lv, rv);
+    ep = makenode(en_void, ep, bf_rvalue(copy_ref(lv)));
+    ep->signedflag = BF_VALUE;
+    return init == NULL ? ep : makenode(en_void, init, ep);
+}
+
+/* *L op R in their common type, which is returned.  '<' and '>' shift. */
+static TYP     *
+arith_node(c, l, tl, r, tr)
+    int             c;
+    struct enode  **l, *r;
+    TYP            *tl, *tr;
+{
+    enum e_node     nt;
+    int             k, uns;
+
+    if (c == '<' || c == '>') {
+        if (is_ll_type(tr)) {
+            r = makenode(en_llcl, r, NULL);
+            tr = &stdint;
+        }
+        if (!is_ll_type(tl)) {
+            (void) forcefit(l, tl, &r, tr);
+            tl = unary_promote(tl);
+        }
+    }
+    else
+        tl = forcefit(l, tl, &r, tr);
+    k = tl->type == bt_float ? 0 : tl->type == bt_double ? 1
+        : tl->type == bt_longlong ? 2 : tl->type == bt_ulonglong ? 3 : 4;
+    uns = tl->type == bt_unsigned || tl->type == bt_ulong
+        || tl->type == bt_uchar || tl->type == bt_ushort || k == 3;
+    if (k < 2 && strchr("+-*/", c) == NULL)
+        error(ERR_MISMATCH, NULL);
+    switch (c) {
+    case '+':
+        nt = k == 0 ? en_fadds : k == 1 ? en_faddd : k == 2 ? en_lladd
+            : k == 3 ? en_ulladd : en_add;
+        break;
+    case '-':
+        nt = k == 0 ? en_fsubs : k == 1 ? en_fsubd : k == 2 ? en_llsub
+            : k == 3 ? en_ullsub : en_sub;
+        break;
+    case '*':
+        nt = k == 0 ? en_fmuls : k == 1 ? en_fmuld : k == 2 ? en_llmul
+            : k == 3 ? en_ullmul : uns ? en_umul : en_mul;
+        break;
+    case '/':
+        nt = k == 0 ? en_fdivs : k == 1 ? en_fdivd : k == 2 ? en_lldiv
+            : k == 3 ? en_ulldiv : uns ? en_udiv : en_div;
+        break;
+    case '%':
+        nt = k == 2 ? en_llmod : k == 3 ? en_ullmod : uns ? en_umod : en_mod;
+        break;
+    case '<':
+        nt = en_lsh;
+        break;
+    case '>':
+        nt = en_rsh;
+        break;
+    case '&':
+        nt = en_and;
+        break;
+    case '|':
+        nt = en_or;
+        break;
+    default:
+        nt = en_xor;
+        break;
+    }
+    *l = makenode(nt, *l, r);
+    if (uns)
+        (*l)->signedflag = 0;
+    return tl;
+}
+
+/* LV op= R, computed as LV = LV op R with LV's address evaluated once */
+static struct enode *
+op_assign(c, lv, tp, r, tr)
+    int             c;
+    struct enode   *lv, *r;
+    TYP            *tp, *tr;
+{
+    struct enode   *init, *val;
+    TYP            *tv;
+
+    init = lv_once(&lv, r);
+    val = copy_ref(lv);
+    if (is_bf_lvalue(lv)) {
+        val = bf_rvalue(val);
+        tv = arith_node(c, &val, tp, r, tr);
+        tv = asforcefit(NULL, tp, &val, tv);
+        tv = ptr_index(&val, tv);
+        (void) forcefit(NULL, &stdint, &val, tv);
+        val = bf_store(lv, val);
+    }
+    else {
+        tv = arith_node(c, &val, tp, r, tr);
+        (void) asforcefit(&lv, tp, &val, tv);
+        val = makenode(en_assign, lv, val);
+    }
+    return init == NULL ? val : makenode(en_void, init, val);
+}
+
+/* bf++ and bf--: the old value is the new one, stepped back */
+static struct enode *
+bf_postinc(lv, tp, dec)
+    struct enode   *lv;
+    TYP            *tp;
+    int             dec;
+{
+    struct enode   *ep;
+    long            mask;
+    int             wid;
+
+    wid = (int) lv->size - 256;
+    mask = wid >= 32 ? (long) 0xFFFFFFFFUL : (1L << wid) - 1L;
+    ep = op_assign(dec ? '-' : '+', lv, tp, makenode(en_icon, 1L, NULL),
+                  &stdint);
+    ep = makenode(dec ? en_add : en_sub, ep, makenode(en_icon, 1L, NULL));
+    return makenode(en_and, ep, makenode(en_icon, mask, NULL));
+}
+
+/* The operator of an assignment, '=' for a plain one */
+static int
+as_oper(op, op2)
+    enum e_node     op, op2;
+{
+    switch (op) {
+    case en_assign:
+        break;
+    case en_asadd:
+        return '+';
+    case en_assub:
+        return '-';
+    case en_asmul: case en_asumul:
+        return '*';
+    case en_asdiv: case en_asudiv:
+        return '/';
+    case en_asmod: case en_asumod:
+        return '%';
+    case en_aslsh:
+        return '<';
+    case en_asrsh:
+        return '>';
+    case en_asand:
+        return '&';
+    case en_asor:
+        return '|';
+    default:
+        return '^';
+    }
+    switch (op2) {
+    case en_fadds: case en_faddd:
+        return '+';
+    case en_fsubs: case en_fsubd:
+        return '-';
+    case en_fmuls: case en_fmuld:
+        return '*';
+    case en_fdivs: case en_fdivd:
+        return '/';
+    case en_fmods: case en_fmodd:
+        return '%';
+    }
+    return '=';
+}
+
 TYP            *
 asnop(node)
 
@@ -2312,6 +2569,7 @@ asnop(node)
     struct enode   *ep1, *ep2, *ep3;
     TYP            *tp1, *tp2;
     enum e_node     op, op2;
+    int             c;
 
     tp1 = conditional(&ep1);
     if (tp1 == NULL)
@@ -2371,7 +2629,7 @@ asnop(node)
                     tp2 = asforcefit(NULL, tp1, &ep2, tp2);
                 tp2 = ptr_index(&ep2, tp2);
                 forcefit(NULL, &stdint, &ep2, tp2);
-                ep1 = bf_assign(ep1, ep2);
+                ep1 = bf_store(ep1, ep2);
             }
             else if (!lvalue(ep1)) {
                 error(ERR_LVALUE, NULL);
@@ -2379,22 +2637,27 @@ asnop(node)
             else {
                 if (is_bf_lvalue(ep2))
                     ep2 = bf_rvalue(ep2);
-                if (tp1->type == bt_bool && op != en_assign) {
-                    /* b op= x: b = (_Bool) (b op x) */
-                    enum e_node     bop;
+                c = as_oper(op, op2);
+                if (c != '=' && tp1->type != bt_pointer
+                    && (is_bf_lvalue(ep1) || tp1->type == bt_bool
+                        || IS_FLT(tp1) || IS_FLT(tp2)
+                        || ((c == '/' || c == '%') && is_ll_type(tp2)
+                            && tp1->type != tp2->type
+                            && tp1->type != bt_ulonglong)))
+                    ep1 = op_assign(c, ep1, tp1, ep2, tp2);
+                else if ((c == '*' || c == '/' || c == '%')
+                         && !is_ll_type(tp1)) {
+                    /* a 32-bit operation in the common type */
+                    int             uns;
 
-                    bop = op == en_asadd ? en_add : op == en_assub ? en_sub
-                        : op == en_asmul ? en_mul : op == en_asdiv ? en_div
-                        : op == en_asmod ? en_mod : op == en_aslsh ? en_lsh
-                        : op == en_asrsh ? en_rsh : op == en_asand ? en_and
-                        : op == en_asor ? en_or : en_xor;
-                    ep3 = makenode(en_cbl, ep1, NULL);
-                    ep3->signedflag = 0;
                     tp2 = ptr_index(&ep2, tp2);
-                    tp2 = asforcefit(NULL, &stdint, &ep2, tp2);
-                    ep3 = makenode(bop, ep3, ep2);
-                    asforcefit(&ep1, tp1, &ep3, &stdint);
-                    ep1 = makenode(en_assign, ep1, ep3);
+                    uns = tp1->type == bt_unsigned || tp1->type == bt_ulong
+                        || tp2->type == bt_unsigned || tp2->type == bt_ulong;
+                    (void) asforcefit(NULL, uns ? &stdunsigned : &stdint,
+                                      &ep2, tp2);
+                    ep1 = makenode(c == '*' ? (uns ? en_asumul : en_asmul)
+                                   : c == '/' ? (uns ? en_asudiv : en_asdiv)
+                                   : uns ? en_asumod : en_asmod, ep1, ep2);
                 }
                 else if (op2 == en_void) {
                     tp1 = asforcefit(&ep1, tp1, &ep2, tp2);
@@ -2587,7 +2850,7 @@ commaop(node)
             error(ERR_IDEXPECT, NULL);
             goto coexit;
         }
-        ep1 = makenode(en_void, ep1, ep2);
+        ep1 = makenode(en_void, no_value(ep1), ep2);
     }
 coexit:
     *node = ep1;

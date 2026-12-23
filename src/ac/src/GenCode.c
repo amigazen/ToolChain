@@ -4789,6 +4789,28 @@ gen_hook(node, flags, size)
     return ap1;
 }
 
+static int      lhs_signed();
+static void     extend_inplace();
+
+/*
+ * The value of an op= node: AP, just stored at SSIZE bytes, as the int it
+ * widens to.  (int) (uc += 200) sign-extended, and x = (s <<= 1) took a
+ * long at the short's address.
+ */
+static struct amode *
+as_value(ap, lhs, ssize, flags, size)
+    struct amode   *ap;
+    struct enode   *lhs;
+    int             ssize, flags, size;
+{
+    if (ssize < 4 && size > ssize && !(flags & F_NOVALUE)) {
+        make_legal(ap, F_DREG | F_VOL, ssize);
+        extend_inplace(ap, ssize, 4, lhs_signed(lhs));
+    }
+    make_legal(ap, flags, size);
+    return ap;
+}
+
 struct amode   *
 gen_asadd(node, flags, size, op)
 
@@ -4817,9 +4839,7 @@ gen_asadd(node, flags, size, op)
     validate(ap1);
     gen_code(op, ssize, ap2, ap1);
     freeop(ap2);
-    do_extend(ap1, ssize, size, flags, 1);
-    make_legal(ap1, flags, size);
-    return ap1;
+    return as_value(ap1, node->v.p[0], ssize, flags, size);
 }
 
 struct amode   *
@@ -4860,9 +4880,7 @@ gen_aslogic(node, flags, size, op)
         freeop(ap3);
     }
     freeop(ap2);
-    do_extend(ap1, ssize, size, flags, 1);
-    make_legal(ap1, flags, size);
-    return ap1;
+    return as_value(ap1, node->v.p[0], ssize, flags, size);
 }
 
 /* Is the char/short/long lvalue NODE signed? */
@@ -4967,8 +4985,58 @@ gen_asshift(node, flags, size, op)
     validate(ap1);
     gen_code(op_move, ssize, ap3, ap1);
     freeop(ap3);
-    make_legal(ap1, flags, size);
-    return ap1;
+    return as_value(ap1, lhs, ssize, flags, size);
+}
+
+/*
+ * A char or short a *= b, a /= b, a %= b: computed as a 32-bit value and
+ * stored at a's width.  Taking a at 4 bytes gave an extended copy, which
+ * got the result while a kept its old value.
+ */
+static struct amode *
+gen_asnarrow(node, flags, size, op, ssize)
+    struct enode   *node;
+    int             flags, size, ssize;
+    enum e_op       op;
+{
+    struct amode   *ap1, *ap2, *ap3;
+    struct enode   *lhs;
+    long            c;
+    int             is_mod, is_signed;
+    char           *name;
+
+    lhs = node->v.p[0];
+    is_mod = (op == op_mods || op == op_modu);
+    is_signed = (op == op_muls || op == op_divs || op == op_mods);
+    if (size < 4)
+        size = 4;
+    ap1 = gen_expr(lhs, F_ALL, ssize);
+    ap3 = temp_data();
+    validate(ap1);
+    gen_code(op_move, ssize, ap1, ap3);
+    extend_inplace(ap3, ssize, 4, lhs_signed(lhs));
+    ap2 = gen_expr(node->v.p[1], F_ALL, 4);
+    validate(ap3);
+    if (op == op_muls || op == op_mulu) {
+        if (cpu020())
+            ap3 = gen_cpu020_mul(ap3, ap2, is_signed, F_DREG, 4);
+        else
+            ap3 = gen_lmath_helper(ap3, ap2, is_signed ? ".lmuls" : ".lmulu");
+    }
+    else if (lmath_icon(ap2, &c) && const_div_cheap(c, is_signed)
+             && gen_const_div_ok(ap3, c, is_mod, is_signed, &ap2))
+        ap3 = ap2;
+    else if (cpu020())
+        ap3 = gen_cpu020_divmod(ap3, ap2, is_signed, is_mod, F_DREG, 4);
+    else {
+        name = is_mod ? (is_signed ? ".lmods" : ".lmodu")
+            : is_signed ? ".ldivs" : ".ldivu";
+        ap3 = gen_lmath_helper(ap3, ap2, name);
+    }
+    validate(ap1);
+    gen_code(op_move, ssize, ap3, ap1);
+    freeop(ap3);
+    return as_value(ap1, lhs, ssize, flags, size);
 }
 
 struct amode   *
@@ -4993,8 +5061,10 @@ gen_asmul(node, flags, size)
     }
 
     is_signed = (node->nodetype != en_asumul);
-    (void) flags;
-    (void) size;
+    c = natural_size(node->v.p[0]);
+    if (c == 1 || c == 2)
+        return gen_asnarrow(node, flags, size,
+                            is_signed ? op_muls : op_mulu, (int) c);
 
     ap1 = gen_expr(node->v.p[0], F_ALL, 4);
     ap2 = gen_expr(node->v.p[1], F_ALL, 4);
@@ -5041,6 +5111,10 @@ gen_asmodiv(node, flags, size, op)
 #endif
         return NULL;
     }
+
+    c = natural_size(node->v.p[0]);
+    if (c == 1 || c == 2)
+        return gen_asnarrow(node, flags, size, op, (int) c);
 
     ap2 = gen_expr(node->v.p[0], F_ALL, 4);
     ap3 = gen_expr(node->v.p[1], F_ALL, 4);

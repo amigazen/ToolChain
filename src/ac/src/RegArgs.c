@@ -648,10 +648,14 @@ gen_regargs_stub(fn)
      * so the first parameter sits at 4(A7).  Load the SAS/C registers
      * and compact leftover slots down to 4(A7) so @name sees the same
      * leftover frame a register caller would have pushed.
+     * A struct result's hidden pointer comes before them, at 4(A7), and
+     * stays there for @name.
      */
     fprintf(output, "_%s:\n", fn->name);
     off = 4;
-    dest = 4;
+    if (IS_SRET(fn->tp->btp))
+        off = 8;
+    dest = off;
     nd = 0;
     na = 0;
     nleft = 0;

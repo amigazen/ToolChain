@@ -3996,7 +3996,17 @@ peep_leaf_rename()
                 || lr_is_restore(p))
                 continue;
             if (p == pmove[to]) {
-                peep_delete(p);     /* move.l Rs,Rs */
+                /*
+                 * move.l Rs,Rs: nothing, unless a branch follows on the
+                 * flags it set (its tst went as redundant).
+                 */
+                if (to < 8 && !peep_flags_dead(p)) {
+                    p->opcode = op_tst;
+                    p->oper1 = lr_rename_ap(p->oper2, from, to);
+                    p->oper2 = NULL;
+                }
+                else
+                    peep_delete(p);
                 pmove[to] = NULL;
                 continue;
             }

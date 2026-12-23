@@ -1579,8 +1579,10 @@ declare(table, al, ilc, ztype, ral)
              * 8 bytes).  Func.c places char at +3 and short at +2 in a
              * 4-byte big-endian slot.
              */
-            if (head->type == bt_float)
+            if (head->type == bt_float) {
                 head = tail = maketype(bt_double, 8);
+                head->kr_func = 1;      /* declared float: Func.c */
+            }
             /*
              * C89: a parameter declared as "array of T" is adjusted to
              * "pointer to T".  Only apply here (parameters), never to
@@ -2612,8 +2614,10 @@ declproto_one:
         sp->tp = head;
 
         /* Float params match 8-byte push; keep char/short declared type. */
-        if (sp->tp->type == bt_float)
+        if (sp->tp->type == bt_float) {
             sp->tp = maketype(bt_double, 8);
+            sp->tp->kr_func = 1;        /* declared float: Func.c */
+        }
 
         /*
          * Advance with type_size(), not raw tp->size.  Poisoned size (high

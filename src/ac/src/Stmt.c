@@ -43,6 +43,7 @@
 
 extern char    *in_line;
 extern TYP     *asforcefit();
+extern struct enode *no_value();     /* Expr.c */
 extern void     cplx_truth();
 extern TYP      stdint;
 extern TYP     *expression();
@@ -382,6 +383,8 @@ forstmt()
     else {
         if (expression(&(snp->label)) == NULL)
             snp->label = NULL;
+        else
+            snp->label = no_value(snp->label);
         needpunc(semicolon);
     }
 
@@ -391,6 +394,8 @@ forstmt()
     needpunc(semicolon);
     if (expression(&(snp->s2)) == NULL)
         snp->s2 = NULL;
+    else
+        snp->s2 = no_value(snp->s2);
     needpunc(closepa);
     snp->s1 = statement();
 
@@ -931,6 +936,8 @@ exprstmt()
         error(ERR_EXPREXPECT, NULL);
         getsym();
     }
+    else
+        snp->exp = no_value(snp->exp);
     if (lastst != end)
         needpunc(semicolon);
     return snp;

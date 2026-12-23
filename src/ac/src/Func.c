@@ -3267,6 +3267,49 @@ funcbottom()
     release_local();    /* release local symbols */
 }
 
+/*
+ * A float parameter arrives as a double (Decl.c).  In the body its name
+ * is a float local, set on entry: the double had more precision than C
+ * allows (sinf((i + .5) * k)), &x pointed at a double and sizeof(x) was 8.
+ */
+static void
+float_params(fn)
+    SYM            *fn;
+{
+    SYM            *p, *lsp;
+    TYP            *tp;
+    struct enode   *to, *from;
+    struct snode   *s;
+    extern TYP     *asforcefit(), *deref(), *maketype();
+    extern SYM     *search();
+    extern char    *xalloc();
+    extern struct enode *makenode();
+
+    for (p = fn->tp->lst.head; p != NULL; p = p->next) {
+        if (p->tp == NULL || p->tp->type != bt_double || !p->tp->kr_func
+            || p->name == NULL
+            || (lsp = search(p->name, lsyms.head)) == NULL)
+            continue;
+        from = makenode(en_autocon, p->value.i, NULL);
+        (void) deref(&from, p->tp);
+        lc_auto = ((lc_auto + 1) & ~1) + 4;
+        tp = maketype(bt_float, 4);
+        tp->qualifiers = p->tp->qualifiers;
+        lsp->tp = tp;
+        lsp->value.i = -(long) lc_auto;
+        lsp->storage_class = sc_auto;
+        lsp->storage_type = sc_auto;
+        to = makenode(en_autocon, lsp->value.i, NULL);
+        (void) deref(&to, tp);
+        (void) asforcefit(&to, tp, &from, p->tp);
+        s = (struct snode *) xalloc(sizeof(struct snode));
+        memset((char *) s, 0, sizeof(struct snode));
+        s->stype = st_expr;
+        s->exp = makenode(en_assign, to, from);
+        addauto(s);
+    }
+}
+
 void
 block(sp)
     SYM            *sp;
@@ -3276,6 +3319,7 @@ block(sp)
     needpunc(begin);
 
     lc_complit = 0;
+    float_params(sp);
     dodecl(sc_auto);
     lc2_auto = lc_base = lc_auto;
     if (lc_complit > lc2_auto)

@@ -115,7 +115,7 @@ struct typ {
     char       *sname;
     char        qualifiers; /* type qualifiers: const=1, volatile=2 */
     char        mem_section; /* memory section: chip=1, far=2, near=3, fast=4 */
-    char        kr_func;    /* bt_func/bt_ifunc from an identifier list: no prototype */
+    char        kr_func;    /* bt_func/bt_ifunc from an identifier list: no prototype; bt_double parameter declared float */
     char        cplx;       /* C99 _Complex: a bt_struct {re, im}; 1 float, 2 double */
 };
 
