@@ -458,9 +458,12 @@ gen_fsconvert(node, flags, size)
             gen_code( op_move, 4, makedreg(0), ap2 );
         return (ap2);
     case en_cfl:
-        /* float->long: IEEESPFix truncates, like (long) in C */
+        /*
+         * float->long: always the helper, which truncates in integer code;
+         * IEEESPFix follows the FPU mode, which the math libraries change.
+         */
         PdcFlags |= PDC_IEEESINGLE;
-        gen_ieee_call(".Fs2l", "MathIeeeSingBasBase", 30, IEEE_REG);
+        call_library(".Fs2l");
         ap2 = temp_data();
         if ((int)ap2->preg != 0)
             gen_code( op_move, 4, makedreg(0), ap2 );
@@ -507,7 +510,7 @@ gen_fconvert(node, flags, size)
     switch (node->nodetype) {
     case en_cdl:
         PdcFlags |= PDC_IEEEDOUBLE;
-        gen_ieee_call(".Fd2l", "MathIeeeDoubBasBase", 30, IEEE_REG);
+        call_library(".Fd2l");     /* integer code, as .Fs2l above */
         break;
     case en_cdf:
         PdcFlags |= PDC_IEEEDOUBLE | PDC_IEEESINGLE;

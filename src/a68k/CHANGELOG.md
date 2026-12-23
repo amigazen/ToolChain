@@ -31,6 +31,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   each line marked `; =HEX` with the listing: `tests/cpu020_fpu.s`, `tests/cpu080_int.s`
 
 ### Fixed
+- **Phase error at the 32K limit** - `jsr`, `lea` and other references to a label almost 32K back
+  were absolute long in pass 1 and PC-relative in pass 2, when branches shortened in between
+  brought the label into range (`tests/far_backref.s`). They now stay absolute long
 - **Relocations after an empty `SECTION`** pointed one hunk too far: pass 2 dropped the
   empty section that pass 1 had already numbered. Empty sections are now kept as 0-length
   hunks (`tests/empty_section_reloc.s`). Where the wrong hunk existed, the program got wrong

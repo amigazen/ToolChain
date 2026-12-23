@@ -87,12 +87,50 @@
 	movea.l	(A7)+,A6
 	rts
 
+* .Fd2l: double D0:D1 -> long D0, toward zero, in integer code (not
+* IEEEDPFix, which uses the FPU in whatever mode it is).  Out of range or
+* NaN: LONG_MIN or LONG_MAX by sign.  D2/D3/A6 preserved.
 .Fd2l:
-	move.l	A6,-(A7)
-	movea.l	_MathIeeeDoubBasBase,A6
-	jsr	-30(A6)
-	movea.l	(A7)+,A6
+	move.l	D2,A1
+	move.l	D0,A0			; sign
+	move.l	D0,D2
+	swap	D2
+	lsr.w	#4,D2
+	andi.w	#$7FF,D2
+	subi.w	#1023,D2		; exponent
+	bmi.s	Fd2l_zero		; |x| < 1
+	cmpi.w	#31,D2
+	bge.s	Fd2l_big
+	lsl.l	#8,D0
+	lsl.l	#3,D0			; high mantissa bits
+	moveq	#21,D2
+	lsr.l	D2,D1
+	or.l	D1,D0
+	bset	#31,D0			; 1.mantissa at bit 31
+	move.l	A0,D2			; exponent again
+	swap	D2
+	lsr.w	#4,D2
+	andi.w	#$7FF,D2
+	subi.w	#1023,D2
+	moveq	#31,D1
+	sub.w	D2,D1
+	lsr.l	D1,D0
+	move.l	A0,D1
+	bpl.s	Fd2l_out
+	neg.l	D0
+Fd2l_out:
+	move.l	A1,D2
 	rts
+Fd2l_zero:
+	moveq	#0,D0
+	bra.s	Fd2l_out
+Fd2l_big:
+	move.l	#$7FFFFFFF,D0
+	move.l	A0,D1
+	bpl.s	Fd2l_out
+	moveq	#1,D0
+	ror.l	#1,D0			; $80000000
+	bra.s	Fd2l_out
 
 * .FDcmp: D0:D1 vs (A0) in integer code, no library call: IEEE
 * doubles order as sign-magnitude integers.  A NaN on either side (high

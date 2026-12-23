@@ -139,6 +139,9 @@ static unsigned int *prof;
 struct sym;
 static void profile_report(void);
 
+/* Run until a trap stops the CPU or cycle_limit; returns the cycles used. */
+static long run_cpu(void);
+
 /* M68KRUN_WATCH=addr (hex): report each write that touches 4 bytes there */
 static unsigned long watch_addr;
 static int      watch_on;
@@ -1469,18 +1472,7 @@ static void do_call(char **tok, int ntok)
 
     stop_reason = 0;
     cycles = 0;
-    while (stop_reason == 0 && cycles < cycle_limit) {
-        if (prof != NULL) {
-            /* exact: each instruction's cycles go to its own address */
-            unsigned long   pc = ADDR(m68k_get_reg(NULL, M68K_REG_PC));
-            int             c = m68k_execute(1);
-
-            cycles += c;
-            prof[pc >> 1] += (unsigned int) c;
-        }
-        else
-            cycles += m68k_execute(1000000);
-    }
+    cycles = run_cpu();
 
     if (stop_reason == 0) {
         printf("timeout cycles=%ld\n", cycles);
@@ -1552,8 +1544,7 @@ static void do_run(char **tok, int ntok)
 
     stop_reason = 0;
     cycles = 0;
-    while (stop_reason == 0 && cycles < cycle_limit)
-        cycles += m68k_execute(1000000);
+    cycles = run_cpu();
     fflush(stdout);
     if (stop_reason == 0)
         printf("timeout cycles=%ld\n", cycles);
@@ -1747,6 +1738,25 @@ static struct sym *sym_for(unsigned long pc)
         if (s->value <= pc && s->name[0] == '.' && (best == NULL || s->value > best->value))
             best = s;
     return best;
+}
+
+static long run_cpu(void)
+{
+    long            cycles = 0;
+
+    while (stop_reason == 0 && cycles < cycle_limit) {
+        if (prof != NULL) {
+            /* exact: each instruction's cycles go to its own address */
+            unsigned long   pc = ADDR(m68k_get_reg(NULL, M68K_REG_PC));
+            int             c = m68k_execute(1);
+
+            cycles += c;
+            prof[pc >> 1] += (unsigned int) c;
+        }
+        else
+            cycles += m68k_execute(1000000);
+    }
+    return cycles;
 }
 
 static void profile_report(void)

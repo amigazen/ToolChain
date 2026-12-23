@@ -13,6 +13,7 @@ Run from github/TCC/src/ac:  make test-exec   (or python3 scripts/m68k_exec.py)
 """
 import argparse
 import math
+from fractions import Fraction
 import os
 import random
 import struct
@@ -548,6 +549,8 @@ TESTS['exec_asmreg.c'] = {
                   lambda x, y: s32(s8(x) * 100 + s16(y) * 10 + x + y)),
     't_as_nest': (['i', 'i'], 'i', lambda x, y: s32(_as3(x, x - y, y) + y * y)),
     't_lb_global': (['i', 'i'], 'i', lambda x, y: s32(x * 10 + y + 1000 + x * 3 + y * 5 + 2000)),
+    't_lb_static': (['i', 'i'], 'i', lambda x, y: s32(x * 10 + y + 1000 + x * 3 + y * 5 + 2000)),
+    't_lb_static2': (['i', 'i'], 'i', lambda x, y: s32(x * 10 + y + 1000 + x * 3 + y * 5 + 2000)),
     't_lb_local': (['i', 'i'], 'i', lambda x, y: s32(x * 10 + y + 1000 + y * 3 + x * 5 + 2000)),
     't_lb_param': (['i', 'i'], 'i', lambda x, y: s32((y * 10 + (x - y) + 1000) * 2 + x * 8 + 2000)),
     't_as_live': (['i', 'i'], 'i',
@@ -891,6 +894,24 @@ TESTS['exec_regargs.c'] = {
 
 # Calls that run a state sequence instead of a pure function.
 # ---------------------------------------------------------------- float
+def fpu_op(op):
+    """a op b as a 68881 gives it: exact, to 64 bits, then to a double"""
+    def f(a, b):
+        r = op(a, b)
+        if '-math=68881' not in sys.argv or not math.isfinite(r) or r == 0:
+            return r
+        q = op(Fraction(a), Fraction(b))
+        if q == 0:
+            return r
+        n, d = abs(q.numerator), q.denominator
+        k = n.bit_length() - d.bit_length() - 64
+        u = Fraction(2) ** k
+        if abs(q) >= u * 2 ** 64:
+            u *= 2
+        return float(round(q / u) * u)      # both round halves to even
+    return f
+
+
 def D(f):
     """Reference returning a double, compared as its bit pattern."""
     def g(*a):
@@ -972,10 +993,14 @@ def cmp_bits(i):
 
 
 TESTS['exec_float.c'] = {
-    't_dadd': (['d', 'd'], 'd', D(lambda a, b: a + b), d_finite(lambda a, b: a + b)),
-    't_dsub': (['d', 'd'], 'd', D(lambda a, b: a - b), d_finite(lambda a, b: a - b)),
-    't_dmul': (['d', 'd'], 'd', D(lambda a, b: a * b), d_finite(lambda a, b: a * b)),
-    't_ddiv': (['d', 'd'], 'd', D(lambda a, b: a / b), d_finite(lambda a, b: a / b)),
+    't_dadd': (['d', 'd'], 'd', D(fpu_op(lambda a, b: a + b)),
+              d_finite(lambda a, b: a + b)),
+    't_dsub': (['d', 'd'], 'd', D(fpu_op(lambda a, b: a - b)),
+              d_finite(lambda a, b: a - b)),
+    't_dmul': (['d', 'd'], 'd', D(fpu_op(lambda a, b: a * b)),
+              d_finite(lambda a, b: a * b)),
+    't_ddiv': (['d', 'd'], 'd', D(fpu_op(lambda a, b: a / b)),
+              d_finite(lambda a, b: a / b)),
     't_dneg': (['d'], 'd', D(lambda a: -a)),
     't_dcmp': (['d', 'd'], 'i', cmpbits),
     't_d2l': (['d'], 'i', lambda a: int(a), lambda a: trunc32(a[0])),
@@ -1014,7 +1039,7 @@ TESTS['exec_float.c'] = {
     't_fcmp': (['f', 'f'], 'i', lambda a, b: cmpbits(bfloat(a), bfloat(b))),
     't_mix': (['d', 'i'], 'd', D(lambda a, i: a * i + 1.0), d_finite(lambda a, i: a * i + 1.0)),
     't_poly': (['d'], 'd', D(lambda x: ((2.0 * x + 3.0) * x - 4.5) * x + 0.25),
-               d_finite(lambda x: x ** 3 * 2.0)),
+              d_finite(lambda x: x ** 3 * 2.0)),
     't_harmonic': (['n'], 'd', D(lambda n: sum_harmonic(n))),
     't_dopeq': (['d', 'd'], 'd', D(lambda a, b: ((a + b) * b - 1.0) / 2.0),
                 d_finite(lambda a, b: (a + b) * b)),

@@ -164,6 +164,49 @@ int bfEncode (bfDef) char *bfDef;
     }
 }
 
+/*
+ * References that pass 1 left as absolute long because their target was
+ * just out of PC-relative range.  Branches shortened later in pass 1 can
+ * bring the target into range in pass 2 (each of the 64 outstanding ones
+ * by 2 bytes); the instruction must still be as long as pass 1 made it.
+ */
+#define FARSLACK 128L
+
+static struct FarRef {
+    struct FarRef *Link;
+    int Line;			/* Statement number */
+    int Loc;			/* Operand position */
+} *FarRefs = NULL;
+
+static int StaysFar (loc, disp) int loc; long disp;
+/* Returns TRUE if a backward PC displacement can't be used. */
+{
+    struct FarRef *fr;
+
+    if (!Pass2) {
+	if (disp >= -32768L)
+	    return (FALSE);
+	if (disp >= -32768L - FARSLACK) {
+	    fr = (struct FarRef *) malloc ((unsigned) sizeof (struct FarRef));
+	    if (fr == NULL)
+		quit_cleanup ("Out of memory!\n");
+	    fr->Line = LineCount;
+	    fr->Loc = loc;
+	    fr->Link = FarRefs;
+	    FarRefs = fr;
+	}
+	return (TRUE);
+    }
+    if (disp >= -32768L + FARSLACK)
+	return (FALSE);
+    for (fr = FarRefs; fr != NULL; fr = fr->Link)
+	if ((fr->Line == LineCount) && (fr->Loc == loc))
+	    return (TRUE);
+    return (disp < -32768L);
+}
+
+
+
 void GetOperand (oper, op, pcconv)
 char *oper; register struct OpConfig *op; int pcconv;
 /* Finds mode and value for source or destination operand.
@@ -767,7 +810,7 @@ char *oper; register struct OpConfig *op; int pcconv;
 	} else if (Hunk2 == CurrHunk) {	/* Reference to current hunk */
 	    if (pcconv) {
 		templong = op->Value-(AddrCnt+pcconv);	/* PC disp. */
-		if ((templong >= -32768) && (templong <= 32767)) {
+		if (!StaysFar (op->Loc, templong) && (templong <= 32767)) {
 		    op->Mode = PCDisp;	/* Convert to PC relative mode. */
 		    op->Value=templong;	/* Adjust displacement. */
 		    op->Hunk = ABSHUNK;

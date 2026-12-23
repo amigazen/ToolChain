@@ -1114,7 +1114,9 @@ initlonglong()
             if (node->size == 8 && node->v.p[1] != NULL
                 && node->v.p[1]->nodetype == en_icon)
                 hi = node->v.p[1]->v.i;
-            else if (node->signedflag && lo < 0)
+            /* the folded node may say signed; its type decides */
+            else if (node->signedflag && lo < 0 && tp->type != bt_unsigned
+                     && tp->type != bt_ulonglong && tp->type != bt_pointer)
                 hi = -1L;
             else
                 hi = 0L;

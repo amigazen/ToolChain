@@ -161,6 +161,32 @@ lv_make(void)
     return (char *) &lv_table[9];
 }
 
+/* A static base has only a label: both ways of loading A6 must use it. */
+static char *StBase;
+long stone(long a, long *p);
+long sttwo(long a, long b);
+#pragma libcall StBase stone 6 8002
+#pragma libcall StBase sttwo c 2102
+
+long t_lb_static(long x, long y)
+{
+    long            v;
+
+    v = y;
+    StBase = lv_make();
+    return stone(x, &v) + sttwo(x, y);
+}
+
+long t_lb_static2(long x, long y)
+{
+    static char    *StBase;
+    long            v;
+
+    v = y;
+    StBase = lv_make();
+    return stone(x, &v) + sttwo(x, y);
+}
+
 static long
 lv_plain(long a, long b)
 {

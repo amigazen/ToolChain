@@ -37,8 +37,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Float compares (`.FScmp`, `.FDcmp`) are integer code with no mathieee call, and set the condition codes themselves: smaller and no slower than before
 - Number tokens follow C99 pp-number rules, so `0.5f` stays one token inside macro arguments; `'` digit separators (C23) are accepted in `#if`
 - The PDC `Math.lib` is retired (moved to `archive/pdc-math`); ma.lib and `crt/ac_ieee.lib` replace it
+- **64-bit shifts by a constant** are inline for every count (4 to 31 called `.llshl`/`.llshr`/`.llshru`), a shift cut to 32 bits makes only that half, and 32-bit constants stay immediate in 64-bit arithmetic: `(int) (((long long) a * b + round) >> 31)` is now ten instructions
+- **m68krun** - `M68KRUN_PROFILE` also covers a whole program (`run`)
 
 ### Fixed
+- **Opening a math library changed the FPU mode for the rest of the program**: on 3.1.4 and 3.2 mathieeedoubbas sets round toward zero (FPCR $10) and 3.2's mathieeesingbas single precision ($40), which then applied to every later FPU operation, including `-math=68881` code. The lazy opens in `ac_ieee.lib` now keep the task's FPCR
+- **`(int)` and `(long)` of `float` and `double`** (`.Fs2l`, `.Fd2l`) are now integer code instead of IEEESPFix/IEEEDPFix, which follow the FPU mode (with round to nearest they rounded: `(int)2.7` gave 3). The compiler always calls them, also with `-math=inline`. Out of range values give LONG_MIN or LONG_MAX by sign
+- **`continue` in `do ... while`** jumped to the top of the body without evaluating the condition, so the loop ran on (FFmpeg's AAC decoder); `do { ... continue; } while (0)` never ended. It now goes to the test. `break` in a body of one statement also left the enclosing loop instead of this one
+- **64-bit statics initialised from an unsigned constant** - `static long long g = UINT_MAX - 10;` was sign-extended and gave -11
+- **`static` library base** - `static struct Library *FooBase;` with `#pragma libcall FooBase ...` loaded A6 from an undefined `_FooBase` instead of the variable's label
 - **Statements and labels before the first `case`** of a switch (`switch (x) { L: ...; case 1: ...}`) gave "No case" errors. C allows them: they are now compiled, reached only through their labels, and fall through into the first case (`switch_prefix` probe)
 - **ALink**: a response file (`@file`) named inside a WITH file stopped after 64 input files with no error; the input list now grows
 - **A test of a register parameter used another register's flags** - In a static function that calls nothing, `if (!g)` on a parameter arriving in D0 or D1 could lose its `tst`, so the branch followed the flags of the instruction before (FFmpeg aac encoder, `ff_pns_bits`; probe `param_flags.c`)

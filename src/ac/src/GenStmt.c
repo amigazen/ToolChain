@@ -499,17 +499,21 @@ void
 gendo(stmt)
 
 /*
- * generate code for a do - while loop.
+ * generate code for a do - while loop.  continue goes to the test, not to
+ * the top of the body.
  */
     struct snode   *stmt;
 {
     int             oldcont, oldbreak;
+    int             toplab;
     int             determine, cond;
 
     oldcont = contlab;
     oldbreak = breaklab;
+    toplab = nextlabel++;
     contlab = nextlabel++;
-    gen_label(contlab);
+    breaklab = nextlabel++;
+    gen_label(toplab);
 
     determine = cond = FALSE;
 
@@ -521,24 +525,14 @@ gendo(stmt)
         }
     }
 
-    if (numlines(stmt->s1) > 1) {
-        breaklab = nextlabel++;
-        genstmt(stmt->s1);  /* generate body */
-        initstack();
-        if (!determine)
-            truejp(stmt->exp, contlab);
-        else if (cond)
-            gen_code(op_bra, 0, make_label(contlab), NULL);
-        gen_label(breaklab);
-    }
-    else {
-        genstmt(stmt->s1);
-        initstack();
-        if (!determine)
-            truejp(stmt->exp, contlab);
-        else if (cond)
-            gen_code(op_bra, 0, make_label(contlab), NULL);
-    }
+    genstmt(stmt->s1);          /* generate body */
+    gen_label(contlab);
+    initstack();
+    if (!determine)
+        truejp(stmt->exp, toplab);
+    else if (cond)
+        gen_code(op_bra, 0, make_label(toplab), NULL);
+    gen_label(breaklab);
     breaklab = oldbreak;
     contlab = oldcont;
 }

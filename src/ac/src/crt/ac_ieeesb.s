@@ -79,12 +79,28 @@ SBhave:
 	movem.l	(A7)+,D0-D1/A0-A1
 	rts				; into the library; it returns to the caller
 
+* Opening a math library sets the FPU mode it wants (3.1.4 and 3.2
+* mathieeedoubbas: round to zero; 3.2 mathieeesingbas: single
+* precision), which would then hold for the whole task and for
+* -math=68881 code.  The task's FPCR is kept as it was.
 SBopen:
 	move.l	A6,-(A7)
+	move.l	D2,-(A7)
 	movea.l	4.w,A6
+	move.b	297(A6),D0		; AttnFlags: 68881, 68882, FPU40
+	andi.b	#$70,D0
+	beq.s	SBnofpu1
+	dc.w	$F202,$B000		; fmove.l fpcr,d2
+SBnofpu1:
 	lea	SBname(PC),A1
 	moveq	#0,D0
 	jsr	-552(A6)		; OpenLibrary
+	move.b	297(A6),D1
+	andi.b	#$70,D1
+	beq.s	SBnofpu2
+	dc.w	$F202,$9000		; fmove.l d2,fpcr
+SBnofpu2:
+	move.l	(A7)+,D2
 	movea.l	(A7)+,A6
 	move.l	D0,SBreal
 	beq.s	SBfail
@@ -181,12 +197,41 @@ SBreal:
 	movea.l	(A7)+,A6
 	rts
 
+* .Fs2l: single D0 -> long D0, toward zero, in integer code: IEEESPFix
+* uses the FPU in whatever mode it is.  Out of range or NaN: LONG_MIN or
+* LONG_MAX by sign.
 .Fs2l:
-	move.l	A6,-(A7)
-	movea.l	_MathIeeeSingBasBase,A6
-	jsr	-30(A6)
-	movea.l	(A7)+,A6
+	move.l	D2,A1
+	move.l	D0,A0			; sign
+	move.l	D0,D2
+	swap	D2
+	lsr.w	#7,D2
+	andi.w	#$FF,D2
+	subi.w	#127,D2			; exponent
+	bmi.s	Fs2l_zero		; |x| < 1
+	cmpi.w	#31,D2
+	bge.s	Fs2l_big
+	lsl.l	#8,D0
+	bset	#31,D0			; 1.mantissa at bit 31
+	moveq	#31,D1
+	sub.w	D2,D1
+	lsr.l	D1,D0
+	move.l	A0,D1
+	bpl.s	Fs2l_out
+	neg.l	D0
+Fs2l_out:
+	move.l	A1,D2
 	rts
+Fs2l_zero:
+	moveq	#0,D0
+	bra.s	Fs2l_out
+Fs2l_big:
+	move.l	#$7FFFFFFF,D0
+	move.l	A0,D1
+	bpl.s	Fs2l_out
+	moveq	#1,D0
+	ror.l	#1,D0			; $80000000
+	bra.s	Fs2l_out
 
 * .FScmp: D0 vs D1 in integer code, no library call: IEEE singles
 * order as sign-magnitude integers.  A NaN on either side (bits << 1

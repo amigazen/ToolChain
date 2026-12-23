@@ -86,12 +86,28 @@ DThave:
 	movem.l	(A7)+,D0-D1/A0-A1
 	rts				; into the library; it returns to the caller
 
+* Opening a math library sets the FPU mode it wants (3.1.4 and 3.2
+* mathieeedoubbas: round to zero; 3.2 mathieeesingbas: single
+* precision), which would then hold for the whole task and for
+* -math=68881 code.  The task's FPCR is kept as it was.
 DTopen:
 	move.l	A6,-(A7)
+	move.l	D2,-(A7)
 	movea.l	4.w,A6
+	move.b	297(A6),D0		; AttnFlags: 68881, 68882, FPU40
+	andi.b	#$70,D0
+	beq.s	DTnofpu1
+	dc.w	$F202,$B000		; fmove.l fpcr,d2
+DTnofpu1:
 	lea	DTname(PC),A1
 	moveq	#0,D0
 	jsr	-552(A6)		; OpenLibrary
+	move.b	297(A6),D1
+	andi.b	#$70,D1
+	beq.s	DTnofpu2
+	dc.w	$F202,$9000		; fmove.l d2,fpcr
+DTnofpu2:
+	move.l	(A7)+,D2
 	movea.l	(A7)+,A6
 	move.l	D0,DTreal
 	beq.s	DTfail

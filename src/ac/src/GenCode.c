@@ -1959,7 +1959,22 @@ ll_src(node)
     struct enode   *node;
 {
     struct amode   *ap;
+    struct enode   *ep;
+    long            v;
 
+    if (node != NULL && (node->nodetype == en_clll || node->nodetype == en_cull)
+        && node->v.p[0] != NULL && node->v.p[0]->nodetype == en_icon) {
+        /* a 32-bit constant, widened */
+        v = node->v.p[0]->v.i;
+        ep = makenode(en_icon, v, NULL);
+        ep->v.p[1] = makenode(en_icon, (node->signedflag && v < 0)
+                              ? -1L : 0L, NULL);
+        ep->signedflag = node->signedflag;
+        ep->size = 8;
+        ap = make_immed(v);
+        ap->offset = ep;
+        return ap;
+    }
     ap = gen_expr(node, F_ALL | F_IMMED | F_MEM, 8);
     if (ap != NULL && ap->mode == am_immed && ap->offset != NULL
         && ap->offset->nodetype == en_icon)
@@ -2203,12 +2218,78 @@ ll_shift_k(op, k, ap)
     freeop(tc);
 }
 
+/* The same for 1..31, without a register for the count. */
+static void
+ll_shift_half(op, k, ap)
+    enum e_op       op;
+    int             k;
+    struct amode   *ap;
+{
+    if (k >= 16) {
+        if (op == op_lsr)
+            gen_code(op_clr, 2, ap, NULL);
+        gen_code(op_swap, 0, ap, NULL);
+        if (op == op_asl)
+            gen_code(op_clr, 2, ap, NULL);
+        else if (op == op_asr)
+            gen_code(op_ext, 4, ap, NULL);
+        k -= 16;
+    }
+    for (; k > 8; k -= 8)
+        gen_code(op, 4, make_immed(8L), ap);
+    if (k > 0)
+        gen_code(op, 4, make_immed((long) k), ap);
+}
+
+/* Rotate data register ap right by k (1..31). */
+static void
+ll_rotate(k, ap)
+    int             k;
+    struct amode   *ap;
+{
+    if (k > 8 && k <= 24) {
+        gen_code(op_swap, 0, ap, NULL);
+        k -= 16;
+        if (k < 0)
+            k += 32;
+    }
+    if (k > 0 && k <= 8)
+        gen_code(op_ror, 4, make_immed((long) k), ap);
+    else if (k > 0)
+        gen_code(op_rol, 4, make_immed((long) (32 - k)), ap);
+}
+
+/*
+ * t1 = the low longword of hi:lo >> k, 0 < k < 32.  Both halves are rotated
+ * so that each bit is in place, then merged; t2 is scratch.
+ */
+static void
+ll_funnel(k, hi, lo, t1, t2)
+    int             k;
+    struct amode   *hi, *lo, *t1, *t2;
+{
+    gen_code(op_move, 4, hi, t1);
+    gen_code(op_move, 4, lo, t2);
+    if (k >= 29) {
+        for (; k < 32; ++k) {
+            gen_code(op_add, 4, t2, t2);
+            gen_code(op_addx, 4, t1, t1);
+        }
+        return;
+    }
+    ll_rotate(k, t1);
+    ll_rotate(k, t2);
+    gen_code(op_eor, 4, t1, t2);
+    gen_code(op_and, 4, make_immed((1L << (32 - k)) - 1L), t2);
+    gen_code(op_eor, 4, t2, t1);
+}
+
 /* One-bit steps inline up to this many; longer shifts call the helper. */
 #define LL_SHIFT_INLINE 3
 
 /*
  * dst = src shifted by the count node; op is op_asl, op_asr or op_lsr.
- * Constant counts of 32..63 and 1..LL_SHIFT_INLINE are inline; others call
+ * Constant counts are inline, except 4..31 without optimisation; others call
  * .llshl / .llshr / .llshru (count is taken mod 64, like a 68000 Dn count).
  * dst may equal src.
  */
@@ -2267,6 +2348,22 @@ ll_shift(op, dst, src, cnt)
             }
             gen_code(op_move, 4, t1, dh);
             gen_code(op_move, 4, t2, dl);
+            freeop(t2);
+            freeop(t1);
+            return;
+        }
+        if (Options.Optimize) {
+            /* the half that takes bits from both, then the other one */
+            t1 = temp_data();
+            t2 = temp_data();
+            if (op == op_asl)
+                ll_funnel((int) (32 - k), sh, sl, t1, t2);
+            else
+                ll_funnel((int) k, sh, sl, t1, t2);
+            gen_code(op_move, 4, t1, op == op_asl ? dh : dl);
+            gen_code(op_move, 4, op == op_asl ? sl : sh, t1);
+            ll_shift_half(op, (int) k, t1);
+            gen_code(op_move, 4, t1, op == op_asl ? dl : dh);
             freeop(t2);
             freeop(t1);
             return;
@@ -2639,6 +2736,26 @@ gen_ll_to_l(node, flags, size)
         }
         make_legal(lo, flags, 4);
         return lo;
+    }
+
+    /* (u32)(x >> k), 0 < k < 32: only the low longword is made */
+    if (Options.Optimize && ep != NULL && ep->nodetype == en_rsh
+        && is_ll_expr(ep) && ep->v.p[1] != NULL
+        && ep->v.p[1]->nodetype == en_icon
+        && ep->v.p[1]->v.i > 0 && ep->v.p[1]->v.i < 32) {
+        struct amode   *hi, *t2;
+
+        k = ep->v.p[1]->v.i;
+        ap = ll_src(ep->v.p[0]);
+        validate(ap);
+        ll_parts(ap, &hi, &lo);
+        freeop(ap);
+        ap = temp_data();
+        t2 = temp_data();
+        ll_funnel((int) k, hi, lo, ap, t2);
+        freeop(t2);
+        make_legal(ap, flags, 4);
+        return ap;
     }
 
     ap = gen_expr(node->v.p[0], F_ALL | F_MEM | F_IMMED, 8);
@@ -6176,7 +6293,7 @@ gen_ra_parms(plist, fn_tp, target)
 extern int      lvo_lookup();
 extern struct amode *make_mask();
 extern int      lvo_a6_saved;
-extern void     ref_base();
+extern struct amode *base_cell();
 
 static int
 gen_lvo_direct(node)
@@ -6264,8 +6381,7 @@ gen_lvo_direct(node)
                 gen_code(op_move, 4, ap, rp);
             freeop(ap);
         }
-    ref_base(base);
-    gen_code(op_move, 4, make_nacon(base), makeareg(6));
+    gen_code(op_move, 4, base_cell(base), makeareg(6));
     gen_code(op_jsr, 0, make_indx(6, -liboffset), NULL);
     if (ret != 0)
         gen_code(op_move, 4, ret < 8 ? makedreg((enum e_am) ret)

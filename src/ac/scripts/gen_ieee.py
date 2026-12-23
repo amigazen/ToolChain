@@ -53,12 +53,28 @@ def lazy(P, base, libname, nslot):
     L.append("\tmovem.l\t(A7)+,D0-D1/A0-A1")
     L.append("\trts\t\t\t\t; into the library; it returns to the caller")
     L.append("")
+    L.append("* Opening a math library sets the FPU mode it wants (3.1.4 and 3.2")
+    L.append("* mathieeedoubbas: round to zero; 3.2 mathieeesingbas: single")
+    L.append("* precision), which would then hold for the whole task and for")
+    L.append("* -math=68881 code.  The task's FPCR is kept as it was.")
     L.append("%sopen:" % P)
     L.append("\tmove.l\tA6,-(A7)")
+    L.append("\tmove.l\tD2,-(A7)")
     L.append("\tmovea.l\t4.w,A6")
+    L.append("\tmove.b\t297(A6),D0\t\t; AttnFlags: 68881, 68882, FPU40")
+    L.append("\tandi.b\t#$70,D0")
+    L.append("\tbeq.s\t%snofpu1" % P)
+    L.append("\tdc.w\t$F202,$B000\t\t; fmove.l fpcr,d2")
+    L.append("%snofpu1:" % P)
     L.append("\tlea\t%sname(PC),A1" % P)
     L.append("\tmoveq\t#0,D0")
     L.append("\tjsr\t-552(A6)\t\t; OpenLibrary")
+    L.append("\tmove.b\t297(A6),D1")
+    L.append("\tandi.b\t#$70,D1")
+    L.append("\tbeq.s\t%snofpu2" % P)
+    L.append("\tdc.w\t$F202,$9000\t\t; fmove.l d2,fpcr")
+    L.append("%snofpu2:" % P)
+    L.append("\tmove.l\t(A7)+,D2")
     L.append("\tmovea.l\t(A7)+,A6")
     L.append("\tmove.l\tD0,%sreal" % P)
     L.append("\tbeq.s\t%sfail" % P)
@@ -144,8 +160,45 @@ for nm, lvo in (('.FSadd', 66), ('.FSsub', 72), ('.FSmul', 78), ('.FSdiv', 84),
     sb += "\tXDEF\t%s\n" % nm
 sb += "\n"
 for nm, lvo in (('.FSadd', 66), ('.FSsub', 72), ('.FSmul', 78), ('.FSdiv', 84),
-                ('.FSneg', 60), ('.Fl2s', 36), ('.Fs2l', 30)):
+                ('.FSneg', 60), ('.Fl2s', 36)):
     sb += "%s:\n\tmove.l\tA6,-(A7)\n\tmovea.l\t_MathIeeeSingBasBase,A6\n\tjsr\t-%d(A6)\n\tmovea.l\t(A7)+,A6\n\trts\n\n" % (nm, lvo)
+sb += """* .Fs2l: single D0 -> long D0, toward zero, in integer code: IEEESPFix
+* uses the FPU in whatever mode it is.  Out of range or NaN: LONG_MIN or
+* LONG_MAX by sign.
+.Fs2l:
+\tmove.l\tD2,A1
+\tmove.l\tD0,A0\t\t\t; sign
+\tmove.l\tD0,D2
+\tswap\tD2
+\tlsr.w\t#7,D2
+\tandi.w\t#$FF,D2
+\tsubi.w\t#127,D2\t\t\t; exponent
+\tbmi.s\tFs2l_zero\t\t; |x| < 1
+\tcmpi.w\t#31,D2
+\tbge.s\tFs2l_big
+\tlsl.l\t#8,D0
+\tbset\t#31,D0\t\t\t; 1.mantissa at bit 31
+\tmoveq\t#31,D1
+\tsub.w\tD2,D1
+\tlsr.l\tD1,D0
+\tmove.l\tA0,D1
+\tbpl.s\tFs2l_out
+\tneg.l\tD0
+Fs2l_out:
+\tmove.l\tA1,D2
+\trts
+Fs2l_zero:
+\tmoveq\t#0,D0
+\tbra.s\tFs2l_out
+Fs2l_big:
+\tmove.l\t#$7FFFFFFF,D0
+\tmove.l\tA0,D1
+\tbpl.s\tFs2l_out
+\tmoveq\t#1,D0
+\tror.l\t#1,D0\t\t\t; $80000000
+\tbra.s\tFs2l_out
+
+"""
 sb += """* .FScmp: D0 vs D1 in integer code, no library call: IEEE singles
 * order as sign-magnitude integers.  A NaN on either side (bits << 1
 * above $FF000000) returns 2, unordered; +0 and -0 are equal.
@@ -260,8 +313,8 @@ fd += """* GenFloat soft-float ABI (unchanged from math.lib): left operand in
 \tXREF\t_MathIeeeDoubBasBase
 """
 binops = (('.FDadd', 66), ('.FDsub', 72), ('.FDmul', 78), ('.FDdiv', 84))
-unops = (('.FDneg', 60), ('.Fl2d', 36), ('.Fd2l', 30))
-for nm, lvo in binops + unops:
+unops = (('.FDneg', 60), ('.Fl2d', 36))
+for nm, lvo in binops + unops + (('.Fd2l', 0),):
     fd += "\tXDEF\t%s\n" % nm
 fd += "\tXDEF\t.FDcmp\n\tXDEF\t.Fd2s\n\tXDEF\t.Fs2d\n"
 for nm in ('fabs', 'floor', 'ceil'):
@@ -271,6 +324,52 @@ for nm, lvo in binops:
     fd += "%s:\n\tmovem.l\tD2-D3/A6,-(A7)\n\tmovem.l\t(A0),D2-D3\n\tmovea.l\t_MathIeeeDoubBasBase,A6\n\tjsr\t-%d(A6)\n\tmovem.l\t(A7)+,D2-D3/A6\n\trts\n\n" % (nm, lvo)
 for nm, lvo in unops:
     fd += "%s:\n\tmove.l\tA6,-(A7)\n\tmovea.l\t_MathIeeeDoubBasBase,A6\n\tjsr\t-%d(A6)\n\tmovea.l\t(A7)+,A6\n\trts\n\n" % (nm, lvo)
+fd += """* .Fd2l: double D0:D1 -> long D0, toward zero, in integer code (not
+* IEEEDPFix, which uses the FPU in whatever mode it is).  Out of range or
+* NaN: LONG_MIN or LONG_MAX by sign.  D2/D3/A6 preserved.
+.Fd2l:
+\tmove.l\tD2,A1
+\tmove.l\tD0,A0\t\t\t; sign
+\tmove.l\tD0,D2
+\tswap\tD2
+\tlsr.w\t#4,D2
+\tandi.w\t#$7FF,D2
+\tsubi.w\t#1023,D2\t\t; exponent
+\tbmi.s\tFd2l_zero\t\t; |x| < 1
+\tcmpi.w\t#31,D2
+\tbge.s\tFd2l_big
+\tlsl.l\t#8,D0
+\tlsl.l\t#3,D0\t\t\t; high mantissa bits
+\tmoveq\t#21,D2
+\tlsr.l\tD2,D1
+\tor.l\tD1,D0
+\tbset\t#31,D0\t\t\t; 1.mantissa at bit 31
+\tmove.l\tA0,D2\t\t\t; exponent again
+\tswap\tD2
+\tlsr.w\t#4,D2
+\tandi.w\t#$7FF,D2
+\tsubi.w\t#1023,D2
+\tmoveq\t#31,D1
+\tsub.w\tD2,D1
+\tlsr.l\tD1,D0
+\tmove.l\tA0,D1
+\tbpl.s\tFd2l_out
+\tneg.l\tD0
+Fd2l_out:
+\tmove.l\tA1,D2
+\trts
+Fd2l_zero:
+\tmoveq\t#0,D0
+\tbra.s\tFd2l_out
+Fd2l_big:
+\tmove.l\t#$7FFFFFFF,D0
+\tmove.l\tA0,D1
+\tbpl.s\tFd2l_out
+\tmoveq\t#1,D0
+\tror.l\t#1,D0\t\t\t; $80000000
+\tbra.s\tFd2l_out
+
+"""
 fd += """* .FDcmp: D0:D1 vs (A0) in integer code, no library call: IEEE
 * doubles order as sign-magnitude integers.  A NaN on either side (high
 * word << 1 above $FFE00000, or equal with a non-zero low word) returns

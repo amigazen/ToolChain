@@ -803,7 +803,7 @@ switchstmt()
             /* first case: goto Lskip; pre...; Lskip: its own body */
             go = makesnode(st_goto);
             lb = makesnode(st_label);
-            go->label = lb->label = (long *) nextlabel++;
+            go->label = lb->label = (long *) (long) nextlabel++;
             go->next = pre;
             pretail->next = lb;
             lb->next = head->s1;
@@ -819,7 +819,7 @@ switchstmt()
             head->s2 = (struct snode *) 1;
             go = makesnode(st_goto);
             lb = makesnode(st_label);
-            go->label = lb->label = (long *) nextlabel++;
+            go->label = lb->label = (long *) (long) nextlabel++;
             go->next = pre;
             pretail->next = lb;
             head->s1 = go;

@@ -393,6 +393,22 @@ ref_base(char *base_name)
 }
 
 /*
+ * The operand holding a pragma's library base.  A static one
+ * (static struct Library *FooBase) has only a label, no _name.
+ */
+struct amode *
+base_cell(char *base_name)
+{
+    SYM            *sp;
+
+    sp = gsearch(base_name);
+    if (sp != NULL && sp->storage_class == sc_static)
+        return make_offset(makenode(en_labcon, sp->value.i, NULL));
+    ref_base(base_name);
+    return make_nacon(base_name);
+}
+
+/*
  * IEEE soft-float operation for GenFloat.  MATH_STUB (or -n) calls the
  * helper in crt/ac_ieee.lib; otherwise the library is called in place:
  *
@@ -675,10 +691,8 @@ lvo_emit(regs, num, ret, is_tag, argbytes, base, liboffset, target, local_base)
             gen_code(op_move, 4,
                      make_indx(7, 4L * (long) count + (long) argbytes - 4L),
                      makeareg(6));
-        else {
-            ref_base(base);
-            gen_code(op_move, 4, make_nacon(base), makeareg(6));
-        }
+        else
+            gen_code(op_move, 4, base_cell(base), makeareg(6));
         gen_code(op_jsr, 0, make_indx(6, -liboffset), NULL);
     }
 
