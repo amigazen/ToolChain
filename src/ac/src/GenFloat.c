@@ -147,6 +147,7 @@ extern char    *xalloc();
  * Doubles move as .d (never .x: the 68080 stores .x differently).
  * Returns still use D0:D1 / D0, so FPU code links with soft-float code.
  */
+int             fpu_strict;         /* -fpstrict: no excess precision */
 int             fpu_cmp_pending;    /* gen_compare left an fcmp: FBcc next */
 
 int
@@ -203,10 +204,18 @@ struct amode   *
 fpu_dresult()
 {
     struct amode   *mem;
+    struct amode   *dst;
 
     lc_auto += 8;
     mem = make_autocon(-lc_auto);
-    gen_code(op_fpmove, FP_D, fp_reg(0), copy_addr(mem));
+    /*
+     * tempflag 2 on the store's own operand: a fresh slot its one
+     * consumer reads once, so peep_fpu_slots may drop the store when it
+     * folds that read (reload into FP0, or the two pushes of an argument).
+     */
+    dst = copy_addr(mem);
+    dst->tempflag = 2;
+    gen_code(op_fpmove, FP_D, fp_reg(0), dst);
     mem->tempflag = 1;
     return mem;
 }

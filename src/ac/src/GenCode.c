@@ -5647,10 +5647,12 @@ gen_assign(node, flags, size)
         /*
          * The value at the width asked for: (*d++ = *s++) != 0 compared
          * as an int stored the byte and then tested the long at (An).
+         * A word use of a byte needs it too: (uc = x) == 200 compares as
+         * a word and read the byte's slot with move.w (an odd address).
          */
-        if (want == 4 && ssize < 4 && !(flags & F_NOVALUE)) {
+        if (want > ssize && ssize < 4 && !(flags & F_NOVALUE)) {
             make_legal(ap1, F_DREG | F_VOL, ssize);
-            extend_inplace(ap1, ssize, 4, lhs_signed(node->v.p[0]));
+            extend_inplace(ap1, ssize, want, lhs_signed(node->v.p[0]));
         }
         return ap1;
     }

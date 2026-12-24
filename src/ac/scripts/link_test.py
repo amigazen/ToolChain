@@ -51,6 +51,21 @@ UTIL = r'''
 int twice(int x) { return x * 2; }
 '''
 
+# #pragma flibcall in the first of two C files: its entries were freed
+# with that file and the second compile walked them (AC crashed).
+FLIB = r'''
+char *FBase;
+char *ff(long);
+#pragma flibcall FBase ff 6 901
+long useff(long i) { return i ? (long) ff(i) : 21; }
+'''
+
+FLIBMAIN = r'''
+#include <stdio.h>
+extern long useff(long);
+int main(void) { printf("ff=%ld\n", useff(0)); return 0; }
+'''
+
 
 def run(cmd, **kw):
     return subprocess.run(cmd, capture_output=True, text=True,
@@ -105,6 +120,19 @@ def main():
             m68krun("two", work)
         ok = res == (0, "ok", 0) and out == "twice=42\n"
         print("  %s AC LINK main.c util.o" % ("ok" if ok else "FAIL"))
+        if not ok:
+            fails += 1
+            print(out)
+
+        # 2b. two C files, the first with #pragma flibcall
+        write(work, "flib.c", FLIB)
+        write(work, "flibmain.c", FLIBMAIN)
+        r = run([AC, "-q", "LINK", "-I" + INC, "-o", "flib", "flib.c", "flibmain.c"],
+                cwd=work, env=env)
+        res, out = (None, r.stdout + r.stderr + " rc=%d" % r.returncode) \
+            if r.returncode else m68krun("flib", work)
+        ok = res == (0, "ok", 0) and out == "ff=21\n"
+        print("  %s AC LINK flib.c flibmain.c (#pragma flibcall)" % ("ok" if ok else "FAIL"))
         if not ok:
             fails += 1
             print(out)

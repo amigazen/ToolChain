@@ -172,6 +172,7 @@ test-exec: mac host-tools
 	python3 scripts/m68k_exec.py --cpu 68000 --file exec_float.c -- -math=stub
 	python3 scripts/m68k_exec.py --cpu 68040 -- -math=68881
 	python3 scripts/m68k_exec.py --cpu 68040 --link -- -math=68881
+	python3 scripts/m68k_exec.py --cpu 68040 --link -- -math=68881 -fpstrict
 	python3 scripts/m68k_exec.py --cpu 68000 --link -- -data=near
 	python3 scripts/m68k_exec.py --cpu 68020 --link -- -data=near
 

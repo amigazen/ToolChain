@@ -267,3 +267,34 @@ double t_keep(double x, int n)
 /* (float) of a plain load while 1.0f waits in D1: the call changes D1 */
 static long fl_k;
 long t_fconv_live(long k) { fl_k = k | 1; return B(1.0f / (float) fl_k); }
+
+/*
+ * -math=68881 keeps a right operand in FP1 while the left side is
+ * computed (peep_fpu_fp1).  No cancellation, so the FPU-precision and
+ * -fpstrict builds agree within the harness's 4 ulp.  t_fp1call has a
+ * call between the operands (FP1 is scratch: the rewrite must stop).
+ */
+double t_fp1d(double a, double b, double c)
+{
+    return (a * a + b * b) / (c * c + 1.0);
+}
+
+long t_fp1f(long a, long b, long c)
+{
+    return B((F(a) * F(a) + F(b) * F(b)) / (F(c) * F(c) + 1.0f));
+}
+
+long t_fp1cmp(double a, double b)
+{
+    return (a * a + 1.0) / (b * b + 1.0) > (b * b + 2.0) / (a * a + 2.0);
+}
+
+/* uses FP1 itself: a caller's FP1 does not survive the call */
+static double fp1_sqf(double x) { return (x * x + 1.0) / (x * x * 0.5 + 2.0); }
+static double (*volatile fp1_sq)(double);
+
+double t_fp1call(double a, double b)
+{
+    fp1_sq = fp1_sqf;
+    return (a * a + 1.0) * fp1_sq(b) + fp1_sq(a) / (b * b + 1.0);
+}

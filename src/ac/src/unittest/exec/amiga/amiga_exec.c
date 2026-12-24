@@ -1,5 +1,6 @@
 /* amiga_exec.c - runs the generated call table and checks every result.
-   Kinds: 0 no result, 1 D0, 2 D0:D1, 3 double within 4 ulp. */
+   Kinds: 0 no result, 1 D0, 2 D0:D1, 3 double within 4 ulp, 4 float
+   within 4 ulp (-math=68881 keeps FPU precision, as SAS/C). */
 #include <stdio.h>
 #include "amiga_exec.h"
 
@@ -57,6 +58,10 @@ int xrun(const char *file, const struct xfn *fns, int nfns,
             ok = out[0] == w0 && out[1] == w1;
         else if (ok && kind == 3)
             ok = within4ulp(out[0], out[1], w0, w1);
+        else if (ok && kind == 4)
+            ok = out[0] == w0 || (((out[0] | w0) & 0x7fffffffUL) == 0)
+                || (((out[0] ^ w0) & 0x80000000UL) == 0
+                    && (out[0] > w0 ? out[0] - w0 : w0 - out[0]) <= 4);
         total++;
         ncall[f]++;
         if (!ok) {

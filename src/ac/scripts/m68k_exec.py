@@ -106,8 +106,21 @@ def dincdec(a):
     return old * 2.0 + a
 
 
+# -math=68881 keeps doubles in FPU registers at FPU precision (SAS/C
+# style, unless -fpstrict): double results are then checked to 4 ulp.
+FPU_LOOSE = [False]
+
+
 def same(kind, got, want):
     """Exact for every kind but 'da' (C formula vs host libm: 4 ulp)."""
+    if kind == 'd' and FPU_LOOSE[0]:
+        kind = 'da'
+    if kind == 'f' and FPU_LOOSE[0]:
+        if got == want or ((got | want) & 0x7FFFFFFF) == 0:
+            return True
+        if (got ^ want) & 0x80000000:
+            return False
+        return abs(got - want) <= 4     # float bit patterns: 4 ulp
     if kind != 'da':
         return got == want
     g, w = bdouble(got), bdouble(want)
@@ -1323,6 +1336,9 @@ def _assign_cmp(x, y):
 
 TESTS['exec_scope.c'] = {
     't_assign_cmp': (['i', 'i'], 'i', _assign_cmp),
+    't_assign_cmpw': (['i', 'i'], 'i',
+                      lambda x, y: s32((((1 * 3 + 1) * 3 + int(x & 0xFF == 200)) * 3 + 1) * 3
+                                       + (x & 0xFF) - 56 + 1)),
     't_label_block': (['i', 'i'], 'i', _label_block),
     't_logic_widen': (['i', 'i'], 'i', _logic_widen),
     't_narrow_widen': (['i', 'i'], 'i', _narrow_widen),
@@ -1729,10 +1745,54 @@ def _switchx(x, y):
     return r
 
 
+def _r32(x):
+    """x rounded to float, as each -fpstrict float operation does"""
+    return bfloat(fbits(x))
+
+
+def _fp1f(a, b, c):
+    a, b, c = bfloat(a), bfloat(b), bfloat(c)
+    try:
+        num = _r32(_r32(a * a) + _r32(b * b))
+        return fbits(_r32(num / _r32(_r32(c * c) + 1.0)))
+    except OverflowError:       # a float step overflows: skip
+        return None
+
+
+
+TESTS['exec_float.c']['t_fp1f'] = (['f', 'f', 'f'], 'f', _fp1f,
+    f_ok(lambda a, b, c: (a * a + b * b) / (c * c + 1.0)))
+TESTS['exec_float.c']['t_fp1cmp'] = (['d', 'd'], 'i',
+    lambda a, b: int((a * a + 1.0) / (b * b + 1.0) > (b * b + 2.0) / (a * a + 2.0)),
+    d_finite(lambda a, b: a * a + b * b))
+# each step as a 68881 rounds it (exact, to 64 bits, then to a double)
+_fa = fpu_op(lambda a, b: a + b)
+_fm = fpu_op(lambda a, b: a * b)
+_fd = fpu_op(lambda a, b: a / b)
+
+
+def _fp1sq(x):
+    return _fd(_fa(_fm(x, x), 1.0), _fa(_fm(_fm(x, x), 0.5), 2.0))
+
+
+def _fp1call(a, b):
+    return _fa(_fm(_fa(_fm(a, a), 1.0), _fp1sq(b)),
+               _fd(_fp1sq(a), _fa(_fm(b, b), 1.0)))
+
+
+def _fp1d(a, b, c):
+    return _fd(_fa(_fm(a, a), _fm(b, b)), _fa(_fm(c, c), 1.0))
+
+
+TESTS['exec_float.c']['t_fp1d'] = (['d', 'd', 'd'], 'd', D(_fp1d), d_finite(_fp1d))
+TESTS['exec_float.c']['t_fp1call'] = (['d', 'd'], 'd', D(_fp1call), d_finite(_fp1call))
+
+
 TESTS['exec_init.c']['t_switchx'] = (['i', 'i'], 'i', lambda x, y: _switchx(x, y))
 
 
-AMIGA_KIND = {None: 0, 'i': 1, 'u': 1, 'f': 1, 'll': 2, 'ull': 2, 'd': 2, 'da': 3}
+AMIGA_KIND = {None: 0, 'i': 1, 'u': 1, 'f': 1, 'll': 2, 'ull': 2, 'd': 2, 'da': 3,
+              'fa': 4}
 
 
 def amiga_want(rkind, want):
@@ -1765,7 +1825,11 @@ def emit_amiga_driver(outdir, cfile, lines, meta):
             names.append(sym)
         argw = [int(x, 16) for x in parts[2:]]
         w0, w1 = amiga_want(rkind, want)
-        rec = [(index[sym] << 16) | (AMIGA_KIND[rkind] << 8) | len(argw)] + argw + [w0, w1]
+        k = rkind
+        if FPU_LOOSE[0] and k in ('d', 'f'):
+            k = k + 'a'
+        kind = AMIGA_KIND[k]
+        rec = [(index[sym] << 16) | (kind << 8) | len(argw)] + argw + [w0, w1]
         if len(chunks[-1]) + len(rec) > 8000:
             chunks.append([])
         chunks[-1] += rec
@@ -1807,6 +1871,7 @@ def main():
                     help='write self-checking Amiga drivers (amiga_exec.py) instead of running')
     ap.add_argument('ccflags', nargs='*', help='extra AC flags')
     args = ap.parse_args()
+    FPU_LOOSE[0] = '-math=68881' in args.ccflags and '-fpstrict' not in args.ccflags
     if args.emit_amiga:
         os.makedirs(args.emit_amiga, exist_ok=True)
 

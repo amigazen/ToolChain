@@ -396,6 +396,33 @@ release_local()
     }
 }
 
+/*
+ * Memory for the whole run: command-line -I/-D/-U data.  release_global()
+ * frees the global pool after each unit, and AC LINK a.c b.c then read
+ * freed -I paths in b.c (and fell back to the host's /usr/include).
+ */
+char           *
+palloc(siz)
+    int             siz;
+{
+    char           *p;
+
+    p = (char *) malloc((size_t) siz + 8);
+    if (p == NULL) {
+        fprintf(AC_DIAG_STREAM, "AC: out of memory (%d bytes)\n", siz);
+        exit(AC_FAIL);
+    }
+    memset(p, 0, (size_t) siz + 8);
+    return p;
+}
+
+char           *
+pstrdup(s)
+    char           *s;
+{
+    return strcpy(palloc((int) strlen(s) + 1), s);
+}
+
 void
 release_global()
 {

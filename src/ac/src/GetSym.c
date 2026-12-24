@@ -379,6 +379,7 @@ initsym()
     utf8_warned_line = -1;
     fatal = FALSE;
     libpragma = NULL;
+    flibpragma = NULL;  /* AC LINK a.c b.c: a.c's entries were freed */
 }
 
 /*

@@ -96,6 +96,10 @@ Usage: AC [options] file...
     -math=stub        Call the smaller .FD/.FS helpers instead
     -math=68881       Use FPU instructions (68881/68882, 68040, 68080);
                       implies -cpu=68020 (also MATH=68881, -m68881).
+                      Like SAS/C, results stay in FP0 at FPU precision
+                      within an expression.
+    -fpstrict         With -math=68881: round every result to its C type
+                      (bit-identical to the soft-float build).
                       Doubles are still returned in D0:D1, so FPU code
                       links with libraries built without it
     -defer=KB         Compiler memory for holding functions back until

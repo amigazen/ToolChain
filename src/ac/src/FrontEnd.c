@@ -15,6 +15,7 @@ int             frontend_mode = FE_AC;
 
 extern char    *prepbuffer;
 extern int      add_incldir();
+extern char    *pstrdup();
 extern char    *litlate();
 extern void     add_option(TABLE *tbl, char *cmd);
 extern TABLE    cmd_defsyms;
@@ -109,18 +110,17 @@ char           *arg;
 
     if (arg == 0)
         return;
-    ++global_flag;
     strcpy(prepbuffer, arg);
     c = 0;
     for (i = 0; prepbuffer[i]; i++)
         c = prepbuffer[i];
     if (c != ':' && c != '/')
         strcat(prepbuffer, "/");
-    if (!add_incldir(litlate(prepbuffer))) {
+    /* pstrdup: kept for every unit of AC LINK a.c b.c */
+    if (!add_incldir(pstrdup(prepbuffer))) {
         fprintf(AC_DIAG_STREAM, "%s: too many -I directories (max 32), ignoring %s\n",
                 progname ? progname : "ac", arg);
     }
-    --global_flag;
 }
 
 void

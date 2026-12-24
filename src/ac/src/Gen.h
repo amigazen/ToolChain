@@ -77,6 +77,7 @@ enum e_op {
 #define FP_L    4       /* FPU operand sizes (gen_code length) */
 #define FP_S    5
 #define FP_D    8
+#define FP_X    10      /* .x: FPm,FPn register moves only */
 #define is_fpu_op(op)   ((int) (op) >= (int) op_fpmove)
 #define is_fpu_bcc(op)  ((int) (op) >= (int) op_fbeq && (int) (op) <= (int) op_fbule)
 

@@ -68,7 +68,7 @@ def main():
                 os.remove(os.path.join(d, f))
         os.makedirs(d, exist_ok=True)
         r = run([sys.executable, os.path.join(HERE, 'm68k_exec.py'),
-                 '--emit-amiga', d, '--'] + flags)
+                 '--emit-amiga', d, '--'] + flags)   # flags: 4-ulp doubles under FPU
         if r.returncode:
             sys.exit(r.stdout + r.stderr)
         for f in ('amiga_exec.c', 'amiga_exec.h', 'ac_xcall.s'):

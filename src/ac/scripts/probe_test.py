@@ -8,7 +8,10 @@ Every src/unittest/probes/NAME.c is built with AC, A68k and alink against
 ac.lib, run on m68krun, and must print what the host cc's build prints.
 A probe may therefore only print what C defines, and must allow for a
 64-bit long on the host.  Each runs on a 68000, a 68020 and a 68040 with
--math=68881, several at a time.
+-math=68881 -fpstrict, several at a time, and those must match the host.
+The Amiga is the target, not the host: a run with plain -math=68881 keeps
+results in FP0 at FPU precision, as SAS/C does, so it may round differently
+from the host.  A difference there is reported as a note, not a failure.
 """
 import argparse, concurrent.futures, difflib, os, subprocess, sys, tempfile
 
@@ -16,7 +19,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC = os.path.join(ROOT, 'src', 'unittest', 'probes')
 LIB = os.path.join(ROOT, 'build', 'dist', 'AC', 'lib')
 TOOLS = os.path.join(ROOT, 'build', 'host-tools')
-SETUPS = [('68000', []), ('68020', []), ('68040', ['-math=68881'])]
+# (label, cpu, options, must match the host)
+SETUPS = [('68000', '68000', [], True), ('68020', '68020', [], True),
+          ('68040', '68040', ['-math=68881', '-fpstrict'], True),
+          ('68040 extended', '68040', ['-math=68881'], False)]
 
 
 def run(cmd, **kw):
@@ -33,8 +39,8 @@ def host(name, d):
     return run([exe])
 
 
-def amiga(ac, name, cpu, opts, d):
-    base = os.path.join(d, name + '.' + cpu)
+def amiga(ac, name, cpu, opts, d, tag):
+    base = os.path.join(d, name + '.' + tag)
     steps = [[ac, '-q', '-c', '-code=far', '-cpu=' + cpu] + opts
              + ['-I' + os.path.join(ROOT, 'src', 'include'), '-o', base + '.s',
                 os.path.join(SRC, name + '.c')],
@@ -63,26 +69,30 @@ def main():
     a = ap.parse_args()
     names = a.names or sorted(f[:-2] for f in os.listdir(SRC)
                               if f.endswith('.c'))
-    bad = 0
+    bad = notes = 0
     with tempfile.TemporaryDirectory() as tmp, \
             concurrent.futures.ThreadPoolExecutor(6) as pool:
         d = a.keep or tmp
         os.makedirs(d, exist_ok=True)
         want = {n: pool.submit(host, n, d) for n in names}
-        got = {(n, c): pool.submit(amiga, a.ac, n, c, o, d)
-               for n in names for c, o in SETUPS}
+        got = {(n, l): pool.submit(amiga, a.ac, n, c, o, d,
+                                     l.replace(' ', '-'))
+               for n in names for l, c, o, _ in SETUPS}
         for n in names:
             w = want[n].result()[1]
-            for c, _ in SETUPS:
-                g = got[n, c].result()
-                if g != w:
+            for l, c, o, strict in SETUPS:
+                g = got[n, l].result()
+                if g != w and not strict and not g.startswith('build: '):
+                    notes += 1
+                    print('NOTE: %s (%s) differs from the host' % (n, l))
+                elif g != w:
                     bad += 1
-                    print('FAIL: %s (%s)' % (n, c))
+                    print('FAIL: %s (%s)' % (n, l))
                     print('\n'.join(list(difflib.unified_diff(
                         w.splitlines(), g.splitlines(), 'host', 'AC',
                         lineterm='', n=0))[:20]))
-    print('%s: %d probes on %d cpus, %d wrong'
-          % ('FAIL' if bad else 'PASS', len(names), len(SETUPS), bad))
+    print('%s: %d probes in %d setups, %d wrong, %d extended-precision notes'
+          % ('FAIL' if bad else 'PASS', len(names), len(SETUPS), bad, notes))
     return bad != 0
 
 

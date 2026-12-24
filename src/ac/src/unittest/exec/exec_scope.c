@@ -227,3 +227,20 @@ long t_assign_cmp(long x, long y)
         r++;
     return r * 3 + uc + sc + ss[1] + us[1];
 }
+
+/* A narrow assignment's value used as a word: (uc = x) == 200 compares
+ * as a word and read the byte's slot with move.w (odd address, wrong
+ * value).  Every call has the byte 200 and the short -32768. */
+long t_assign_cmpw(long x, long y)
+{
+    unsigned char   uc;
+    signed char     sc;
+    short           ss;
+    long            r;
+
+    r = ((uc = (unsigned char) ((x & ~0xFFL) | 0xC8)) == 200);
+    r = r * 3 + ((sc = (signed char) ((x & ~0xFFL) | 0xC8)) == -56);
+    r = r * 3 + ((uc = (unsigned char) x) == 200);
+    r = r * 3 + ((ss = (short) ((y & ~0xFFFFL) | 0x8000)) == -32768);
+    return r * 3 + uc + sc + (ss == -32768);
+}

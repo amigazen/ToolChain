@@ -414,6 +414,7 @@ putop(op, len)
         if (ptr->ov == op && is_fpu_op(op)) {
             /* FPU sizes: FP_L .l, FP_S .s, FP_D .d; 0 none */
             lenstr = len == FP_S ? ".s" : len == FP_D ? ".d"
+                   : len == FP_X ? ".x"
                    : len == FP_L ? ".l" : len == 1 ? ".b" : "";
             fprintf( output, "\t%s%s", ptr->s, lenstr );
             return;

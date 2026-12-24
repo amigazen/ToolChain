@@ -44,6 +44,7 @@
 #include    "FrontEnd.h"
 #include    "ErrRexx.h"
 extern int      warn_implicit;  /* GetSym.c */
+extern int      fpu_strict;     /* GenFloat.c: -fpstrict */
 extern void     pp_dump(FILE *);  /* GetSym.c: -E */
 
 /*
@@ -200,7 +201,9 @@ char *HelpMsg[] = {
     "\t\t\toperations (default when optimizing)\n",
     "\t-math=stub\tCall the smaller .FD/.FS helpers instead\n"
     "\t-math=68881\tUse FPU instructions (68881/68882, 68040, 68080);\n"
-    "\t\t\timplies -cpu=68020 (also -m68881)\n",
+    "\t\t\timplies -cpu=68020 (also -m68881).  Like SAS/C, results\n"
+    "\t\t\tstay in FPU registers at FPU precision within an expression\n"
+    "\t-fpstrict\tWith -math=68881: round every double result to double\n",
     "\t-defer=KB\tMemory for holding functions back so functions\n"
     "\t\t\tdefined later can be inlined (default 128, 0 off)\n",
     "\t-W error\t\tTreat warnings as errors\n",
@@ -361,15 +364,16 @@ expand_response_files(int argc, char ***pargv)
     return n;
 }
 
+extern char    *palloc();
+extern char    *pstrdup();
+
 void
 add_option(TABLE *tbl, char *cmd)
 {
     char    *ptr;
     SYM     *sp;
 
-    ++global_flag;
-
-    sp = (SYM *) xalloc(SZ_SYM);
+    sp = (SYM *) palloc(SZ_SYM);      /* lives for every unit */
     sp->storage_class = sc_define;
     sp->storage_type = sc_define;
     sp->value.s = NULL;
@@ -382,10 +386,10 @@ add_option(TABLE *tbl, char *cmd)
     if (*ptr == '=') 
         *ptr++ = '\0';
 
-    sp->name = litlate(cmd);
+    sp->name = pstrdup(cmd);
 
     if (*ptr)
-        sp->value.s = litlate( ptr );
+        sp->value.s = pstrdup(ptr);
 
     if (tbl->head == NULL) 
         tbl->head = tbl->tail = sp;
@@ -394,8 +398,6 @@ add_option(TABLE *tbl, char *cmd)
         while (tbl->tail->next != NULL)
             tbl->tail = tbl->tail->next;
     }
-
-    --global_flag;
 }
 
 /* Case-insensitive string equality, for SAS/C option keywords. */
@@ -520,6 +522,11 @@ parse_cpu_option(arg)
         || strcmp(p, "math=68882") == 0 || strcmp(p, "MATH=68882") == 0
         || (arg[0] == '-' && strcmp(p, "m68881") == 0)) {
         OPT_REF(OPT_OFF_MathCall) = MATH_68881;
+        return 1;
+    }
+    /* -math=68881 without excess precision: every double result rounded */
+    if (strcmp(p, "fpstrict") == 0 || strcmp(p, "FPSTRICT") == 0) {
+        fpu_strict = 1;
         return 1;
     }
     if (strncmp(p, "cpu=", 4) == 0 || strncmp(p, "CPU=", 4) == 0)

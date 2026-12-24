@@ -73,6 +73,7 @@ static int      peep_amode_has_dreg();
 static int      vt_node_eq();
 extern struct amode *make_label();
 static int      peep_mentions_d();
+static int      peep_dreg_dead();
 extern struct amode *make_mask();
 
 struct ocode   *peep_head = NULL, *peep_tail = NULL;
@@ -1083,6 +1084,218 @@ peep_delete(ip)
  * into a label must agree on it.  SAS/C never links: 6 bytes and the
  * link/unlk time per function.
  */
+/*
+ * -math=68881 result slots (fpu_dresult marks the store tempflag 2: a
+ * fresh slot read once, by the next instruction(s)):
+ *   fmove.d FP0,X / fmove.d X,FP0            ->  (nothing)
+ *   fmove.d FP0,X / move.l X+4,-(A7) / move.l X,-(A7)
+ *                                            ->  fmove.d FP0,-(A7)
+ *   fmove.s FP0,Dn / fmove.s Dn,FP0 (Dn dead) ->  (nothing)
+ * and, for any float result,
+ *   fmove.s FP0,Dn / move.l Dn,M  (Dn dead)  ->  fmove.s FP0,M
+ * The pushes and fmove.s stores are exact.  Dropping a reload keeps FP0 at
+ * FPU precision (80-bit on a 68881/2/040, 64-bit on the 68080) where the
+ * store rounded to double: SAS/C's behaviour; -fpstrict keeps it.
+ */
+extern int      fpu_strict;
+static int
+fpu_slot(ap, preg, off)
+    struct amode   *ap;
+    int            *preg;
+    long           *off;
+{
+    if (ap == NULL || ap->mode != am_indx || ap->offset == NULL
+        || ap->offset->nodetype != en_icon)
+        return 0;
+    *preg = (int) ap->preg;
+    *off = ap->offset->v.i;
+    return 1;
+}
+
+static int
+is_fp0(ap)
+    struct amode   *ap;
+{
+    return ap != NULL && ap->mode == am_fpreg && (int) ap->preg == 0;
+}
+
+static int
+is_push(ap)
+    struct amode   *ap;
+{
+    return ap != NULL && ap->mode == am_adec && (int) ap->preg == 7;
+}
+
+static void
+peep_fpu_slots()
+{
+    struct ocode   *p, *q, *r;
+    int             b, b1, b2;
+    long            x, o1, o2;
+
+    for (p = peep_head; p != NULL; p = p->fwd) {
+        if (p->opcode != op_fpmove)
+            continue;
+        q = peep_next(p);
+        if (q == NULL)
+            continue;
+        /* fmove.s FP0,Dn / fmove.s Dn,FP0 (Dn dead): FPU precision kept */
+        if (!fpu_strict && p->length == FP_S && is_fp0(p->oper1)
+            && p->oper2 != NULL && p->oper2->mode == am_dreg
+            && q->opcode == op_fpmove && q->length == FP_S
+            && is_fp0(q->oper2) && q->oper1 != NULL
+            && q->oper1->mode == am_dreg && q->oper1->preg == p->oper2->preg
+            && peep_dreg_dead(q, (int) p->oper2->preg)) {
+            peep_delete(q);
+            peep_delete(p);
+            continue;
+        }
+        if (p->length == FP_S && is_fp0(p->oper1) && p->oper2 != NULL
+            && p->oper2->mode == am_dreg && q->opcode == op_move
+            && q->length == 4 && q->oper1 != NULL
+            && q->oper1->mode == am_dreg && q->oper1->preg == p->oper2->preg
+            && q->oper2 != NULL && q->oper2->mode != am_dreg
+            && q->oper2->mode != am_areg
+            && !peep_mentions_d(q->oper2, (int) p->oper2->preg)
+            && peep_dreg_dead(q, (int) p->oper2->preg)) {
+            p->oper2 = q->oper2;
+            peep_delete(q);
+            continue;
+        }
+        if (p->length != FP_D || !is_fp0(p->oper1) || p->oper2 == NULL
+            || p->oper2->tempflag != 2 || !fpu_slot(p->oper2, &b, &x))
+            continue;
+        if (!fpu_strict && q->opcode == op_fpmove && q->length == FP_D
+            && is_fp0(q->oper2) && equal_address(q->oper1, p->oper2)) {
+            peep_delete(q);
+            peep_delete(p);
+            continue;
+        }
+        r = peep_next(q);
+        if (r != NULL && q->opcode == op_move && q->length == 4
+            && r->opcode == op_move && r->length == 4
+            && is_push(q->oper2) && is_push(r->oper2)
+            && fpu_slot(q->oper1, &b1, &o1) && fpu_slot(r->oper1, &b2, &o2)
+            && b1 == b && b2 == b && o1 == x + 4
+            && o2 == (b == 7 ? o1 : x)) {
+            /* the store of FP0 becomes the push; both moves go */
+            p->oper2 = q->oper2;
+            peep_delete(r);
+            peep_delete(q);
+        }
+    }
+}
+
+/*
+ * Right operands in FP1 (not -fpstrict).  fpu_binary evaluates the right
+ * side first and parks it (a float in a data register, a double in a
+ * marked slot) while the left side is computed in FP0:
+ *   fmove.s FP0,Dn  ...left in FP0...  fop.s Dn,FP0     (Dn dead)
+ *   fmove.d FP0,X   ...left in FP0...  fop.d X,FP0      (X single use)
+ * becomes fmove.x FP0,FP1 ... fop.x FP1,FP0, keeping FPU precision as
+ * SAS/C does.  The stretch between must be straight-line code that does
+ * not touch FP1 (or Dn); FP1 is scratch, so a call in it stops the
+ * rewrite.  Walking backwards rewrites inner expressions first, so an
+ * outer one whose stretch now uses FP1 is left alone.
+ */
+static int
+is_fp1(ap)
+    struct amode   *ap;
+{
+    return ap != NULL && ap->mode == am_fpreg && (int) ap->preg == 1;
+}
+
+static int
+fp1_barrier(p)
+    struct ocode   *p;
+{
+    switch (p->opcode) {
+    case op_label: case op_bra: case op_jmp: case op_jsr: case op_bsr:
+    case op_rts: case op_rte: case op_rtr: case op_asm: case op_dc:
+    case op_dbcc: case op_dbcs: case op_dbeq: case op_dbf: case op_dbge:
+    case op_dbgt: case op_dbhi: case op_dble: case op_dbls: case op_dbmi:
+    case op_dbne: case op_dbpl: case op_dbra: case op_dbt: case op_dbvc:
+    case op_dbvs: case op_movem:
+        return 1;
+    default:
+        return peep_is_bcc(p->opcode);
+    }
+}
+
+static int
+fp_dyadic(op)
+    enum e_op       op;
+{
+    return op == op_fpadd || op == op_fpsub || op == op_fpmul
+        || op == op_fpdiv || op == op_fpcmp;
+}
+
+static void
+peep_fpu_fp1()
+{
+    struct ocode   *p, *q;
+    int             n, r, isd;
+
+    if (fpu_strict)
+        return;
+    for (p = peep_tail; p != NULL; p = p->back) {
+        if (p->opcode != op_fpmove || !is_fp0(p->oper1) || p->oper2 == NULL)
+            continue;
+        if (p->length == FP_S && p->oper2->mode == am_dreg) {
+            isd = 0;
+            r = (int) p->oper2->preg;
+        }
+        else if (p->length == FP_D && p->oper2->tempflag == 2) {
+            isd = 1;
+            r = -1;
+        }
+        else
+            continue;
+        for (q = p->fwd, n = 0; q != NULL && n < 80; q = q->fwd, n++) {
+            if (is_comment(q->opcode))
+                continue;
+            if (fp_dyadic(q->opcode) && q->length == p->length
+                && is_fp0(q->oper2) && equal_address(q->oper1, p->oper2))
+                break;
+            if (fp1_barrier(q) || is_fp1(q->oper1) || is_fp1(q->oper2)
+                || (isd && (equal_address(q->oper1, p->oper2)
+                            || equal_address(q->oper2, p->oper2)))
+                || (!isd && (peep_mentions_d(q->oper1, r)
+                             || peep_mentions_d(q->oper2, r)))) {
+                q = NULL;
+                break;
+            }
+        }
+        if (q == NULL || n >= 80)
+            continue;
+        if (!isd && !peep_dreg_dead(q, r))
+            continue;
+        /*
+         * fmove.s FP0,Dn / fmove.s L,FP0 / fadd.s Dn,FP0 (or fmul): the
+         * right operand is already in FP0, so  fadd.s L,FP0.
+         */
+        if ((q->opcode == op_fpadd || q->opcode == op_fpmul)
+            && peep_next(p) != NULL && peep_next(peep_next(p)) == q) {
+            struct ocode   *ld = peep_next(p);
+
+            if (ld->opcode == op_fpmove && ld->length == p->length
+                && is_fp0(ld->oper2) && ld->oper1 != NULL
+                && ld->oper1->mode != am_fpreg) {
+                q->oper1 = ld->oper1;
+                peep_delete(ld);
+                peep_delete(p);
+                p = q;      /* the loop steps back from here */
+                continue;
+            }
+        }
+        p->length = FP_X;
+        p->oper2 = copy_addr(p->oper1);
+        p->oper2->preg = (enum e_am) 1;
+        q->length = FP_X;
+        q->oper1 = copy_addr(p->oper2);
+    }
+}
+
 /* bra L / ... L: rts  ->  rts  (the epilogue left after frame omission) */
 static void
 peep_bra_rts()
@@ -1150,7 +1363,11 @@ static long
 of_push_bytes(len)
     int             len;
 {
-    return len == 4 ? 4L : 2L;  /* a byte push moves A7 by 2 */
+    if (len == FP_D)
+        return 8L;              /* fmove.d FPn,-(A7) */
+    if (len == 4 || len == FP_S)
+        return 4L;
+    return 2L;                  /* a byte push moves A7 by 2 */
 }
 
 static int
@@ -2597,6 +2814,8 @@ opt3()
             }
         }
     }
+    peep_fpu_slots();
+    peep_fpu_fp1();
     peep_bcc_over();
     peep_addr_add();
     peep_postdec();
@@ -3149,6 +3368,7 @@ peep_ret_d0_only()
     case bt_char: case bt_uchar: case bt_short: case bt_ushort:
     case bt_long: case bt_unsigned: case bt_ulong: case bt_enum:
     case bt_bool: case bt_pointer: case bt_void:
+    case bt_float:      /* a float is returned in D0 alone */
         return type_size(tp) <= 4;
     default:
         return 0;
@@ -3220,8 +3440,10 @@ peep_dreg_dead_from(p, r, budget)
         }
         if (peep_is_d(p->oper2, r)) {
             if ((p->opcode == op_move && p->length == 4)
-                || p->opcode == op_moveq)
-                return 1;
+                || p->opcode == op_moveq
+                || (p->opcode == op_fpmove && p->oper1 != NULL
+                    && p->oper1->mode == am_fpreg))
+                return 1;   /* fmove.s/.l FPn,Dn writes all 32 bits */
             return 0;       /* read-modify-write, or a partial write */
         }
         if (p->opcode == op_clr && p->length == 4 && peep_is_d(p->oper1, r))
