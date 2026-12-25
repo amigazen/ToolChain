@@ -32,5 +32,25 @@ extern int errno;
 #define EROFS       23
 #define ENOTDIR     24
 #define EISDIR      25
+/* POSIX codes cclib.library does not have */
+#define EPIPE       26
+#define ESPIPE      27
+#define EXDEV       28
+#define ENOTEMPTY   29
+#define ENAMETOOLONG 30
+#define ECHILD      31
+#define E2BIG       32
+#define ENXIO       33
+#define ENODEV      34
+#define EFAULT      35
+#define EFBIG       36
+#define ENFILE      37
+#define EMLINK      38
+#define ENOEXEC     39
+#define ETXTBSY     40
+#define ENOTSUP     41
+#define ECANCELED   42
+#define EWOULDBLOCK EAGAIN
+#define EOPNOTSUPP  ENOTSUP
 
 #endif /* ERRNO_H */

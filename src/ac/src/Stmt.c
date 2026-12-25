@@ -1010,12 +1010,13 @@ compound(look_ahead)
     struct snode   *ahead, *atail;
     TABLE           nsyms;
     SYM            *curr, *last;
-    int             local_base, local_auto;
+    int             local_base, local_auto, local_agg;
     int             otag_block;
     SYM            *otag_mark;
 
     local_base = lc_base;
     local_auto = lc_auto;
+    local_agg = lc_agg;
 
     nsyms.head = lsyms.head;
     nsyms.tail = lsyms.tail;
@@ -1103,6 +1104,11 @@ compound(look_ahead)
     }
     lsyms.tail = last;
 
+    /*
+     * The block's structs, unions and arrays end with it: the next
+     * block reuses their space (lc_agg_max keeps the deepest use).
+     */
+    lc_agg = local_agg;
     lc_auto = local_auto;
     lc_base = local_base;
 

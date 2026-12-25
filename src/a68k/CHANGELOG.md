@@ -31,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   each line marked `; =HEX` with the listing: `tests/cpu020_fpu.s`, `tests/cpu080_int.s`
 
 ### Fixed
+- **"32767" printed on the console for long sources** - the `-z` debug display was "off" by starting at line 32767, so any source that long (AC's output for a big C file) printed that line number on stderr. Off is now no line at all, and `-z` without an end runs to the end of the file
 - **Phase error at the 32K limit** - `jsr`, `lea` and other references to a label almost 32K back
   were absolute long in pass 1 and PC-relative in pass 2, when branches shortened in between
   brought the label into range (`tests/far_backref.s`). They now stay absolute long

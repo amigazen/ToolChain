@@ -78,7 +78,7 @@ dirs:
 LIVE_ASM = $(OUTDIR)/test_live_param.s
 
 check: check-pass check-bss check-frame check-live-param check-lmath-helper \
-	check-fail check-cli check-regargs check-memkw
+	check-fail check-cli check-regargs check-memkw check-libcall-nomask check-frame-share
 	@echo "--- unittest OK with $(CC) -> $(OUTDIR) ---"
 
 check-pass: dirs $(PASS_ASM)
@@ -175,6 +175,32 @@ $(MEMKW_ASM): $(DEMODIR)/test_memkw.c
 
 # __chip/__fast/__far data in their own hunks, addressed absolutely; the
 # keyword marks a copy of a typedef/struct type; __interrupt sets CC.
+SHARE_ASM = $(OUTDIR)/test_frame_share.s
+
+$(SHARE_ASM): $(DEMODIR)/test_frame_share.c
+	@mkdir -p $(OUTDIR)
+	$(CC) $(QUIET) -c -o $@ $(DEMODIR)/test_frame_share.c
+
+# Sibling blocks and per-statement struct temporaries share frame space.
+check-frame-share: $(SHARE_ASM)
+	@echo "  check frame space shared between blocks and statements"
+	@test `grep -c 'link[[:space:]]*A5,#-16$$' $(SHARE_ASM)` -eq 3 \
+		|| (echo "FAIL: frame space not shared"; grep 'link' $(SHARE_ASM); exit 1)
+	@echo "  ok frame sharing"
+
+NOMASK_ASM = $(OUTDIR)/test_libcall_nomask.s
+
+$(NOMASK_ASM): $(DEMODIR)/test_libcall_nomask.c
+	@mkdir -p $(OUTDIR)
+	$(CC) $(QUIET) -c -o $@ $(DEMODIR)/test_libcall_nomask.c
+
+# A one-digit libcall mask ("1e 0") is a no-argument call, not dropped.
+check-libcall-nomask: $(NOMASK_ASM)
+	@echo "  check libcall with one-digit mask"
+	@grep -Eq 'jsr[[:space:]]+-30\(A6\)' $(NOMASK_ASM) \
+		|| (echo "FAIL: libcall with mask 0 not emitted"; exit 1)
+	@echo "  ok libcall one-digit mask"
+
 check-memkw: $(MEMKW_ASM)
 	@echo "  check SAS/C __chip / __fast / __far / __interrupt"
 	@awk '/SECTION/{s=$$0} /^_mk_chip:|^_mk_attr:|^_mk_img:/{if (s !~ /DATA,CHIP/) {print "FAIL: " $$0 " not in chip data"; exit 1}}' $(MEMKW_ASM)

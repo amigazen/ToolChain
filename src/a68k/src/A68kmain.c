@@ -70,7 +70,9 @@ void main (argc,argv) int argc; char *argv[];
     HashStats = FALSE;		/* Default to no hashing statistics. */
     HashSize = DEFHASH;		/* Hash table size default */
     maxheap2 = DEFHEAP2;	/* Secondary heap size default */
-    DebugStart = 32767; DebugEnd = 0;	/* Disable debug displays. */
+    /* Disable debug displays.  Not 32767: a longer source (AC's output for
+     * a big C file) reached that line and printed it on stderr. */
+    DebugStart = -1; DebugEnd = 0;
     CpuType = 68000;		/* Default CPU; AMMX needs -c68080 */
     FpuType = 0;		/* No FPU unless -c68881 / MACHINE 68881 */
 
@@ -267,7 +269,7 @@ void main (argc,argv) int argc; char *argv[];
 		break;
 	    case 'Z':			/* Debug option */
 		DebugStart = 0;
-		DebugEnd = 32767;
+		DebugEnd = 0x7FFFFFFF;	/* to the end of the file */
 		if (argv[i][2] != ',') {	/* Debug dump starts here. */
 		    GetField (argv[i]+2, tempchar);
 		    if (!isdigit (tempchar[0])) {
@@ -286,7 +288,7 @@ void main (argc,argv) int argc; char *argv[];
 			}
 			DebugEnd = CalcValue (&argv[i][j+1], 0);
 			if (DebugEnd == 0)
-			    DebugEnd = 32767;
+			    DebugEnd = 0x7FFFFFFF;	/* to the end of the file */
 		    }
 		}
 		break;

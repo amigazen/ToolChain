@@ -1094,6 +1094,9 @@ genreturn(stmt)
         gen_code(op_bra, 0, make_label(retlab), NULL);
 }
 
+/* deepest frame use of statement temporaries in this function */
+static long gen_auto_max;
+
 void
 genstmt(stmt)
 
@@ -1103,7 +1106,19 @@ genstmt(stmt)
  */
     struct snode   *stmt;
 {
+    long            stmt_auto;
+
     while (stmt != NULL) {
+        /*
+         * Frame temporaries made while generating a statement (struct
+         * results of calls, 64-bit and helper spills) are used only inside
+         * it: give them back afterwards, so the next statement reuses the
+         * space.  Nested statements do the same from their own starting
+         * point, so whatever an enclosing statement still holds (a switch
+         * value) stays below.  gen_auto_max keeps the deepest use for the
+         * frame size.
+         */
+        stmt_auto = lc_auto;
         initstack();
         if (Options.Debug && stmt->line > 0 && stmt->stype != st_comment
             && stmt->stype != st_asm)
@@ -1160,6 +1175,9 @@ genstmt(stmt)
 #endif
             break;
         }
+        if (lc_auto > gen_auto_max)
+            gen_auto_max = lc_auto;
+        lc_auto = stmt_auto;
         stmt = stmt->next;
     }
     initstack();
@@ -1301,7 +1319,10 @@ genfunc(stmt)
     }
 
     opt1(stmt);
+    gen_auto_max = lc_auto;
     genstmt(stmt);
+    if (gen_auto_max > lc_auto)
+        lc_auto = gen_auto_max;
 
     initstack();
 

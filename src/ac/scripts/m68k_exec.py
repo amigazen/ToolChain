@@ -1334,6 +1334,55 @@ def _assign_cmp(x, y):
     return s32(r * 3 + (x & 0xFF) + sx(x, 8) + 2 * 0x1234)
 
 
+def _slot_mk(x):
+    return (s32(x), s32(x * 3), s32(x + 7), s32(-x))
+
+
+def _slot_sum(s):
+    return s32(s[0] + s[1] * 2 + s[2] * 5 + s[3] * 11)
+
+
+def _slot_arr(a):
+    r = 0
+    for v in a:
+        r = s32(r * 3 + v)
+    return r
+
+
+def _slot_blocks(x, y):
+    outer = s32(x * 5 + y)
+    r = _slot_arr([x, y, s32(x + y), outer])
+    keep = s32(y * 7)
+    r = s32(r + _slot_arr([keep, outer]))
+    r = s32(r + _slot_arr([y, x, 1, 2, 3, keep]) + keep)
+    return s32(r + outer)
+
+
+def _slot_sret(x, y):
+    keep = _slot_mk(x)
+    r = _slot_sum(_slot_mk(y))
+    r = s32(r + _slot_sum(_slot_mk(s32(x + 1))) + _slot_sum(_slot_mk(s32(y - 1))))
+    r = s32(r + _slot_sum(keep))
+    t = _slot_mk(s32(y * 2))
+    r = s32(r + _slot_sum(t) + _slot_sum(_slot_mk(s32(t[0] + keep[1]))))
+    return s32(r + keep[0] + keep[3])
+
+
+def _slot_switch(x, y):
+    r = 0
+    for i in range(4):
+        k = (x + i) & 3
+        if k == 0:
+            r = s32(r + _slot_sum(_slot_mk(s32(y + i))))
+        elif k == 1:
+            r = s32(r + _slot_arr([i, y, x]))
+        elif k == 2:
+            r = s32(r + _slot_arr([x, y, i]))
+        else:
+            r = s32(r + _slot_sum(_slot_mk(i)) - _slot_sum(_slot_mk(y)))
+    return r
+
+
 TESTS['exec_scope.c'] = {
     't_assign_cmp': (['i', 'i'], 'i', _assign_cmp),
     't_assign_cmpw': (['i', 'i'], 'i',
@@ -1347,6 +1396,9 @@ TESTS['exec_scope.c'] = {
     't_td_list': (['i', 'i'], 'i', lambda x, y: s32(x + y * 2 + 1)),
     't_td_block': (['i', 'i'], 'i', lambda x, y: s32(x + y + 2)),
     't_sw_default_first': (['i', 'i'], 'i', _sw_default_first),
+    't_slot_blocks': (['i', 'i'], 'i', _slot_blocks),
+    't_slot_sret': (['i', 'i'], 'i', _slot_sret),
+    't_slot_switch': (['i', 'i'], 'i', _slot_switch),
 }
 
 

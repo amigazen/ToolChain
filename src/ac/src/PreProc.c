@@ -1877,6 +1877,14 @@ reverse_args(args)
     if (args == NULL)
         return NULL;
     len = (int) strlen(args);
+    if (len == 1) {
+        /* "0": no arguments; the return nibble defaults to D0. */
+        reversed = (char *) xalloc(3);
+        reversed[0] = '0';
+        reversed[1] = args[0];
+        reversed[2] = '\0';
+        return reversed;
+    }
     reversed = (char *) xalloc(len + 1);
     if (len < 2) {
         strcpy(reversed, args);

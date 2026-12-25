@@ -35,6 +35,7 @@
 #include <math.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/stat.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
@@ -667,6 +668,45 @@ static void hostnet_trap(unsigned long slot)
 #define FAKE_CMDNAME    0x00F30500UL    /* BSTR command name */
 #define FAKE_ARGS       0x00F30600UL    /* "args\\n" for run */
 static FILE    *dos_fh[DOS_FILES];
+/* Locks are small numbers naming a host path; 0 is no lock. */
+#define DOS_LOCKS       64
+static char    *dos_lock[DOS_LOCKS];
+
+static long lock_new(const char *path)
+{
+    long            i;
+
+    for (i = 1; i < DOS_LOCKS && dos_lock[i] != NULL; i++)
+        ;
+    if (i >= DOS_LOCKS)
+        return 0;
+    dos_lock[i] = strdup(path);
+    return i;
+}
+
+/* FileInfoBlock fields: type 4, name 8 (108 bytes), protection 116,
+ * entry type 120, size 124, blocks 128, date 132. */
+static void fib_fill(unsigned long fib, const char *path, struct stat *st)
+{
+    const char     *base = strrchr(path, '/');
+    unsigned long   i;
+    long            t = (long) st->st_mtime - 252460800L;
+    long            type = S_ISDIR(st->st_mode) ? 2 : -3;
+
+    base = base != NULL && base[1] ? base + 1 : path;
+    for (i = 0; i < 260; i++)
+        m68k_write_memory_8((unsigned int) (fib + i), 0);
+    m68k_write_memory_32((unsigned int) fib, (unsigned int) type);
+    m68k_write_memory_32((unsigned int) fib + 4, (unsigned int) type);
+    for (i = 0; base[i] && i < 107; i++)
+        m68k_write_memory_8((unsigned int) (fib + 8 + i), (unsigned char) base[i]);
+    m68k_write_memory_32((unsigned int) fib + 120, (unsigned int) type);
+    m68k_write_memory_32((unsigned int) fib + 124, (unsigned int) st->st_size);
+    m68k_write_memory_32((unsigned int) fib + 128, (unsigned int) ((st->st_size + 511) / 512));
+    m68k_write_memory_32((unsigned int) fib + 132, (unsigned int) (t / 86400));
+    m68k_write_memory_32((unsigned int) fib + 136, (unsigned int) (t % 86400 / 60));
+    m68k_write_memory_32((unsigned int) fib + 140, (unsigned int) (t % 60 * 50));
+}
 static long     dos_ioerr;
 
 static void read_cstr(unsigned long a, char *buf, unsigned long n)
@@ -812,6 +852,51 @@ static void dos_trap(unsigned long slot)
     case 216:                                   /* IsInteractive(fh) */
         r = 0;
         break;
+    case 84:                                    /* Lock(name, mode) */
+        {
+            struct stat     st;
+
+            read_cstr(d1, name, sizeof name);
+            if (name[0] == 0)
+                strcpy(name, ".");
+            if (stat(name, &st) != 0 || (r = lock_new(name)) == 0) {
+                dos_ioerr = 205;
+                r = 0;
+            }
+        }
+        break;
+    case 90:                                    /* UnLock(lock) */
+        if (d1 > 0 && d1 < DOS_LOCKS && dos_lock[d1] != NULL) {
+            free(dos_lock[d1]);
+            dos_lock[d1] = NULL;
+        }
+        break;
+    case 96:                                    /* DupLock(lock) */
+        r = lock_new(d1 > 0 && d1 < DOS_LOCKS && dos_lock[d1] != NULL
+                     ? dos_lock[d1] : ".");
+        break;
+    case 102:                                   /* Examine(lock, fib) */
+        {
+            struct stat     st;
+            const char     *path = d1 > 0 && d1 < DOS_LOCKS && dos_lock[d1] != NULL
+                                   ? dos_lock[d1] : ".";
+
+            if (stat(path, &st) != 0) {
+                dos_ioerr = 205;
+                r = 0;
+                break;
+            }
+            fib_fill(d2, path, &st);
+            r = -1;
+        }
+        break;
+    case 108:                                   /* ExNext(lock, fib): empty */
+        dos_ioerr = 232;                        /* ERROR_NO_MORE_ENTRIES */
+        r = 0;
+        break;
+    case 126:                                   /* CurrentDir(lock) */
+        r = 0;
+        break;
     case 906:                                   /* GetVar(name, buf, size, flags) */
         {
             const char     *v;
@@ -849,6 +934,11 @@ static void fake_process_init(void)
     m68k_write_memory_32(FAKE_PROC + 156, 1);                  /* pr_CIS */
     m68k_write_memory_32(FAKE_PROC + 160, 2);                  /* pr_COS */
     m68k_write_memory_32(FAKE_PROC + 224, 3);                  /* pr_CES */
+    /* tc_SPLower / tc_SPUpper: the 64 KB below STACK_TOP that loading
+     * leaves free (StackSwap exchanges them) */
+    m68k_write_memory_32(FAKE_PROC + 58, STACK_TOP - 0x10000UL);
+    m68k_write_memory_32(FAKE_PROC + 62, STACK_TOP);
+    m68k_write_memory_32(FAKE_LIB(LIB_EXEC) + 276, FAKE_PROC); /* ThisTask */
     m68k_write_memory_32(FAKE_CLI + 16, FAKE_CMDNAME >> 2);    /* cli_CommandName */
     m68k_write_memory_8(FAKE_CMDNAME, (unsigned int) strlen(cmd));
     for (i = 0; cmd[i]; i++)
@@ -894,6 +984,27 @@ static void lib_trap(unsigned long l, unsigned long slot)
         }
         else if (slot == 294 / 6)               /* FindTask(a1) */
             m68k_set_reg(M68K_REG_D0, FAKE_PROC);
+        else if (slot == 732 / 6) {             /* StackSwap(a0) */
+            /* struct StackSwapStruct: stk_Lower, stk_Upper, stk_Pointer.
+             * The caller goes on at stk_Pointer; the old bounds and the
+             * stack pointer it would have had go into the structure. */
+            unsigned long sss = m68k_get_reg(NULL, M68K_REG_A0);
+            unsigned long sp = m68k_get_reg(NULL, M68K_REG_A7);
+            unsigned long ret = m68k_read_memory_32((unsigned int) sp);
+            unsigned long lo = m68k_read_memory_32((unsigned int) sss);
+            unsigned long hi = m68k_read_memory_32((unsigned int) (sss + 4));
+            unsigned long np = m68k_read_memory_32((unsigned int) (sss + 8));
+
+            m68k_write_memory_32((unsigned int) sss,
+                                 m68k_read_memory_32(FAKE_PROC + 58));
+            m68k_write_memory_32((unsigned int) (sss + 4),
+                                 m68k_read_memory_32(FAKE_PROC + 62));
+            m68k_write_memory_32((unsigned int) (sss + 8), sp + 4);
+            m68k_write_memory_32(FAKE_PROC + 58, lo);
+            m68k_write_memory_32(FAKE_PROC + 62, hi);
+            m68k_write_memory_32((unsigned int) (np - 4), ret);
+            m68k_set_reg(M68K_REG_A7, np - 4);
+        }
         else if (slot == 306 / 6)               /* SetSignal(d0,d1): none */
             m68k_set_reg(M68K_REG_D0, 0);
         else if (slot == 132 / 6 || slot == 138 / 6) /* Forbid/Permit */
@@ -1006,6 +1117,7 @@ static int pc_trace;
 static unsigned long pc_ring[PC_RING];
 static unsigned pc_ring_n;
 static unsigned long pc_last;
+static void print_pc_trace(void);
 
 void m68krun_instr_hook(unsigned int pc)
 {
@@ -1483,18 +1595,7 @@ static void do_call(char **tok, int ntok)
                (unsigned) ((stop_pc - EXC_BASE) / 2),
                m68k_read_memory_32(m68k_get_reg(NULL, M68K_REG_A7) + 2),
                cycles);
-        if (pc_trace) {
-            unsigned        k;
-            struct sym     *ps;
-
-            for (k = pc_ring_n > PC_RING ? pc_ring_n - PC_RING : 0; k < pc_ring_n; k++) {
-                unsigned long a = pc_ring[k % PC_RING];
-
-                ps = sym_for(a);
-                fprintf(stderr, "  trace %08lx %s+%lu\n", a,
-                        ps ? ps->name : "?", ps ? a - ps->value : 0UL);
-            }
-        }
+        print_pc_trace();
         return;
     }
     clobbered = 0;
@@ -1551,7 +1652,8 @@ static void do_run(char **tok, int ntok)
     else if (stop_reason == 2)
         printf("exception %u pc=%08x cycles=%ld\n",
                (unsigned) ((stop_pc - EXC_BASE) / 2),
-               m68k_read_memory_32(m68k_get_reg(NULL, M68K_REG_A7) + 2), cycles);
+               m68k_read_memory_32(m68k_get_reg(NULL, M68K_REG_A7) + 2), cycles),
+        fflush(stdout), print_pc_trace();
     else
         printf("exit rc=%d cycles=%ld sp=%s heap=%lu\n",
                (int) m68k_get_reg(NULL, M68K_REG_D0), cycles,
@@ -1823,4 +1925,21 @@ static void profile_report(void)
                s ? top[k] - s->value : 0UL);
     }
     memset(prof, 0, MEM_SIZE / 2 * sizeof(unsigned int));
+}
+
+/* -T: the last control transfers before an exception, oldest first. */
+static void print_pc_trace(void)
+{
+    unsigned        k;
+    struct sym     *ps;
+
+    if (!pc_trace)
+        return;
+    for (k = pc_ring_n > PC_RING ? pc_ring_n - PC_RING : 0; k < pc_ring_n; k++) {
+        unsigned long a = pc_ring[k % PC_RING];
+
+        ps = sym_for(a);
+        fprintf(stderr, "  trace %08lx %s+%lu\n", a,
+                ps ? ps->name : "?", ps ? a - ps->value : 0UL);
+    }
 }

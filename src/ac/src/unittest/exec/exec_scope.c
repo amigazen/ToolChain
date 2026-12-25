@@ -244,3 +244,129 @@ long t_assign_cmpw(long x, long y)
     r = r * 3 + ((ss = (short) ((y & ~0xFFFFL) | 0x8000)) == -32768);
     return r * 3 + uc + sc + (ss == -32768);
 }
+
+/*
+ * Frame slots shared between blocks and statements: sibling blocks reuse
+ * the same space, and frame temporaries (struct results of calls) are
+ * given back after each statement.  Every test keeps a value of an
+ * enclosing block live across inner blocks that reuse space, so a slot
+ * handed out twice shows as a wrong result.
+ */
+struct slot4 {
+    long            a, b, c, d;
+};
+
+static struct slot4
+slot_mk(long x)
+{
+    struct slot4    s;
+
+    s.a = x;
+    s.b = x * 3;
+    s.c = x + 7;
+    s.d = -x;
+    return s;
+}
+
+static long
+slot_sum(struct slot4 s)
+{
+    return s.a + s.b * 2 + s.c * 5 + s.d * 11;
+}
+
+static long
+slot_arr(long *p, int n)
+{
+    long            r = 0;
+    int             i;
+
+    for (i = 0; i < n; i++)
+        r = r * 3 + p[i];
+    return r;
+}
+
+/* sibling blocks, nested blocks, outer values live across them */
+long t_slot_blocks(long x, long y)
+{
+    long            outer = x * 5 + y;
+    long            r = 0;
+
+    {
+        long            a[4];
+
+        a[0] = x; a[1] = y; a[2] = x + y; a[3] = outer;
+        r += slot_arr(a, 4);
+    }
+    {
+        long            b[6];
+        long            keep = y * 7;
+
+        b[0] = y; b[1] = x; b[2] = 1; b[3] = 2; b[4] = 3; b[5] = keep;
+        {
+            long            c[2];
+
+            c[0] = keep;
+            c[1] = outer;
+            r += slot_arr(c, 2);
+        }
+        r += slot_arr(b, 6) + keep;
+    }
+    return r + outer;
+}
+
+/* struct results of calls in successive statements and in one expression */
+long t_slot_sret(long x, long y)
+{
+    struct slot4    keep;
+    long            r;
+
+    keep = slot_mk(x);
+    r = slot_sum(slot_mk(y));
+    r += slot_sum(slot_mk(x + 1)) + slot_sum(slot_mk(y - 1));
+    r += slot_sum(keep);
+    {
+        struct slot4    t = slot_mk(y * 2);
+
+        r += slot_sum(t) + slot_sum(slot_mk(t.a + keep.b));
+    }
+    return r + keep.a + keep.d;
+}
+
+/* blocks in switch cases and loops, a compound literal in a block */
+long t_slot_switch(long x, long y)
+{
+    long            r = 0;
+    int             i;
+
+    for (i = 0; i < 4; i++) {
+        switch ((int) ((x + i) & 3)) {
+        case 0: {
+            struct slot4    a = slot_mk(y + i);
+
+            r += slot_sum(a);
+            break;
+        }
+        case 1: {
+            long            b[3];
+
+            b[0] = i; b[1] = y; b[2] = x;
+            r += slot_arr(b, 3);
+            break;
+        }
+        case 2: {
+            long           *p = (long[]){ x, y, (long) i };
+
+            r += slot_arr(p, 3);
+            break;
+        }
+        default: {
+            struct slot4    d = slot_mk(i);
+            struct slot4    e = slot_mk(y);
+
+            r += slot_sum(d) - slot_sum(e);
+            break;
+        }
+        }
+    }
+    return r;
+}

@@ -1403,6 +1403,23 @@ param_fn_pointer(tp)
     return p;
 }
 
+/*
+ * A local that takes its space from the shared area (lc_agg): a struct,
+ * union or array of known size.  Those are never register variables, so
+ * two of them in sibling blocks may share frame space without changing
+ * what the optimizer sees.
+ */
+static int
+auto_shares(tp)
+    TYP            *tp;
+{
+    if (tp == NULL || type_size(tp) <= 0)
+        return 0;
+    if (tp->type == bt_struct || tp->type == bt_union)
+        return 1;
+    return tp->type == bt_pointer && tp->val_flag != 0;
+}
+
 /* frame bytes of a local array of 2+ bytes (rounded even), else 0 */
 static int
 auto_array_size(al, tp)
@@ -1505,7 +1522,7 @@ declare(table, al, ilc, ztype, ral)
 {
     SYM            *sp, *sp1;
     TYP            *dhead, *tp2;
-    int             nbytes = 0, num;
+    int             nbytes = 0, num, agg = 0;
     int             save_cc_spec, cc_spec, pre_qual;
 
     pre_qual = decl_pre_qual;
@@ -1751,8 +1768,10 @@ declare(table, al, ilc, ztype, ral)
              * drifted, and A68k rejected move.l to odd _optarg.
              */
             /* stay below compound literals already placed in the frame */
+            agg = al == sc_auto && ral != sc_member && ral != sc_parameter
+                && !Options.Debug && auto_shares(head);
             if (al == sc_auto && ral != sc_member && ral != sc_parameter
-                && ilc + nbytes < lc_complit)
+                && !agg && ilc + nbytes < lc_complit)
                 nbytes = lc_complit - ilc;
             if (safe_lmod(ilc + nbytes, num) != 0) {
                 while (safe_lmod(ilc + nbytes, num) != 0)
@@ -1777,6 +1796,17 @@ declare(table, al, ilc, ztype, ral)
                 sp->value.i = (long) ilc;
             else if (al != sc_auto)
                 sp->value.i = (long) ilc + (long) nbytes;
+            else if (agg) {
+                /* shared area: provisional offset, see AC_AGG_BIAS */
+                int asz = auto_array_size(al, head) > 0
+                    ? auto_array_size(al, head) : type_size(head);
+
+                lc_agg = (lc_agg + 3) & ~3;
+                sp->value.i = -AC_AGG_BIAS - (long) lc_agg - (long) asz;
+                lc_agg += (asz + 3) & ~3;
+                if (lc_agg > lc_agg_max)
+                    lc_agg_max = lc_agg;
+            }
             else
                 /* Full 32-bit frame offset; ICON16L truncated past +/-32K. */
                 sp->value.i = -(long) ilc - (long) nbytes
@@ -1799,7 +1829,7 @@ declare(table, al, ilc, ztype, ral)
                         nbytes = imax(nbytes, tsz);
                 }
             }
-            else if (al != sc_external) {
+            else if (al != sc_external && !agg) {
                 int tsz;
 
                 tsz = type_size(head);

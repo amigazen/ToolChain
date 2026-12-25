@@ -3310,6 +3310,62 @@ float_params(fn)
     }
 }
 
+/*
+ * Move the shared area of local structs, unions and arrays (AC_AGG_BIAS
+ * offsets, see declare()) to just below the scalars, base bytes from
+ * the frame pointer.  Every frame address in the function is an
+ * en_autocon in its statements; a node reached twice is left alone the
+ * second time, since its offset no longer carries the bias.
+ */
+static void
+agg_rebase_expr(node, base)
+    struct enode   *node;
+    long            base;
+{
+    while (node != NULL) {
+        switch (node->nodetype) {
+        case en_autocon:
+            if (node->v.i <= -AC_AGG_BIAS / 2)
+                node->v.i += AC_AGG_BIAS - base;
+            return;
+        case en_icon:
+        case en_labcon:
+        case en_tempref:
+        case en_nacon:
+        case en_fcon:
+            return;
+        default:
+            agg_rebase_expr(node->v.p[0], base);
+            node = node->v.p[1];
+            break;
+        }
+    }
+}
+
+static void
+agg_rebase_stmt(stmt, base)
+    struct snode   *stmt;
+    long            base;
+{
+    for (; stmt != NULL; stmt = stmt->next) {
+        if (stmt->stype == st_asm || stmt->stype == st_comment
+            || stmt->stype == st_stabs || stmt->stype == st_stabn)
+            continue;
+        agg_rebase_expr(stmt->exp, base);
+        if (stmt->stype == st_for) {
+            agg_rebase_expr((struct enode *) stmt->label, base);
+            agg_rebase_stmt(stmt->s1, base);
+            agg_rebase_expr((struct enode *) stmt->s2, base);
+        }
+        else if (stmt->stype == st_case)
+            agg_rebase_stmt(stmt->s1, base);
+        else {
+            agg_rebase_stmt(stmt->s1, base);
+            agg_rebase_stmt(stmt->s2, base);
+        }
+    }
+}
+
 void
 block(sp)
     SYM            *sp;
@@ -3319,6 +3375,7 @@ block(sp)
     needpunc(begin);
 
     lc_complit = 0;
+    lc_agg = lc_agg_max = 0;
     float_params(sp);
     dodecl(sc_auto);
     lc2_auto = lc_base = lc_auto;
@@ -3333,6 +3390,16 @@ block(sp)
 
     if (lc2_auto > lc_auto)
         lc_auto = lc2_auto;
+    if (lc_complit > lc_auto)
+        lc_auto = lc_complit;
+
+    /* the shared area goes below the scalars */
+    if (lc_agg_max > 0) {
+        lc_auto = (lc_auto + 3) & ~3;
+        agg_rebase_stmt(stmt, (long) lc_auto);
+        lc_auto += lc_agg_max;
+    }
+    lc_agg = lc_agg_max = 0;
 
     if (!fatal && Options.Optimize) {
         inline_expand(stmt);

@@ -31,7 +31,24 @@ static const char *const msg[] = {
     "Disk full",                        /* ENOSPC */
     "Disk write-protected",             /* EROFS */
     "Not a directory",                  /* ENOTDIR */
-    "Is a directory"                    /* EISDIR */
+    "Is a directory",                   /* EISDIR */
+    "Broken pipe",                      /* EPIPE */
+    "Illegal seek",                     /* ESPIPE */
+    "Cross-device link",                /* EXDEV */
+    "Directory not empty",              /* ENOTEMPTY */
+    "File name too long",               /* ENAMETOOLONG */
+    "No child processes",               /* ECHILD */
+    "Argument list too long",           /* E2BIG */
+    "No such device or address",        /* ENXIO */
+    "No such device",                   /* ENODEV */
+    "Bad address",                      /* EFAULT */
+    "File too large",                   /* EFBIG */
+    "Too many open files in system",    /* ENFILE */
+    "Too many links",                   /* EMLINK */
+    "Not an executable",                /* ENOEXEC */
+    "File busy",                        /* ETXTBSY */
+    "Not supported",                    /* ENOTSUP */
+    "Cancelled"                         /* ECANCELED */
 };
 
 char *strerror(int e)

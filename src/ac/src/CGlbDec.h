@@ -123,6 +123,17 @@ extern int  lc_static;
 extern int  lc_base;
 extern int  lc_auto;
 extern int  lc2_auto;
+/*
+ * Local structs, unions and arrays get frame space from lc_agg, which a
+ * block gives back at its end so that sibling blocks share the space.
+ * Their offsets are provisional, -(AC_AGG_BIAS + offset + size), until
+ * block() (Func.c) moves the whole area below the scalars.  Scalars keep
+ * a slot of their own: the register allocator and loop-invariant code
+ * motion tell variables apart by their frame offset.
+ */
+#define AC_AGG_BIAS 0x10000000L
+extern int  lc_agg;
+extern int  lc_agg_max;
 extern int  nest_level;
 extern int  maxparmsize;
 
