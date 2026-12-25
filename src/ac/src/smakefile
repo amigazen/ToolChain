@@ -3,6 +3,8 @@
 # Run from THIS directory (github/TCC/src/ac/src):
 #
 #   smake -f smakefile all
+#   smake -f smakefile install     (then copy everything to AC:)
+#   smake -f smakefile dist
 #   smake -f smakefile clean
 #
 # SAS/C assembler-only dump (for comparing codegen vs AC bootstrap):
@@ -34,19 +36,11 @@
 #DEBUGL	= -g
 #DEBUGL	=
 
-# In its default rule, the version of Make included with PDC assumes 'ccx'
-# as the name of the compiler front-end.  This must be changed when compiling
-# with manx:
-
 CC	= sc
 
 CFLAGS	= $(DEBUG) 
 #LIBS	= lib:amiga.lib sc:lib/sc.lib sc:lib/scm.lib  //bin/lib/math.lib 
 LIBS	= sc:lib/sc.lib sc:lib/scm.lib lib:amiga.lib 
-
-
-#CFLAGS	= +l $(DEBUG) -Imanx_include +I +fi +x5
-#LIBS	= -lma32 -lc32
 
 
 OBJS=	Analyze.o Expr.o Init.o Optimize.o Register.o Func.o Force.o \
@@ -55,9 +49,6 @@ OBJS=	Analyze.o Expr.o Init.o Optimize.o Register.o Func.o Force.o \
 		Precomp.o Preproc.o Pptoken.o Decl.o Getsym.o Symbol.o Builtins.o \
 		RegArgs.o ErrRexx.o Link.o
 OBJSS=  Cglbdef.o
-
-# The following files, along with 'config.h' are required in order to use Manx
-# to build PDC.  Manx is missing these library functions:
 
 LIBF	= Getopt.o
 
@@ -76,6 +67,14 @@ OUTDIR_SASC = bootstrap/sasc
 SASCFLAGS   = $(DEBUG) OPTIMIZE
 
 all:	ac
+
+# Copy AC, A68k, ALink, the libraries and the headers to AC: (install) or to
+# ../build/dist/AC (dist).  The rules are in Makefile, for GNU make.
+install:	ac
+	make -f Makefile install
+
+dist:	ac
+	make -f Makefile dist
 
 ac:	$(OBJS) $(LIBF) $(OBJSS)
 	slink $(DEBUGL) TO ac FROM sc:lib/c.o $(OBJS) $(OBJSS) $(LIBF) LIB $(LIBS)

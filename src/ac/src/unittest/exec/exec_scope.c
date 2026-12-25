@@ -370,3 +370,53 @@ long t_slot_switch(long x, long y)
     }
     return r;
 }
+
+/*
+ * A value returned as char or short is converted to that type: the caller
+ * uses all of D0.  QuickJS's bswap16() gave back 0x00030003 for 0x0300 and
+ * the loop it counted for ran over all of memory.
+ */
+typedef unsigned short rn_u16;
+typedef unsigned char rn_u8;
+
+static rn_u16   rn_g;
+
+static rn_u16 rn_swap(rn_u16 x) { return (x >> 8) | (x << 8); }
+static short rn_s16(long x) { return x + 1; }
+static rn_u8 rn_u8f(long x) { return x * 3; }
+static signed char rn_s8(rn_u8 x) { return x << 1; }
+static rn_u16 rn_neg(short x) { return x; }
+static rn_u16 rn_asg(long x) { return rn_g = x; }
+static rn_u16 rn_cond(long x, long y) { return x > y ? x : y; }
+static short rn_fp(double d) { return d; }
+
+rn_u16 rn_xswap(rn_u16 x) { return (x >> 8) | (x << 8); }
+short rn_xs16(long x) { return x * 5; }
+rn_u8 rn_xu8(long x) { return ~x; }
+signed char rn_xs8(long x) { return x - 7; }
+
+long t_ret_narrow(long x, long y)
+{
+    long            r;
+
+    r = rn_swap((rn_u16) x);
+    r = r * 3 + rn_s16(x);
+    r = r * 3 + rn_u8f(y);
+    r = r * 3 + rn_s8((rn_u8) x);
+    r = r * 3 + rn_neg((short) y);
+    r = r * 3 + rn_asg(x);
+    r = r * 3 + rn_cond(x, y);
+    r = r * 3 + rn_fp((double) (short) x);
+    return r;
+}
+
+long t_ret_narrowx(long x, long y)
+{
+    long            r;
+
+    r = rn_xswap((rn_u16) x);
+    r = r * 3 + rn_xs16(y);
+    r = r * 3 + rn_xu8(x);
+    r = r * 3 + rn_xs8(y);
+    return r;
+}

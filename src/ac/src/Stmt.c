@@ -896,12 +896,15 @@ retstmt()
         tp = NULL;
     }
 
-    /* to _Bool, and 64 bits to char or short */
+    /*
+     * To _Bool, char or short: the caller uses all of D0, so the value is
+     * converted here ("unsigned short f(x) { return x << 8; }" gave back
+     * the int).  A value that already fits costs nothing (cast_narrow).
+     */
     if (tp != NULL && tp->type != ftype
-        && (ftype == bt_bool
-            || ((tp->type == bt_longlong || tp->type == bt_ulonglong)
-                && (ftype == bt_char || ftype == bt_uchar
-                    || ftype == bt_short || ftype == bt_ushort)))) {
+        && tp->type != bt_float && tp->type != bt_double
+        && (ftype == bt_bool || ftype == bt_char || ftype == bt_uchar
+            || ftype == bt_short || ftype == bt_ushort)) {
         asforcefit(NULL, lastfunc->tp->btp, &(snp->exp), tp);
         tp = NULL;
     }

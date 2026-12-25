@@ -142,15 +142,15 @@ The link line is `ALink FROM AC:lib/c.o (or cc.o) objects TO program LIB user-li
 
 ### Installing on the Amiga
 
-`make dist` (on the host) builds the distribution in `build/dist/AC`:
+`make dist` builds the distribution in `build/dist/AC`, and `make install` puts it in `AC:`. Both work on the host (from this directory) and on the Amiga (from `src/`, see [Building AC](#on-the-amiga)):
 
 | Directory | Contents |
 |---|---|
 | `AC:C/` | `AC`, `A68k`, `ALink` |
-| `AC:lib/` | `c.o`, `ac.lib`, `cc.o`, `cclib.lib` |
+| `AC:lib/` | `c.o`, `ac.lib`, `ac_ieee.lib`, `cc.o`, `cclib.lib`, `ma.lib` |
 | `AC:Include/` | the standard C headers, and cclib.library's own headers (`proto/`, `clib/`, `pragmas/`, `libraries/`, POSIX headers) |
 
-Copy it to the Amiga. `AC:` is the only assign. In `S:SDK-Startup` (ToolKit's AC section) or `S:User-Startup`:
+If you built it with `make dist`, copy it to the Amiga. `AC:` is the only assign. In `S:SDK-Startup` (ToolKit's AC section) or `S:User-Startup`:
 
 ```
 Assign >NIL: AC: Dev:AC
@@ -180,6 +180,7 @@ make test-exec      # run generated code on a 68000 and 68020 emulator
 make selfhost       # AC compiles itself; the output is checked
 make test-aclib     # ac.lib programs on m68krun, compared with the host libc
 make dist           # build/dist/AC: AC:C, AC:lib, AC:Include for the Amiga
+make install INSTALLDIR=/path/AC/   # make dist, then copy it there
 make test-link      # AC LINK end to end, both runtimes
 make test-malib     # <math.h> accuracy (ma.lib + ac_ieee.lib) against Python
 ```
@@ -189,7 +190,8 @@ make test-malib     # <math.h> accuracy (ma.lib + ac_ieee.lib) against Python
 From `src/`:
 1. Build `ac` with SAS/C: `smake -f smakefile all`.
 2. Build the runtime: `make cclib-crt`. AC itself runs on cclib.library and is compiled with `-cclib`.
-3. Self-host with GNU make:
+3. Install: `smake -f smakefile install` (or `make install`) builds the libraries and copies everything to `AC:`. For another place, use `make install AC_DEST=Work:AC/`. `ma.lib` is built on the host and is copied when `build/malib/ma.lib` exists.
+4. Self-host with GNU make:
    - `make selfhost-ac` (`ac` -> `ac-self`).
    - `make selfhost-self` (`ac-self` -> `ac-self2`).
 

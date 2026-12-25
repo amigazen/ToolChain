@@ -1383,7 +1383,36 @@ def _slot_switch(x, y):
     return r
 
 
+def _rn(vals):
+    r = 0
+    for v in vals:
+        r = r * 3 + v
+    return s32(r)
+
+
+def _rn_sx(v, n):
+    h = 1 << (n - 1)
+    return ((v & (2 * h - 1)) ^ h) - h
+
+
+def _rn_swap(x):
+    return ((x >> 8) & 0xFF) | ((x << 8) & 0xFF00)
+
+
+def _ret_narrow(x, y):
+    """exec_scope.c t_ret_narrow: static (inlined) char/short returns."""
+    return _rn([_rn_swap(x), _rn_sx(x + 1, 16), (y * 3) & 0xFF, _rn_sx(x << 1, 8),
+                y & 0xFFFF, x & 0xFFFF, max(x, y) & 0xFFFF, _rn_sx(x, 16)])
+
+
+def _ret_narrowx(x, y):
+    """exec_scope.c t_ret_narrowx: the same through extern functions."""
+    return _rn([_rn_swap(x), _rn_sx(y * 5, 16), ~x & 0xFF, _rn_sx(y - 7, 8)])
+
+
 TESTS['exec_scope.c'] = {
+    't_ret_narrow': (['i', 'i'], 'i', _ret_narrow),
+    't_ret_narrowx': (['i', 'i'], 'i', _ret_narrowx),
     't_assign_cmp': (['i', 'i'], 'i', _assign_cmp),
     't_assign_cmpw': (['i', 'i'], 'i',
                       lambda x, y: s32((((1 * 3 + 1) * 3 + int(x & 0xFF == 200)) * 3 + 1) * 3

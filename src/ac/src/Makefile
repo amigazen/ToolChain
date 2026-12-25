@@ -3,6 +3,7 @@
 # Run from THIS directory (github/TCC/src/ac/src):
 #
 #   smake -f smakefile all     build bootstrap ./ac with SAS/C
+#   make install               build the libraries and copy all to AC:
 #
 # Gen-1 (SAS/C ac compiles sources -- use until ac-self codegen is trusted):
 #
@@ -163,7 +164,7 @@ CSOURCES = \
 	Symbol.c \
 	feof.c
 
-# Object link order from MakeWith.PDC plus GetOpt.o (smakefile LIBF).
+# Object link order.
 LINKMODULES = \
 	Analyze \
 	Expr \
@@ -220,6 +221,7 @@ LINKLOG_SELF   = $(OUTDIR_SELF)/link.log
 	report report-ac report-self \
 	hello-dos \
 	install-cc \
+	install dist dist-libs dist-copy clean-dist \
 	demo demo-ac demo-self demo-self2 \
 	demo-run-ac demo-run-self demo-run-self2 \
 	demo-cli demo-cli-ac demo-cli-self demo-cli-self2 demo-cli-body \
@@ -261,6 +263,10 @@ help:
 	@echo "    make hello-dos           build $(HELLO_BIN); log: $(HELLO_CLOG)"
 	@echo "    make install-cc          copy $(BIN_SELF) -> cc (gcc-style CLI)"
 	@echo "    Verbose: -a annotate asm, -l listing; -q quiet (no -v flag)"
+	@echo ""
+	@echo "  Install (needs ./ac from smake):"
+	@echo "    make install             build the libraries, copy all to $(AC_DEST)"
+	@echo "    make dist                the same, to $(DIST_DEST)"
 	@echo ""
 	@echo "  Unit tests (DejaGnu/GCC .sum via ac_tests; sources in unittest/):"
 	@echo "    make demo-self2          compile smokes + link ac_tests"
@@ -472,6 +478,145 @@ selfhost-ac: cclib-crt bootstrap-ac assemble-ac link-ac
 selfhost-self: bootstrap-self assemble-self link-self
 	@echo "--- $(BIN_SELF) linked with cclib CRT ---"
 	@echo "Verify offsets first: bootstrap/self/Cmain.s must use 12(A0) not (A0)"
+
+# --- AC: distribution (AC:C, AC:lib, AC:Include) ---
+#
+#   make install               build what is stale, then copy to AC:
+#   make install AC_DEST=Work:AC/     the same, somewhere else
+#   make dist                  the same, to ../build/dist/AC
+#
+# Neither is part of "all".  ./ac is the SAS/C build (smake -f smakefile);
+# A68k and ALink come from TCC/SDK/C.  ma.lib is built on the host (make
+# malib there) and is copied when it exists.  Objects go to $(DIST_OBJ).
+# Join takes short lists: an AmigaDOS command line is limited, so each
+# library is joined from parts.
+AC_DEST     = AC:
+DIST_DEST   = /build/dist/AC/
+DIST_OBJ    = bootstrap/dist
+MALIB       = /build/malib/ma.lib
+DISTFLAGS   = -q -Iinclude
+
+include cclibstubs/stubs.mk
+
+ACLIB_C = \
+	abort abs asctime assert ctype errno errnodos exit fileio fmisc \
+	fmtflt fopen fprintf fputs fread fscanf fseek getenv locale malloc \
+	mb qsort rand signal sprintf sscanf stack startup strcase strdup \
+	string strtod strtol strtoll time tmpfile vformat vscan
+ACLIB_S     = memfast setjmp
+DIST_CRT_S  = ac_ieeedb ac_ieeesb ac_ieeedt ac_ieeefd ac_string ac_lmath ac_llmath ac_cswitch
+DIST_CRT_C  = ac_ieeec ac_complex
+CCLIB_CRT_S = ac_lvos ac_fdopen ac_fdtopen
+
+DIST_CRT_O  = $(DIST_CRT_S:%=$(DIST_OBJ)/%.o) $(DIST_CRT_C:%=$(DIST_OBJ)/%.o)
+ACLIB_O     = $(ACLIB_C:%=$(DIST_OBJ)/a_%.o) $(ACLIB_S:%=$(DIST_OBJ)/a_%.o) \
+	$(DIST_CRT_O)
+CCLIB_O     = $(DIST_OBJ)/ac_crt.o $(CCLIB_CRT_S:%=$(DIST_OBJ)/%.o) \
+	$(CCLIB_STUBS:%=$(DIST_OBJ)/s_%.o) $(DIST_CRT_O)
+DIST_LIBS   = $(DIST_OBJ)/c.o $(DIST_OBJ)/ac.lib $(DIST_OBJ)/ac_ieee.lib \
+	$(DIST_OBJ)/cc.o $(DIST_OBJ)/cclib.lib
+
+# Old PDC headers in include/ that are not installed
+PDC_INC     = dbug.h functions.h regexp.h stab.h types.h varargs.h sys/stat.h sys/time.h sys/times.h
+
+install: dist-libs
+	$(MAKE) dist-copy DIST_DEST=$(AC_DEST)
+
+dist: dist-libs
+	-makedir /build
+	-makedir /build/dist
+	-makedir /build/dist/AC
+	$(MAKE) dist-copy
+
+dist-libs: ./ac $(DIST_LIBS)
+
+$(DIST_OBJ):
+	-makedir bootstrap
+	-makedir $(DIST_OBJ)
+
+$(ACLIB_C:%=$(DIST_OBJ)/a_%.o): $(DIST_OBJ)/a_%.o: aclib/%.c aclib/aclib.h ./ac | $(DIST_OBJ)
+	$(ACC) $(DISTFLAGS) -o $(DIST_OBJ)/a_$*.s aclib/$*.c
+	$(A68K) -q -o$@ $(DIST_OBJ)/a_$*.s
+
+$(ACLIB_S:%=$(DIST_OBJ)/a_%.o): $(DIST_OBJ)/a_%.o: aclib/%.s | $(DIST_OBJ)
+	$(A68K) -q -o$@ aclib/$*.s
+
+$(DIST_OBJ)/c.o: aclib/c.s | $(DIST_OBJ)
+	$(A68K) -q -o$@ aclib/c.s
+
+$(DIST_OBJ)/cc.o: $(CRT_DIR)/ac_start.s | $(DIST_OBJ)
+	$(A68K) -q -o$@ $(CRT_DIR)/ac_start.s
+
+$(DIST_CRT_C:%=$(DIST_OBJ)/%.o) $(DIST_OBJ)/ac_crt.o: $(DIST_OBJ)/%.o: $(CRT_DIR)/%.c ./ac | $(DIST_OBJ)
+	$(ACC) $(DISTFLAGS) -o $(DIST_OBJ)/$*.s $(CRT_DIR)/$*.c
+	$(A68K) -q -o$@ $(DIST_OBJ)/$*.s
+
+$(DIST_CRT_S:%=$(DIST_OBJ)/%.o) $(CCLIB_CRT_S:%=$(DIST_OBJ)/%.o): $(DIST_OBJ)/%.o: $(CRT_DIR)/%.s | $(DIST_OBJ)
+	$(A68K) -q -o$@ $(CRT_DIR)/$*.s
+
+$(CCLIB_STUBS:%=$(DIST_OBJ)/s_%.o): $(DIST_OBJ)/s_%.o: cclibstubs/%.s | $(DIST_OBJ)
+	$(A68K) -q -o$@ cclibstubs/$*.s
+
+$(DIST_OBJ)/ac_ieee.lib: $(DIST_CRT_O)
+	join $(filter-out %/ac_lmath.o %/ac_llmath.o,$(DIST_CRT_O)) as $@
+
+$(DIST_OBJ)/ac.lib: $(ACLIB_O)
+	join $(wordlist 1,8,$(ACLIB_O)) as $(DIST_OBJ)/ac.p0
+	join $(wordlist 9,16,$(ACLIB_O)) as $(DIST_OBJ)/ac.p1
+	join $(wordlist 17,24,$(ACLIB_O)) as $(DIST_OBJ)/ac.p2
+	join $(wordlist 25,32,$(ACLIB_O)) as $(DIST_OBJ)/ac.p3
+	join $(wordlist 33,40,$(ACLIB_O)) as $(DIST_OBJ)/ac.p4
+	join $(wordlist 41,48,$(ACLIB_O)) as $(DIST_OBJ)/ac.p5
+	join $(wordlist 49,9999,$(ACLIB_O)) as $(DIST_OBJ)/ac.p6
+	join $(DIST_OBJ)/ac.p0 $(DIST_OBJ)/ac.p1 $(DIST_OBJ)/ac.p2 $(DIST_OBJ)/ac.p3 $(DIST_OBJ)/ac.p4 $(DIST_OBJ)/ac.p5 $(DIST_OBJ)/ac.p6 as $@
+	-delete $(DIST_OBJ)/ac.p#? QUIET
+
+$(DIST_OBJ)/cclib.lib: $(CCLIB_O)
+	join $(wordlist 1,14,$(CCLIB_O)) as $(DIST_OBJ)/cc.p0
+	join $(wordlist 15,28,$(CCLIB_O)) as $(DIST_OBJ)/cc.p1
+	join $(wordlist 29,42,$(CCLIB_O)) as $(DIST_OBJ)/cc.p2
+	join $(wordlist 43,56,$(CCLIB_O)) as $(DIST_OBJ)/cc.p3
+	join $(wordlist 57,70,$(CCLIB_O)) as $(DIST_OBJ)/cc.p4
+	join $(wordlist 71,84,$(CCLIB_O)) as $(DIST_OBJ)/cc.p5
+	join $(wordlist 85,98,$(CCLIB_O)) as $(DIST_OBJ)/cc.p6
+	join $(wordlist 99,112,$(CCLIB_O)) as $(DIST_OBJ)/cc.p7
+	join $(wordlist 113,126,$(CCLIB_O)) as $(DIST_OBJ)/cc.p8
+	join $(wordlist 127,140,$(CCLIB_O)) as $(DIST_OBJ)/cc.p9
+	join $(wordlist 141,154,$(CCLIB_O)) as $(DIST_OBJ)/cc.p10
+	join $(wordlist 155,168,$(CCLIB_O)) as $(DIST_OBJ)/cc.p11
+	join $(wordlist 169,182,$(CCLIB_O)) as $(DIST_OBJ)/cc.p12
+	join $(wordlist 183,196,$(CCLIB_O)) as $(DIST_OBJ)/cc.p13
+	join $(wordlist 197,210,$(CCLIB_O)) as $(DIST_OBJ)/cc.p14
+	join $(wordlist 211,9999,$(CCLIB_O)) as $(DIST_OBJ)/cc.p15
+	join $(DIST_OBJ)/cc.p0 $(DIST_OBJ)/cc.p1 $(DIST_OBJ)/cc.p2 $(DIST_OBJ)/cc.p3 $(DIST_OBJ)/cc.p4 $(DIST_OBJ)/cc.p5 $(DIST_OBJ)/cc.p6 $(DIST_OBJ)/cc.p7 $(DIST_OBJ)/cc.p8 $(DIST_OBJ)/cc.p9 $(DIST_OBJ)/cc.p10 $(DIST_OBJ)/cc.p11 $(DIST_OBJ)/cc.p12 $(DIST_OBJ)/cc.p13 $(DIST_OBJ)/cc.p14 $(DIST_OBJ)/cc.p15 as $@
+	-delete $(DIST_OBJ)/cc.p#? QUIET
+
+# cclib's headers first, AC's over them, then the few where cclib's stay.
+# No $(foreach) here: the Amiga make runs its lines as one script, where a
+# leading "-" is not understood and the first failure ends the rest.
+dist-copy:
+	-makedir $(DIST_DEST)C
+	-makedir $(DIST_DEST)lib
+	-makedir $(DIST_DEST)Include
+	copy ac $(DIST_DEST)C/AC CLONE
+	copy $(SDKC)/A68k $(DIST_DEST)C/A68k CLONE
+	copy $(SDKC)/ALink $(DIST_DEST)C/ALink CLONE
+	copy $(DIST_OBJ)/c.o $(DIST_DEST)lib/c.o CLONE
+	copy $(DIST_OBJ)/cc.o $(DIST_DEST)lib/cc.o CLONE
+	copy $(DIST_OBJ)/ac.lib $(DIST_DEST)lib/ac.lib CLONE
+	copy $(DIST_OBJ)/ac_ieee.lib $(DIST_DEST)lib/ac_ieee.lib CLONE
+	copy $(DIST_OBJ)/cclib.lib $(DIST_DEST)lib/cclib.lib CLONE
+	-copy $(MALIB) $(DIST_DEST)lib/ma.lib CLONE
+	copy $(CCLIB_ROOT)/SDK/Include_H $(DIST_DEST)Include ALL CLONE QUIET
+	-delete $(DIST_DEST)Include/private ALL QUIET
+	copy include $(DIST_DEST)Include ALL CLONE QUIET
+	-delete $(PDC_INC:%=$(DIST_DEST)Include/%) QUIET
+	copy $(CCLIB_ROOT)/SDK/Include_H/stat.h $(DIST_DEST)Include/stat.h CLONE
+	copy $(CCLIB_ROOT)/SDK/Include_H/fcntl.h $(DIST_DEST)Include/fcntl.h CLONE
+	@echo "--- AC installed in $(DIST_DEST) ---"
+
+clean-dist:
+	-delete $(DIST_OBJ) ALL QUIET
 
 # --- ac-self2 smoke test (minimal first; does not rebuild ac-self2) ---
 # After compiler fixes:
