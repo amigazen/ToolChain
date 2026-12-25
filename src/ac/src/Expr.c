@@ -479,7 +479,13 @@ nameref(node)
              * result is then garbage (sqrtf), so say so, as gcc does.
              * Once per name: the symbol is entered here.
              */
-            if (warn_implicit && !oneline && strncmp(sp->name, "__LIBCALL_", 10) != 0) {
+            /*
+             * Not a pragma's __LIBCALL_/__TAGCALL_ name whose plain
+             * name has a prototype (OpenWindowTags under __SASC_60).
+             */
+            if (warn_implicit && !oneline && strncmp(sp->name, "__LIBCALL_", 10) != 0
+                && (call_basename(sp->name) == sp->name
+                    || gsearch(call_basename(sp->name)) == NULL)) {
                 char            msg[MAX_IDP1 + 40];
 
                 strcpy(msg, "implicit declaration of function '");
@@ -933,6 +939,7 @@ primary(node)
     int             index;
     struct enode   *pnode;
     TYP            *tptr, *tp;
+    int             to_void;
 
     pnode = NULL;
     switch (lastst) {
@@ -1062,9 +1069,13 @@ primary(node)
             needpunc(closepa);
         }
         else {      /* cast operator */
+            /* (void) with no declarator: void is a long inside AC */
+            to_void = lastst == kw_void;
             decl(NULL); /* do cast declaration */
             decl1();
             tptr = head;
+            if (tptr == NULL || tptr->type != bt_long)
+                to_void = 0;
             needpunc(closepa);
             if (lastst == begin) {
                 /* C99 compound literal (T){ ... }: a postfix-expression */
@@ -1073,8 +1084,14 @@ primary(node)
                     tptr = NULL;
                 break;
             }
-            if ((tp = unary(&pnode)) != NULL)
-                tptr = asforcefit(NULL, tptr, &pnode, tp);
+            if ((tp = unary(&pnode)) != NULL) {
+                /* C89 6.3.4: any expression may be cast to void */
+                if (to_void
+                    && (tp->type == bt_struct || tp->type == bt_union))
+                    ;
+                else
+                    tptr = asforcefit(NULL, tptr, &pnode, tp);
+            }
             else {
                 error(ERR_IDEXPECT, NULL);
                 tptr = NULL;
@@ -1110,7 +1127,8 @@ pragma_call_type(name, tp)
     SYM            *sp, *psp;
 
     if (strncmp(name, "__LIBCALL_", 10) != 0
-        && strncmp(name, "__FLIBCALL_", 11) != 0)
+        && strncmp(name, "__FLIBCALL_", 11) != 0
+        && strncmp(name, "__TAGCALL_", 10) != 0)
         return tp;
     sp = gsearch(name);
     psp = gsearch(call_basename(name));

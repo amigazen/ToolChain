@@ -348,6 +348,7 @@ test-bearssl: $(BINDIR)/AC
 # Default skips GCC-only inline/; use NDK_SMOKE_FLAGS= for full tree.
 test-ndk: $(BINDIR)/AC
 	python3 scripts/ndk_include_h_smoke.py --skip-inline $(NDK_SMOKE_FLAGS)
+	python3 scripts/ndk_include_h_smoke.py --tcpip
 
 # Unit test suite (same smokes Amiga make demo-ac / demo-self / demo-self2 run).
 # -I$(INCDIR) mirrors the Amiga -Iinclude: tests must see AC's own target

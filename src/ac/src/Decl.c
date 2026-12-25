@@ -40,6 +40,15 @@ TYP            *head = NULL;
 TYP            *tail = NULL;
 char           *declid = NULL;
 TABLE           tagtable = {NULL, NULL};
+/*
+ * Block scope for tags: inside a { } block, tag_block is set and
+ * tag_mark is the tag table's tail when the block began (NULL if it was
+ * empty).  Tags after it were declared in the block; compound() drops
+ * them at its end.
+ */
+int             tag_block = 0;
+SYM            *tag_mark = NULL;
+
 TYP             stdconst = {bt_long, 1, 0, 4, {NULL, NULL}, 0, "const", QUAL_CONST};
 
 /* Bitfield packing state while declare() runs for struct/union members. */
@@ -2039,6 +2048,48 @@ enumbody(SYM *sym_sp, TABLE *table)
     needpunc(end);
 }
 
+/* TRUE if tag sp was declared in the current scope */
+static int
+tag_is_local(sp)
+    SYM            *sp;
+{
+    SYM            *p;
+
+    if (!tag_block)
+        return TRUE;
+    for (p = tag_mark ? tag_mark->next : tagtable.head; p != NULL; p = p->next)
+        if (p == sp)
+            return TRUE;
+    return FALSE;
+}
+
+/* a new tag sp of type ztype, entered in the current scope, its body next */
+static SYM     *
+new_tag_def(name, ztype)
+    char           *name;
+    enum e_bt       ztype;
+{
+    SYM            *sp;
+
+    sp = (SYM *) xalloc(SZ_SYM);
+    memset((char *)sp, 0, SZ_SYM);
+    sp->name = name;
+    sp->storage_class = sc_type;
+    sp->next = NULL;
+    sp->tp = (TYP *) xalloc(SZ_TYP);
+    memset((char *)sp->tp, 0, SZ_TYP);
+    sp->tp->type = ztype;
+    sp->tp->lst.head = NULL;
+    sp->tp->sname = sp->name;
+    insert(sp, &tagtable);
+    getsym();
+    structbody(sp->tp, ztype);
+#ifdef  GENERATE_DBX
+    dbx_ident(sp);
+#endif
+    return sp;
+}
+
 void
 declstruct(enum e_bt ztype)
 
@@ -2081,8 +2132,36 @@ declstruct(enum e_bt ztype)
             }
         }
         else {
-            if (sp->tp->size != 0)
+            if (!tag_is_local(sp)) {
+                /*
+                 * An outer scope's tag: struct S { ... } in a block
+                 * declares a new type there, hiding the outer one.
+                 */
                 getsym();
+                if (lastst == begin)
+                    sp = new_tag_def(sp->name, ztype);
+            }
+            else if (sp->tp->size != 0) {
+                getsym();
+                if (lastst == begin) {
+                    TYP            *dup;
+
+                    /*
+                     * A second body for a complete tag.  SAS/C takes it and
+                     * keeps the first layout (a program's own struct
+                     * sockaddr, then the TCP/IP SDK's); parse the body and
+                     * discard it, warning if its size differs.
+                     */
+                    dup = (TYP *) xalloc(SZ_TYP);
+                    memset((char *)dup, 0, SZ_TYP);
+                    dup->type = ztype;
+                    dup->sname = sp->name;
+                    getsym();
+                    structbody(dup, ztype);
+                    if (dup->size != sp->tp->size || dup->type != sp->tp->type)
+                        warning(ERR_DUPSYM, "tag redefined; first definition kept");
+                }
+            }
             else {
                 sp->tp->type = ztype;
                 sp->tp->lst.head = NULL;

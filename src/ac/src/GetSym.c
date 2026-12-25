@@ -260,6 +260,11 @@ install_defines()
     setdefine("_SASC", " 1 ");
     setdefine("__SASC__", " 1 ");
     /*
+     * SAS/C 6.x: NDK and AmiSSL pragmas/*.h give the varargs tag stubs
+     * (#pragma tagcall ... OpenWindowTags) only under __SASC_60.
+     */
+    setdefine("__SASC_60", " 1 ");
+    /*
      * NDK proto/*.h: without this, __SASC takes `#pragma syscall Func off mask`
      * (exec_pragmas.h).  SAS/C sets __USE_SYSBASE so proto uses
      * `#pragma libcall SysBase ...` (exec_sysbase_pragmas.h).
@@ -304,38 +309,6 @@ utf8_lead_len(c)
         return 3;
     if (c >= 0xf0 && c <= 0xf4)
         return 4;
-    return 0;
-}
-
-/*
- * line_has_utf8 - true if the buffer contains a multi-byte UTF-8 sequence
- * or a UTF-8 BOM.  Latin-1 high bytes that are not UTF-8 leads do not count.
- */
-static int
-line_has_utf8(s)
-    unsigned char  *s;
-{
-    int             n;
-    int             i;
-    int             ok;
-
-    if (s[0] == 0xef && s[1] == 0xbb && s[2] == 0xbf)
-        return 1;
-    while (*s) {
-        n = utf8_lead_len(*s);
-        if (n > 0) {
-            ok = 1;
-            for (i = 1; i < n; ++i) {
-                if ((s[i] & 0xc0) != 0x80) {
-                    ok = 0;
-                    break;
-                }
-            }
-            if (ok)
-                return 1;
-        }
-        ++s;
-    }
     return 0;
 }
 
@@ -637,8 +610,11 @@ ac_getline(listflag)
             warn_utf8_if_needed();
             lptr += 3;
         }
-        if (line_has_utf8(lptr))
-            warn_utf8_if_needed();
+        /*
+         * UTF-8 in a comment is skipped with the comment, and in a string
+         * its bytes are kept as they are: neither is worth a warning.  A
+         * sequence outside both is warned about where it is skipped.
+         */
         /*
          * C89/SAS/C: whitespace may precede `#` on a directive line
          * (NDK devices/newstyle.h uses a leading space before #ifndef).
@@ -2037,11 +2013,18 @@ restart:            /* we come back here after comments */
 
     if (lastst == id) {
         searchkw();
-        if (lastst == id && (strcmp(lastid, "__attribute__") == 0
-                             || strcmp(lastid, "__attribute") == 0))
+        /*
+         * Not on a preprocessor line: "#define __attribute__(x)" and
+         * "#define __extension__" (SAS/C and other compilers' shims) name
+         * a macro, and a macro of that name then replaces the built-in.
+         */
+        if (lastst == id && !inpreproc
+            && (strcmp(lastid, "__attribute__") == 0
+                || strcmp(lastid, "__attribute") == 0))
             attribute_token();
         /* GCC __extension__ only silences -pedantic: no token at all */
-        else if (lastst == id && strcmp(lastid, "__extension__") == 0)
+        else if (lastst == id && !inpreproc
+                 && strcmp(lastid, "__extension__") == 0)
             getsym();
         /* C99 _Pragma("..."): none of GCC's pragmas means anything here */
         else if (lastst == id && !inpreproc && strcmp(lastid, "_Pragma") == 0) {

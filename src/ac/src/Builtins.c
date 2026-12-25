@@ -97,15 +97,22 @@ struct bfuncs   bfuncs_table[] = {
  * __LIBCALL_memcpy() all emit that LVO.  -b is a separate optional
  * expansion of a few string ops into 68k loops.
  */
+static int      fn_defined_here();
+
 char *
 call_basename(fname)
     char           *fname;
 {
     if (fname == NULL)
         return fname;
-    if (strncmp(fname, "__builtin_", 10) == 0)
-        return fname + 10;
-    if (strncmp(fname, "__BUILTIN_", 10) == 0)
+    /*
+     * A __builtin_ name the program defines itself (a fallback such as
+     * static int __builtin_clz(unsigned x) for a compiler without it)
+     * is an ordinary function: it keeps its own name.
+     */
+    if ((strncmp(fname, "__builtin_", 10) == 0
+         || strncmp(fname, "__BUILTIN_", 10) == 0)
+        && !fn_defined_here(fname))
         return fname + 10;
     if (strncmp(fname, "__LIBCALL_", 10) == 0)
         return fname + 10;
@@ -674,8 +681,14 @@ lvo_emit(regs, num, ret, is_tag, argbytes, base, liboffset, target, local_base)
         if (reg >= 8)
             gen_code(op_lea, 0, make_indx(7, off),
                      makeareg((enum e_am) (reg - 8)));
-        else
-            lvo_move_reg(reg, off);
+        else {
+            /*
+             * The tag list's address, not its first tag, in a data
+             * register (AllocDosObjectTags: D2).  lea cannot target Dn.
+             */
+            gen_code(op_move, 4, makeareg(7), makedreg((enum e_am) reg));
+            gen_code(op_add, 4, make_immed(off), makedreg((enum e_am) reg));
+        }
     }
 
     if (target != NULL)
@@ -1347,6 +1360,8 @@ try_expand_memop(node, flags)
     if (fname == NULL)
         return NULL;
     builtin = strncmp(name, "__builtin_", 10) == 0;
+    if (builtin && fname == name)
+        return NULL;    /* the program's own __builtin_ function */
 
     if (builtin && (strcmp(fname, "abs") == 0 || strcmp(fname, "labs") == 0)) {
         if ((arg = one_arg(node->v.p[1])) == NULL)

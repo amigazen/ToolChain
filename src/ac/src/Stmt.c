@@ -41,6 +41,9 @@
 #include        "Gen.h"
 #include        "Cglbdec.h"
 
+extern TABLE    tagtable;   /* Decl.c: tags are block-scoped */
+extern int      tag_block;
+extern SYM     *tag_mark;
 extern char    *in_line;
 extern TYP     *asforcefit();
 extern struct enode *no_value();     /* Expr.c */
@@ -1008,12 +1011,20 @@ compound(look_ahead)
     TABLE           nsyms;
     SYM            *curr, *last;
     int             local_base, local_auto;
+    int             otag_block;
+    SYM            *otag_mark;
 
     local_base = lc_base;
     local_auto = lc_auto;
 
     nsyms.head = lsyms.head;
     nsyms.tail = lsyms.tail;
+
+    /* tags declared in the block are local to it (Decl.c) */
+    otag_block = tag_block;
+    otag_mark = tag_mark;
+    tag_block = 1;
+    tag_mark = tagtable.tail;
 
     ahead = autohead;
     atail = autotail;
@@ -1094,6 +1105,15 @@ compound(look_ahead)
 
     lc_auto = local_auto;
     lc_base = local_base;
+
+    if (tag_mark != NULL) {
+        tag_mark->next = NULL;
+        tagtable.tail = tag_mark;
+    }
+    else
+        tagtable.head = tagtable.tail = NULL;
+    tag_block = otag_block;
+    tag_mark = otag_mark;
 
     nest_level--;
 
