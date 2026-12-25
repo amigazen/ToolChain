@@ -5279,6 +5279,14 @@ gen_asmodiv(node, flags, size, op)
     return ap2;
 }
 
+/*
+ * Structs from this size on are copied by a dbra loop, smaller ones by one
+ * move.l (An)+,(An)+ a long.  The loop is three instructions, 8 bytes with
+ * its moveq: four moves take the same space and six are 4 bytes longer, in
+ * a third of the time.
+ */
+#define COPY_LOOP_MIN 28
+
 struct amode   *
 gen_massign(node, flags, size)
 
@@ -5375,7 +5383,7 @@ gen_massign(node, flags, size)
     }
 
     ap4->mode = ap5->mode = am_ainc;
-    if (ssize < 16) {
+    if (ssize < COPY_LOOP_MIN) {
         while (ssize >= 4) {
             gen_code(op_move, 4, ap4, ap5);
             ssize -= 4;
@@ -5900,7 +5908,7 @@ copy_ainc(src, dst, cnt, ssize)
     int             begin_label;
 
     src->mode = dst->mode = am_ainc;
-    if (ssize < 16) {
+    if (ssize < COPY_LOOP_MIN) {
         while (ssize >= 4) {
             gen_code(op_move, 4, src, dst);
             ssize -= 4;

@@ -1410,7 +1410,14 @@ def _ret_narrowx(x, y):
     return _rn([_rn_swap(x), _rn_sx(y * 5, 16), ~x & 0xFF, _rn_sx(y - 7, 8)])
 
 
+def _ret_bool(x, y):
+    """exec_scope.c t_ret_bool: float and double returned as _Bool."""
+    a, b = int(x & 0xFFFF != 0), int(y & 0xFFFF != 0)
+    return a * 9 + b * 18 + int(x != 0) * 4 + 64
+
+
 TESTS['exec_scope.c'] = {
+    't_ret_bool': (['i', 'i'], 'i', _ret_bool),
     't_ret_narrow': (['i', 'i'], 'i', _ret_narrow),
     't_ret_narrowx': (['i', 'i'], 'i', _ret_narrowx),
     't_assign_cmp': (['i', 'i'], 'i', _assign_cmp),
@@ -1428,6 +1435,62 @@ TESTS['exec_scope.c'] = {
     't_slot_blocks': (['i', 'i'], 'i', _slot_blocks),
     't_slot_sret': (['i', 'i'], 'i', _slot_sret),
     't_slot_switch': (['i', 'i'], 'i', _slot_switch),
+}
+
+
+def _big_steps(x, y):
+    for _ in range(2048):
+        x = s32(x * 5 + y)
+        y = s32(y ^ s32((x >> 3) + 0x12345))
+    return x, y
+
+
+def _far_branch(x, y):
+    """exec_bigfn.c t_far_branch."""
+    i = again = 0
+    while True:
+        while i < 2:
+            i += 1
+            if x & 1 == 0:
+                x, y = _big_steps(x, y)
+            else:
+                x = s32(x + 1)
+            if y & 4:
+                continue
+            y = s32(y + 7)
+        if again:
+            return s32(x ^ y)
+        again = i = 1
+
+
+def _far_fbranch(x, y):
+    """exec_bigfn.c t_far_fbranch."""
+    if x < y:
+        x, y = _big_steps(x, y)
+    return s32(x - y)
+
+
+def _far_loop(x, y):
+    """exec_bigfn.c t_far_loop."""
+    for _ in range(3):
+        x, y = _big_steps(x, y)
+    return s32(x + y)
+
+
+def _struct_copy(x, y):
+    """exec_bigfn.c t_struct_copy."""
+    r = (x - y) + (x + y) * 3 + y * 5 + x * 7
+    for v in ([x + i for i in range(6)] + [(y + i) & 255 for i in range(3)]
+              + [y - i for i in range(7)]):
+        r = r * 3 + v
+    return s32(r + 77 + 99)
+
+
+TESTS['exec_bigfn.c'] = {
+    't_far_branch': (['i', 'i'], 'i', _far_branch),
+    't_far_fbranch': (['i', 'i'], 'i', _far_fbranch),
+    't_far_loop': (['i', 'i'], 'i', _far_loop),
+    't_struct_copy': (['i', 'i'], 'i', _struct_copy),
 }
 
 

@@ -395,6 +395,24 @@ short rn_xs16(long x) { return x * 5; }
 rn_u8 rn_xu8(long x) { return ~x; }
 signed char rn_xs8(long x) { return x - 7; }
 
+/* to _Bool: a fraction is true (it was truncated to 0 first) */
+static _Bool rn_bd(double d) { return d; }
+static _Bool rn_bf(float f) { return f; }
+static _Bool rn_bl(long x) { return x; }
+_Bool rn_xbd(double d) { return d; }
+_Bool rn_xbf(float f) { return f; }
+
+long t_ret_bool(long x, long y)
+{
+    double          d;
+    float           f;
+
+    d = (double) (short) x / 65536.0;
+    f = (float) (short) y / 65536.0f;
+    return rn_bd(d) + rn_bf(f) * 2 + rn_bl(x) * 4 + rn_xbd(d) * 8
+        + rn_xbf(f) * 16 + rn_bd(0.0) * 32 + rn_bf(0.25f) * 64;
+}
+
 long t_ret_narrow(long x, long y)
 {
     long            r;

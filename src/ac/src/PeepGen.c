@@ -909,6 +909,185 @@ legal_far()
     }
 }
 
+/*
+ * Branches reach 32K.  In a function that may be larger, a branch that may
+ * have to go further is made to go by a jmp, which every 680x0 has:
+ *     bra L                ->  jmp L
+ *     beq L                ->  bne Lx / jmp L / Lx:
+ *     dbra Dn,L, fblt L    ->  dbra Dn,Ly / bra Lx / Ly: jmp L / Lx:
+ * (A dbcc or FBcc has no single opposite.)  Distances are upper bounds, so
+ * now and then a branch that would have reached is changed too.  QuickJS's
+ * bytecode interpreter is such a function.
+ */
+#define BRANCH_REACH 32000L
+
+static int      peep_is_labref();
+static enum e_op peep_rev_bcc();
+
+/* most bytes the extension words of ap take, once legal_far has run */
+static long
+branch_ext_max(ap, len)
+    struct amode   *ap;
+    int             len;
+{
+    if (ap == NULL)
+        return 0L;
+    switch (ap->mode) {
+    case am_direct:
+        return 4L;
+    case am_indx:
+        return 2L;
+    case am_indx2: case am_indx3:
+        if (ap->offset == NULL)
+            return 2L;
+        if (ap->offset->nodetype == en_icon && ap->offset->v.i >= -128L
+            && ap->offset->v.i <= 127L)
+            return 2L;
+        return 10L;
+    default:
+        return peep_ext_max(ap, len);
+    }
+}
+
+/* most bytes p assembles to */
+static long
+branch_insn_max(p)
+    struct ocode   *p;
+{
+    long            n;
+
+    if (p->opcode == op_label || is_comment(p->opcode))
+        return 0L;
+    if (p->opcode == op_asm) {
+        /* no line of assembler is shorter than half its code */
+        if (p->oper1 != NULL && p->oper1->offset != NULL
+            && p->oper1->offset->v.sp != NULL)
+            return 2L * (long) strlen(p->oper1->offset->v.sp) + 16L;
+        return 64L;
+    }
+    if (p->opcode == op_dc)
+        return 2L * (p->length > 4 ? (long) p->length : 4L);
+    switch (p->opcode) {
+    case op_move: case op_movea: case op_moveq: case op_lea: case op_pea:
+    case op_add: case op_adda: case op_addq: case op_sub: case op_suba:
+    case op_subq: case op_cmp: case op_cmpa: case op_tst: case op_clr:
+    case op_jsr: case op_bsr: case op_jmp: case op_bra: case op_rts:
+        n = 2L;
+        break;
+    default:
+        n = 4L;
+        break;
+    }
+    return n + branch_ext_max(p->oper1, (int) p->length)
+        + branch_ext_max(p->oper2, (int) p->length);
+}
+
+/* insert an instruction after p; returns it */
+static struct ocode *
+branch_insert(p, op, ap)
+    struct ocode   *p;
+    enum e_op       op;
+    struct amode   *ap;
+{
+    p = far_insert(p, op, 0L, (struct amode *) NULL);
+    p->length = 0;
+    p->oper1 = ap;
+    return p;
+}
+
+static int
+is_dbcc(op)
+    enum e_op       op;
+{
+    switch (op) {
+    case op_dbcc: case op_dbcs: case op_dbeq: case op_dbf: case op_dbge:
+    case op_dbgt: case op_dbhi: case op_dble: case op_dbls: case op_dbmi:
+    case op_dbne: case op_dbpl: case op_dbra: case op_dbt: case op_dbvc:
+    case op_dbvs:
+        return 1;
+    }
+    return 0;
+}
+
+static void
+legal_branches()
+{
+    struct ocode   *p, *q;
+    struct amode   *target;
+    enum e_op       rev;
+    long           *where;
+    long            at, d, lab, lo, hi;
+    int             changed, lab_far, lab_on;
+
+    do {
+        changed = 0;
+        at = 0L;
+        lo = 0x7FFFFFFFL;
+        hi = -1L;
+        for (p = peep_head; p != NULL; p = p->fwd) {
+            at += branch_insn_max(p);
+            if (p->opcode == op_label) {
+                lab = (long) p->oper1;
+                if (lab < lo)
+                    lo = lab;
+                if (lab > hi)
+                    hi = lab;
+            }
+        }
+        if (at <= BRANCH_REACH || hi < 0L)
+            return;
+        where = (long *) xalloc((int) ((hi - lo + 1L) * sizeof(long)));
+        for (lab = lo; lab <= hi; lab++)
+            where[lab - lo] = -1L;
+        at = 0L;
+        for (p = peep_head; p != NULL; p = p->fwd) {
+            if (p->opcode == op_label)
+                where[(long) p->oper1 - lo] = at;
+            at += branch_insn_max(p);
+        }
+        at = 0L;
+        for (p = peep_head; p != NULL; p = q) {
+            q = p->fwd;
+            target = is_dbcc(p->opcode) ? p->oper2 : p->oper1;
+            d = branch_insn_max(p);
+            if ((p->opcode == op_bra || peep_is_bcc(p->opcode)
+                 || is_dbcc(p->opcode)) && peep_is_labref(target)) {
+                lab = target->offset->v.i;
+                if (lab >= lo && lab <= hi && where[lab - lo] >= 0L
+                    && (where[lab - lo] - at > BRANCH_REACH
+                        || at - where[lab - lo] > BRANCH_REACH)) {
+                    changed = 1;
+                    if (p->opcode == op_bra)
+                        p->opcode = op_jmp;
+                    else {
+                        lab_on = nextlabel++;
+                        rev = is_dbcc(p->opcode) ? op_bra
+                            : peep_rev_bcc(p->opcode);
+                        if (rev != op_bra) {
+                            p->opcode = rev;
+                            p->oper1 = make_label(lab_on);
+                        }
+                        else {
+                            lab_far = nextlabel++;
+                            if (is_dbcc(p->opcode))
+                                p->oper2 = make_label(lab_far);
+                            else
+                                p->oper1 = make_label(lab_far);
+                            p = branch_insert(p, op_bra, make_label(lab_on));
+                            p = branch_insert(p, op_label,
+                                              (struct amode *) lab_far);
+                        }
+                        p = branch_insert(p, op_jmp, target);
+                        p = branch_insert(p, op_label,
+                                          (struct amode *) lab_on);
+                    }
+                }
+            }
+            at += d;
+        }
+    } while (changed);
+}
+
 void
 flush_peep()
 
@@ -953,6 +1132,7 @@ flush_peep()
     peep_movem1();
     if (func_final_flush)
         pool_pcrel();
+    legal_branches();
     nflush = 0;
     while (peep_head != NULL) {
         if (++nflush > 100000)
