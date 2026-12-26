@@ -2094,6 +2094,26 @@ TESTS['exec_float.c']['t_fp1call'] = (['d', 'd'], 'd', D(_fp1call), d_finite(_fp
 TESTS['exec_init.c']['t_switchx'] = (['i', 'i'], 'i', lambda x, y: _switchx(x, y))
 
 
+def _init_clear(x, y):
+    """exec_init.c t_init_clear."""
+    z = x & 3
+    r = z if z >= 2 else 0
+    if (y & 16) and (y & 1):
+        r += 5
+    if z:
+        for i in range(8):
+            j = 6 + (i & 1) - (i & 6)
+            i1 = ((x & M32) >> (4 * i)) & 15
+            js = ((x & M32) >> (4 * j)) & 15
+            if i1 == 1 and js != 2:
+                r += 16
+            r = r * 3 + (((x & M32) >> (16 + 4 * (i & 1))) & 15) + i1
+    return s32(r + 16)
+
+
+TESTS['exec_init.c']['t_init_clear'] = (['i', 'i'], 'i', lambda x, y: _init_clear(x, y))
+
+
 AMIGA_KIND = {None: 0, 'i': 1, 'u': 1, 'f': 1, 'll': 2, 'ull': 2, 'd': 2, 'da': 3,
               'fa': 4}
 

@@ -819,3 +819,49 @@ t_switchx(long x, long y)
         r = r * 3 + b[i];
     return r;
 }
+
+/*
+ * Clearing h is a memset(h, 0, 16) made by the compiler.  16 is used so
+ * often that it lives in a register, so the memset is a call: AC crashed
+ * on it, walking an argument type list that call does not have.
+ */
+struct clr_s {
+    int             a, b, c, d, e, f, g, w[4], z[4];
+};
+
+static struct clr_s clr_v;
+
+long
+t_init_clear(x, y)
+    long            x, y;
+{
+    struct clr_s   *s = &clr_v;
+    int             i, r = 0;
+    unsigned long   id = (unsigned long) x;
+    int             h[4] = { 0 };
+
+    s->a = (int) y & 1;
+    s->e = (int) y & 16;
+    s->z[2] = (int) x & 3;
+    s->w[3] = 16;
+    for (i = 0; i < 4; i++)
+        if (s->z[i] >= 2)
+            r += s->z[i] + s->w[i];
+    if (s->e && s->a)
+        r += 5;
+    if (s->w[1] != h[0] || s->z[2] != h[2]) {
+        for (i = 0; i < 8; i++) {
+            int             j = 6 + (i & 1) - (i & 6);
+            int             is = (id >> (4 * i)) & 15;
+            int             js = (id >> (4 * j)) & 15;
+
+            if (is == 1 && js != 2)
+                r += 16;
+            js = (id >> (16 + 4 * (i & 1))) & 15;
+            r = r * 3 + js + is;
+        }
+    }
+    if (s->e <= 16 && s->w[3] == 16)
+        r += 16;
+    return r + h[0] + h[1] + h[2] + h[3];
+}

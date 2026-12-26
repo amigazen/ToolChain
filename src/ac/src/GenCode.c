@@ -6059,18 +6059,14 @@ gen_parms(plist)
     struct enode   *plist;
 {
     int             i, size;
-    struct enode   *tplist;
 
     i = 0;
-    if (plist != NULL) {
-        tplist = plist->v.p[1];
+    if (plist != NULL)
         plist = plist->v.p[0];
-    }
     while (plist != NULL) {
         size = getsize(plist->v.p[0]);
         i += push_param(plist->v.p[0], size);
         plist = plist->v.p[1];
-        tplist = tplist->v.p[1];
     }
     return i;
 }

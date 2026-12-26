@@ -57,6 +57,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The PDC, Manx and UNIX makefiles in `src` (`Make.CHK`, `Make.DBG`, `Make.Manx`, `Make.PDC`, `Make.UNIX`, `MakeWith.CHK`, `MakeWith.PDC`, `PDC/Make.UNIX`)
 
 ### Fixed
+- **Compiler crash clearing a local array** - `int h[4] = { 0 };` crashed the host AC when the array's size was a constant used often enough to be kept in a register: the clearing is then a call, and `gen_parms` walked an argument type list that call does not have. The Amiga AC read low memory instead. Found in FFmpeg's `mjpegdec.c`; test `t_init_clear`
 - **`~u` and `u + 1` tested as a byte or word** - `if (~u)` with `unsigned char u = 255` was false: only the low byte was tested, though C makes `~u` an `int`. The same for `u + 1` and for `unsigned short`, when the test jumps on false. Test: `t_fl_testint`
 - **Two `float` function results compared as integers** - `if (f(a) < f(b))` compared the bits, wrong when both are negative; the same for `?:` with `float` or `double` arms on both sides. A `float` result of -0.0 also tested as true. Test: `t_fl_fcallcmp`
 - **`(unsigned long) -128L >> 31` folded to -1** by an AC built on a 64-bit host (the Amiga build was right). Test: `t_fl_constshr`

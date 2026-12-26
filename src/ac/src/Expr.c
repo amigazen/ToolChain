@@ -583,8 +583,8 @@ is_ll_type(tp)
 /*
  * Calls through a function pointer: codegen has no symbol to look the
  * callee type up by (named calls use gsearch), so record it here.  The
- * en_info node's v.p[1] hint chain has one node per argument and is only
- * walked by gen_parms(), in step with the argument list; a mark node
+ * en_info node's v.p[1] hint chain has one node per argument, or is NULL
+ * (Init.c auto_call3), and only call_noted_type() reads it; a mark node
  * after the last hint carries the function type.  The mark is a leaf
  * (en_icon holding the TYP pointer): passes that walk the whole tree
  * (inlining's copy, the optimizer) must not take the type for a child.
