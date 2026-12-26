@@ -164,6 +164,7 @@ extern int      save_mask;  /* register save mask */
 extern int      omit_frame; /* 1 = no link/unlk; params addressed from A7 */
 extern int      frame_pseudo;
 extern int      volatile_fn;
+extern int      union_seen, alias_any;
 extern int      volatile_seen;  /* PeepGen keeps no memory value in a register */   /* 1 = A5 is a register variable candidate */
 extern int      PdcFlags;
 extern int      inline_retlab;

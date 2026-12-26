@@ -204,6 +204,8 @@ char *HelpMsg[] = {
     "\t\t\timplies -cpu=68020 (also -m68881).  Like SAS/C, results\n"
     "\t\t\tstay in FPU registers at FPU precision within an expression\n"
     "\t-fpstrict\tWith -math=68881: round every double result to double\n",
+    "\t-alias\t\tPointers to different types may point to the same object\n"
+    "\t\t\t(also -fno-strict-aliasing)\n",
     "\t-defer=KB\tMemory for holding functions back so functions\n"
     "\t\t\tdefined later can be inlined (default 128, 0 off)\n",
     "\t-W error\t\tTreat warnings as errors\n",
@@ -527,6 +529,12 @@ parse_cpu_option(arg)
     /* -math=68881 without excess precision: every double result rounded */
     if (strcmp(p, "fpstrict") == 0 || strcmp(p, "FPSTRICT") == 0) {
         fpu_strict = 1;
+        return 1;
+    }
+    /* pointers to different types may point to the same object (SAS/C) */
+    if (strcmp(p, "alias") == 0 || strcmp(p, "ALIAS") == 0
+        || strcmp(p, "fno-strict-aliasing") == 0) {
+        alias_any = 1;
         return 1;
     }
     if (strncmp(p, "cpu=", 4) == 0 || strncmp(p, "CPU=", 4) == 0)

@@ -50,6 +50,9 @@ extern int      is_comment();
 extern int      equal_address();
 extern int      peep_ret_d0_only();
 extern int      peep_void_func();
+static int      fl_field();
+
+extern int      volatile_seen, union_seen, alias_any;
 
 /* one per label number of the function: where it is, what is live there */
 struct fl_label {
@@ -899,6 +902,7 @@ static int
 fl_useless(p)
     struct ocode   *p;
 {
+    struct ocode   *q;
     struct amode   *t, *s;
     unsigned long   part, v, live;
     int             kind, d, len;
@@ -925,8 +929,15 @@ fl_useless(p)
     if (kind == K_MOVE && fl_reg(s) == d
         && (len == 4 || (len == 2 && d < 8) || (len == 1 && d < 8)))
         return 1;               /* to itself */
-    if (kind != K_LEA && !fl_quiet(s))
-        return 0;               /* the read may be wanted (volatile) */
+    if (kind != K_LEA && !fl_quiet(s)) {
+        /* the read may be wanted (volatile), but not of what is just stored */
+        q = fl_prev(p);
+        if (volatile_seen || kind != K_MOVE || q == NULL
+            || q->opcode != op_move || q->length != p->length
+            || (s->mode != am_ind && s->mode != am_indx)
+            || !equal_address(q->oper2, s))
+            return 0;
+    }
     if (d >= 8)
         return !(p->live & R_A(d - 8));
     if (p->opcode == op_swap || p->opcode == op_extb)
@@ -1412,6 +1423,8 @@ fl_memtst(p)
 {
     struct ocode   *q;
     struct amode   *m;
+    long            d;
+    int             b;
 
     if (p->opcode == op_move && p->oper2 != NULL
         && p->oper2->mode == am_dreg) {
@@ -1421,7 +1434,8 @@ fl_memtst(p)
     else if (p->opcode != op_tst)
         return 0;
     m = p->oper1;
-    if (m == NULL || m->mode != am_indx || !fl_quiet(m)
+    if (m == NULL || (!(m->mode == am_indx && fl_quiet(m))
+                      && (volatile_seen || !fl_field(m, &b, &d)))
         || (p->livef & FL_VC))
         return 0;
     q = fl_prev(p);
@@ -2259,6 +2273,606 @@ fl_preinc(lab)
             fl_insadd(out, -step, a);
         did = 1;
     }
+    return did;
+}
+
+/*
+ * Memory values.  Both passes below follow a straight stretch of code (a
+ * conditional branch out of it is passed, a label, call or unknown
+ * instruction ends it) and treat only longs at d(An).  Neither runs once
+ * the file has touched a volatile object.
+ *
+ * A word stored through another pointer is taken not to change a long, as
+ * C's aliasing rules (and SAS/C, without its ALIAS option) allow.  Not so
+ * for bytes, for the (An)+ stores of struct copies, in a file that uses a
+ * union of 4 bytes or more, or with -alias.
+ */
+
+/* the memory operand p changes, NULL if none; *all: could be anything */
+static struct amode *
+fl_memdst(p, all)
+    struct ocode   *p;
+    int            *all;
+{
+    struct amode   *t;
+
+    *all = 0;
+    switch (fl_kind(p->opcode)) {
+    case K_CMP: case K_TST: case K_BTST: case K_LEA: case K_PEA:
+        return NULL;
+    case K_UNARY: case K_CLRUP: case K_CLR: case K_SCC:
+        t = p->oper1;
+        break;
+    case K_NONE:
+        *all = 1;
+        return NULL;
+    default:
+        t = p->oper2;
+        break;
+    }
+    if (t == NULL || t->mode == am_dreg || t->mode == am_areg)
+        return NULL;
+    if (t->mode == am_adec && (int) t->preg == 7)
+        return NULL;            /* a push: below everything */
+    return t;
+}
+
+/* a word store that no long can depend on */
+static int
+fl_wordstore(p, t)
+    struct ocode   *p;
+    struct amode   *t;
+{
+    if (alias_any || union_seen || p->opcode != op_move || p->length != 2
+        || p->oper1->mode == am_ainc || p->oper1->mode == am_adec)
+        return 0;
+    return t->mode == am_ind || t->mode == am_indx || t->mode == am_indx2
+        || t->mode == am_indx3 || t->mode == am_direct;
+}
+
+/* ap is d(An), n < 7 */
+static int
+fl_field(ap, pb, pd)
+    struct amode   *ap;
+    int            *pb;
+    long           *pd;
+{
+    if (ap == NULL || (ap->mode != am_ind && ap->mode != am_indx)
+        || (int) ap->preg > 6 || !fl_disp(ap, pd))
+        return 0;
+    *pb = (int) ap->preg;
+    return 1;
+}
+
+static int
+fl_isfield(ap, b, d)
+    struct amode   *ap;
+    int             b;
+    long            d;
+{
+    int             b2;
+    long            d2;
+
+    return fl_field(ap, &b2, &d2) && b2 == b && d2 == d;
+}
+
+#define VN_EXPR 64
+#define VN_MEM  32
+
+static int      vn_next, vn_reg[16];
+static int      vn_eop[VN_EXPR], vn_ea[VN_EXPR], vn_eb[VN_EXPR];
+static int      vn_ev[VN_EXPR], vn_en;
+static int      vn_mb[VN_MEM], vn_mv[VN_MEM], vn_mn;
+static long     vn_md[VN_MEM];
+
+static void
+vn_reset()
+{
+    int             k;
+
+    for (k = 0; k < 16; k++)
+        vn_reg[k] = ++vn_next;
+    for (k = 0; k < VN_EXPR; k++)
+        vn_ev[k] = 0;
+    for (k = 0; k < VN_MEM; k++)
+        vn_mv[k] = 0;
+    vn_en = vn_mn = 0;
+}
+
+/* the number of the value a op b; a constant is op 0 with its halves */
+static int
+vn_expr(op, a, b)
+    int             op, a, b;
+{
+    int             k;
+
+    for (k = 0; k < VN_EXPR; k++)
+        if (vn_ev[k] != 0 && vn_eop[k] == op && vn_ea[k] == a
+            && vn_eb[k] == b)
+            return vn_ev[k];
+    k = vn_en;
+    vn_en = (vn_en + 1) % VN_EXPR;
+    vn_eop[k] = op;
+    vn_ea[k] = a;
+    vn_eb[k] = b;
+    return vn_ev[k] = ++vn_next;
+}
+
+static void
+vn_memset(b, d, v)
+    int             b;
+    long            d;
+    int             v;
+{
+    vn_mb[vn_mn] = b;
+    vn_md[vn_mn] = d;
+    vn_mv[vn_mn] = v;
+    vn_mn = (vn_mn + 1) % VN_MEM;
+}
+
+/* the value of a long source operand */
+static int
+vn_value(ap)
+    struct amode   *ap;
+{
+    unsigned long   v;
+    long            d;
+    int             b, k;
+
+    k = fl_reg(ap);
+    if (k >= 0)
+        return vn_reg[k];
+    if (fl_imm(ap, &v))
+        return vn_expr(0, (int) ((v >> 16) & 0xFFFFUL), (int) (v & 0xFFFFUL));
+    if (!fl_field(ap, &b, &d))
+        return ++vn_next;
+    b = vn_reg[8 + b];
+    for (k = 0; k < VN_MEM; k++)
+        if (vn_mv[k] != 0 && vn_mb[k] == b && vn_md[k] == d)
+            return vn_mv[k];
+    vn_memset(b, d, ++vn_next);
+    return vn_next;
+}
+
+/* forget the longs p's store may change */
+static void
+vn_store(p)
+    struct ocode   *p;
+{
+    struct amode   *t;
+    long            d;
+    int             b, k, all, word;
+
+    t = fl_memdst(p, &all);
+    if (t == NULL && !all)
+        return;
+    word = t != NULL && fl_wordstore(p, t);
+    if (t == NULL || !fl_field(t, &b, &d))
+        b = -1;
+    else
+        b = vn_reg[8 + b];
+    for (k = 0; k < VN_MEM; k++) {
+        if (vn_mv[k] == 0)
+            continue;
+        if (b >= 0 && vn_mb[k] == b) {
+            if (d >= vn_md[k] + 4L || vn_md[k] >= d + (long) p->length)
+                continue;
+        }
+        else if (word)
+            continue;
+        vn_mv[k] = 0;
+    }
+}
+
+/*
+ * A register given, step by step, the value it had before the first step:
+ *     move.l 66(A2),A0 / add.l D0,A0 / move.w (A0),(A1) / ... /
+ *     move.l 66(A2),A0 / move.l 70(A2),D1 / add.l D1,D1 / add.l D1,A0
+ * The second group goes when D0 was twice the value of 70(A2).
+ */
+int
+flow_same()
+{
+    struct ocode   *p, *q, *nx, *start[16];
+    int             was[16];
+    int             kind, k, d, v, did, ok;
+    unsigned long   names, w;
+
+    if (volatile_seen)
+        return 0;
+    if (!flow_live())
+        return 0;
+    did = 0;
+    vn_next = 0;
+    vn_reset();
+    for (k = 0; k < 16; k++)
+        start[k] = NULL;
+    for (p = peep_head; p != NULL; p = nx) {
+        nx = p->fwd;
+        if (is_comment(p->opcode))
+            continue;
+        if (fl_is_bcc(p->opcode)) {
+            for (k = 0; k < 16; k++)
+                start[k] = NULL;
+            continue;
+        }
+        if (fl_barrier(p) || is_fpu_op(p->opcode)) {
+            vn_reset();
+            for (k = 0; k < 16; k++)
+                start[k] = NULL;
+            continue;
+        }
+        kind = fl_kind(p->opcode);
+        d = -1;
+        v = 0;
+        if (kind == K_MOVE || kind == K_ARITH || kind == K_LOGIC
+            || kind == K_SHIFT)
+            d = fl_reg(p->oper2);
+        if (d == 15 || (p->length != 4 && p->opcode != op_moveq
+                        && !(d >= 8 && (p->opcode == op_addq
+                                        || p->opcode == op_subq))))
+            d = -1;
+        /* whoever reads a register part way needs its steps */
+        names = fl_names(p->oper1);
+        if (d < 0)
+            names |= fl_names(p->oper2);
+        for (k = 0; k < 16; k++)
+            if ((names & fl_bits(k)) && k != d)
+                start[k] = NULL;
+        if (d >= 0) {
+            v = vn_value(p->oper1);
+            if (kind != K_MOVE) {
+                k = (int) p->opcode;
+                switch (p->opcode) {
+                case op_addq: case op_adda: case op_addi:
+                    k = (int) op_add;
+                    break;
+                case op_subq: case op_suba: case op_subi:
+                    k = (int) op_sub;
+                    break;
+                case op_andi:
+                    k = (int) op_and;
+                    break;
+                case op_ori:
+                    k = (int) op_or;
+                    break;
+                case op_eori:
+                    k = (int) op_eor;
+                    break;
+                default:
+                    break;
+                }
+                if ((k == (int) op_add || k == (int) op_and
+                     || k == (int) op_or || k == (int) op_eor)
+                    && v < vn_reg[d])
+                    v = vn_expr(k, v, vn_reg[d]);
+                else if (k == (int) op_add || k == (int) op_and
+                         || k == (int) op_or || k == (int) op_eor)
+                    v = vn_expr(k, vn_reg[d], v);
+                else
+                    v = vn_expr(k + 1000, vn_reg[d], v);
+                if (fl_reg(p->oper1) != d && (names & fl_bits(d)))
+                    start[d] = NULL;    /* add.l 4(A0),A0 */
+            }
+            else {
+                was[d] = vn_reg[d];
+                start[d] = p;
+            }
+        }
+        else {
+            v = 0;
+            if (p->opcode == op_move && p->length == 4)
+                v = vn_value(p->oper1);
+            vn_store(p);
+            if (v != 0) {
+                long            disp;
+                int             b;
+
+                if (fl_field(p->oper2, &b, &disp))
+                    vn_memset(vn_reg[8 + b], disp, v);
+            }
+        }
+        w = fl_writes(p);
+        for (k = 0; k < 16; k++)
+            if ((w & fl_bits(k)) && k != d) {
+                vn_reg[k] = ++vn_next;
+                start[k] = NULL;
+            }
+        if (d < 0)
+            continue;
+        vn_reg[d] = v;
+        if (start[d] == NULL || was[d] != v)
+            continue;
+        ok = 1;
+        for (q = start[d];; q = q->fwd) {
+            if (!is_comment(q->opcode) && fl_reg(q->oper2) == d
+                && ((q->livef & fl_sets(q, fl_kind(q->opcode)))
+                    || q->oper1->mode == am_ainc
+                    || q->oper1->mode == am_adec))
+                ok = 0;
+            if (q == p)
+                break;
+        }
+        if (ok) {
+            struct ocode   *n2;
+
+            for (q = start[d]; q != nx; q = n2) {
+                n2 = q->fwd;
+                if (!is_comment(q->opcode) && fl_reg(q->oper2) == d)
+                    fl_delete(q);
+            }
+            did = 1;
+        }
+        start[d] = NULL;
+    }
+    return did;
+}
+
+/* registers the function saves at its start and so may use */
+static unsigned long
+fl_saved()
+{
+    struct ocode   *p;
+
+    for (p = peep_head; p != NULL; p = p->fwd) {
+        if (is_comment(p->opcode))
+            continue;
+        if (p->opcode == op_movem && p->oper1 != NULL
+            && p->oper1->mode == am_mask && p->oper2 != NULL
+            && p->oper2->mode == am_adec && (int) p->oper2->preg == 7)
+            return fl_names(p->oper1);
+        if (p->opcode != op_link && fl_barrier(p))
+            break;
+    }
+    return 0UL;
+}
+
+/* p reads the long d(Ab) and could read a register: 1 oper1, 2 oper2 */
+static int
+fl_reads(p, b, d, pdreg)
+    struct ocode   *p;
+    int             b;
+    long            d;
+    int            *pdreg;      /* set if only a data register will do */
+{
+    int             kind;
+
+    if (p->length != 4)
+        return 0;
+    kind = fl_kind(p->opcode);
+    if (fl_isfield(p->oper1, b, d)) {
+        switch (kind) {
+        case K_MOVE:
+            return p->oper2 != NULL && !fl_isfield(p->oper2, b, d);
+        case K_ARITH: case K_LOGIC:
+            if (p->opcode == op_asl || p->opcode == op_lsl
+                || fl_reg(p->oper2) < 0)
+                return 0;
+            if (kind == K_LOGIC)
+                *pdreg = 1;
+            return 1;
+        case K_CMP:
+            return p->oper2 != NULL && (p->oper2->mode == am_immed
+                                        || fl_reg(p->oper2) >= 0);
+        case K_TST:
+            *pdreg = 1;
+            return 1;
+        default:
+            return 0;
+        }
+    }
+    if (kind == K_CMP && fl_isfield(p->oper2, b, d) && fl_reg(p->oper1) >= 0)
+        return 2;
+    return 0;
+}
+
+/* p changes the long d(Ab) by an operation a data register could do */
+static int
+fl_modifies(p, b, d)
+    struct ocode   *p;
+    int             b;
+    long            d;
+{
+    int             kind;
+
+    kind = fl_kind(p->opcode);
+    return p->length == 4 && (kind == K_ARITH || kind == K_LOGIC)
+        && p->opcode != op_asl && p->opcode != op_lsl
+        && fl_isfield(p->oper2, b, d) && !(p->livef & FL_VC)
+        && (fl_reg(p->oper1) >= 0 || p->oper1->mode == am_immed);
+}
+
+/* a new move.l from,to after at */
+static struct ocode *
+fl_insmove(at, from, to)
+    struct ocode   *at;
+    struct amode   *from, *to;
+{
+    struct ocode   *np;
+
+    np = (struct ocode *) xalloc(sizeof(struct ocode));
+    np->opcode = op_move;
+    np->length = 4;
+    np->oper1 = from;
+    np->oper2 = to;
+    np->live = at->live;
+    np->livef = at->livef;
+    np->back = at;
+    np->fwd = at->fwd;
+    if (at->fwd != NULL)
+        at->fwd->back = np;
+    else
+        peep_tail = np;
+    at->fwd = np;
+    return np;
+}
+
+/*
+ * The long at d(An) that p touches is read again at least min times before
+ * anything can change it: keep it in a register nothing else uses there.
+ */
+static int
+fl_keep(p, min, saved)
+    struct ocode   *p;
+    int             min;
+    unsigned long   saved;
+{
+    struct ocode   *q, *last, *first;
+    struct amode   *m, *t;
+    unsigned long   bad, seen;
+    long            d, d2;
+    int             b, b2, how, n, uses, dreg, needd, r, k, all, which;
+
+    if (p->length != 4 || p->oper1 == NULL)
+        return 0;
+    needd = 0;
+    how = 0;
+    m = NULL;
+    if (p->opcode == op_move && fl_field(p->oper1, &b, &d)
+        && fl_reg(p->oper2) >= 0 && fl_reg(p->oper2) != 8 + b) {
+        m = p->oper1;
+        how = 1;                /* load */
+    }
+    else if (p->opcode == op_move && fl_field(p->oper2, &b, &d)
+             && fl_reg(p->oper1) >= 0) {
+        m = p->oper2;
+        how = 2;                /* store */
+    }
+    else if (fl_field(p->oper2, &b, &d) && fl_modifies(p, b, d)) {
+        m = p->oper2;
+        how = 3;                /* change */
+        if (min < 2)
+            return 0;
+    }
+    else if ((fl_field(p->oper1, &b, &d)
+              || (fl_kind(p->opcode) == K_CMP
+                  && fl_field(p->oper2, &b, &d)))
+             && (k = fl_reads(p, b, d, &needd)) != 0
+             && !(fl_writes(p) & R_A(b))) {
+        m = k == 1 ? p->oper1 : p->oper2;
+        how = 4;                /* another read */
+        if (fl_memdst(p, &all) != NULL)
+            return 0;
+    }
+    if (how == 0)
+        return 0;
+    bad = fl_names(p->oper1) | fl_names(p->oper2) | p->live;
+    seen = 0UL;
+    uses = 0;
+    last = NULL;
+    for (q = fl_next(p), n = 0; q != NULL && n < 100; q = fl_next(q), n++) {
+        if (fl_is_bcc(q->opcode)) {
+            seen |= q->live;
+            continue;
+        }
+        if (fl_barrier(q) || is_fpu_op(q->opcode))
+            break;
+        dreg = 0;
+        seen |= fl_names(q->oper1) | fl_names(q->oper2);
+        if (fl_reads(q, b, d, &dreg)) {
+            uses++;
+            last = q;
+            needd |= dreg;
+            bad |= seen;
+        }
+        if (fl_writes(q) & R_A(b))
+            break;
+        if (fl_modifies(q, b, d)) {
+            needd = 1;
+            seen |= q->live;
+            continue;
+        }
+        t = fl_memdst(q, &all);
+        if (all)
+            break;
+        if (t != NULL) {
+            if (fl_field(t, &b2, &d2) && b2 == b) {
+                if (d2 < d + 4L && d < d2 + (long) q->length)
+                    break;
+            }
+            else if (!fl_wordstore(q, t))
+                break;
+        }
+        seen |= q->live;
+    }
+    if (last == NULL || uses < min)
+        return 0;
+    for (r = 0; r < 15; r++) {
+        if (r > 1 && r != 8 && r != 9 && !(saved & fl_bits(r)))
+            continue;
+        if (r >= 8 && needd)
+            break;
+        if (bad & fl_bits(r))
+            continue;
+        if (r < 8) {
+            /* the new move.l sets flags */
+            if (how == 1 && fl_reg(p->oper2) >= 8 && (p->livef & FL_NZVC))
+                continue;
+            if (how == 4 && (p->livef & FL_NZVC
+                             & ~fl_sets(p, fl_kind(p->opcode))))
+                continue;
+        }
+        break;
+    }
+    if (r >= 15 || (r >= 8 && needd))
+        return 0;
+    first = p;
+    switch (how) {
+    case 1:
+        (void) fl_insmove(p, p->oper2, fl_mkreg(r));
+        break;
+    case 2:
+        (void) fl_insmove(p, p->oper1, fl_mkreg(r));
+        break;
+    case 3:
+        p = fl_insmove(p, m, fl_mkreg(r));     /* not itself changed below */
+        break;
+    default:
+        if (p->back == NULL)
+            return 0;
+        if (m == p->oper1)
+            p->oper1 = fl_mkreg(r);
+        else
+            p->oper2 = fl_mkreg(r);
+        first = fl_insmove(p->back, m, fl_mkreg(r));
+        break;
+    }
+    for (q = p->fwd;; q = q->fwd) {
+        if (is_comment(q->opcode) || fl_is_bcc(q->opcode))
+            continue;           /* last is neither */
+        which = fl_reads(q, b, d, &dreg);
+        if (which == 1)
+            q->oper1 = fl_mkreg(r);
+        else if (which == 2)
+            q->oper2 = fl_mkreg(r);
+        if (q == last)
+            break;
+        if (which == 0 && fl_modifies(q, b, d)) {
+            t = q->oper2;
+            q->oper2 = fl_mkreg(r);
+            q = fl_insmove(q, fl_mkreg(r), t);
+        }
+    }
+    fl_refresh(first, last);
+    return 1;
+}
+
+int
+flow_keep()
+{
+    struct ocode   *p;
+    unsigned long   saved;
+    int             min, did;
+
+    if (volatile_seen || !flow_live())
+        return 0;
+    saved = fl_saved();
+    did = 0;
+    for (min = 4; min > 0; min >>= 1)
+        for (p = peep_head; p != NULL; p = p->fwd)
+            if (!is_comment(p->opcode) && p->opcode != op_label
+                && !fl_barrier(p) && !is_fpu_op(p->opcode))
+                did |= fl_keep(p, min, saved);
     return did;
 }
 

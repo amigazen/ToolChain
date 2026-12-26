@@ -1222,6 +1222,8 @@ postfix(node, pnode, tptr)
             getsym();   /* past -> or . */
             if (tptr != NULL && (tptr->qualifiers & QUAL_VOLATILE))
                 volatile_seen = volatile_fn = 1;
+            if (tptr != NULL && tptr->type == bt_union && tptr->size >= 4)
+                union_seen = 1;
             if (lastst != id)
                 error(ERR_IDEXPECT, NULL);
             else {

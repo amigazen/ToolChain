@@ -8,7 +8,8 @@
 *
 * C calling convention: arguments on the stack, result in D0.  Only D0, D1,
 * A0 and A1 change, as for AC's other helpers.  68000-safe: words and longs
-* are moved only between even addresses.
+* are moved only between even addresses, unless exec says the processor is a
+* 68020 or later.
 *
 * Assemble: A68k -ocrt/ac_string.o crt/ac_string.s
 *
@@ -64,14 +65,14 @@ acm_fwd:
 	beq.s	acf_deven
 	move.w	A1,D1
 	btst	#0,D1
-	beq.s	acf_bytes		; parities differ: bytes only
+	beq.w	acf_odd			; parities differ
 	move.b	(A1)+,(A0)+		; both odd: one byte makes both even
 	subq.l	#1,D0
 	bra.s	acf_even
 acf_deven:
 	move.w	A1,D1
 	btst	#0,D1
-	bne.s	acf_bytes
+	bne.w	acf_odd
 acf_even:
 	move.l	D0,D1
 	lsr.l	#5,D1			; 32-byte blocks
@@ -128,6 +129,51 @@ acf_bl:
 	rts
 
 *
+* One address is odd: longs on a 68020 or later, which reads them anywhere
+* (written to even addresses), else bytes, 16 at a time.
+*
+acf_odd:
+	move.l	A1,-(A7)
+	move.l	4.W,A1
+	btst	#1,297(A1)		; AttnFlags: AFB_68020
+	movea.l	(A7)+,A1		; keeps the flags
+	beq.s	acf_ub
+	move.w	A0,D1
+	btst	#0,D1
+	beq.s	acf_even
+	move.b	(A1)+,(A0)+
+	subq.l	#1,D0
+	bra.w	acf_even
+acf_ub:
+	move.l	D0,D1
+	lsr.l	#4,D1
+	subq.l	#1,D1
+acf_ubl:
+	move.b	(A1)+,(A0)+
+	move.b	(A1)+,(A0)+
+	move.b	(A1)+,(A0)+
+	move.b	(A1)+,(A0)+
+	move.b	(A1)+,(A0)+
+	move.b	(A1)+,(A0)+
+	move.b	(A1)+,(A0)+
+	move.b	(A1)+,(A0)+
+	move.b	(A1)+,(A0)+
+	move.b	(A1)+,(A0)+
+	move.b	(A1)+,(A0)+
+	move.b	(A1)+,(A0)+
+	move.b	(A1)+,(A0)+
+	move.b	(A1)+,(A0)+
+	move.b	(A1)+,(A0)+
+	move.b	(A1)+,(A0)+
+	dbra	D1,acf_ubl
+	clr.w	D1
+	subq.l	#1,D1
+	bcc.s	acf_ubl
+	moveq	#15,D1
+	and.l	D1,D0
+	bra.w	acf_bytes
+
+*
 * acm_bwd: copy D0 bytes from -(A1) to -(A0) (A0/A1 point past the ends).
 *
 acm_bwd:
@@ -139,14 +185,14 @@ acm_bwd:
 	beq.s	acb_deven
 	move.w	A1,D1
 	btst	#0,D1
-	beq.s	acb_bytes
+	beq.w	acb_odd
 	move.b	-(A1),-(A0)
 	subq.l	#1,D0
-	bra.s	acb_even
+	bra.w	acb_even
 acb_deven:
 	move.w	A1,D1
 	btst	#0,D1
-	bne.s	acb_bytes
+	bne.w	acb_odd
 acb_even:
 	move.l	D0,D1
 	lsr.l	#5,D1
@@ -201,6 +247,51 @@ acb_bl:
 	subq.l	#1,D0
 	bcc.s	acb_bl
 	rts
+
+*
+* One address is odd: longs on a 68020 or later, which reads them anywhere
+* (written to even addresses), else bytes, 16 at a time.
+*
+acb_odd:
+	move.l	A1,-(A7)
+	move.l	4.W,A1
+	btst	#1,297(A1)		; AttnFlags: AFB_68020
+	movea.l	(A7)+,A1		; keeps the flags
+	beq.s	acb_ub
+	move.w	A0,D1
+	btst	#0,D1
+	beq.s	acb_even
+	move.b	-(A1),-(A0)
+	subq.l	#1,D0
+	bra.w	acb_even
+acb_ub:
+	move.l	D0,D1
+	lsr.l	#4,D1
+	subq.l	#1,D1
+acb_ubl:
+	move.b	-(A1),-(A0)
+	move.b	-(A1),-(A0)
+	move.b	-(A1),-(A0)
+	move.b	-(A1),-(A0)
+	move.b	-(A1),-(A0)
+	move.b	-(A1),-(A0)
+	move.b	-(A1),-(A0)
+	move.b	-(A1),-(A0)
+	move.b	-(A1),-(A0)
+	move.b	-(A1),-(A0)
+	move.b	-(A1),-(A0)
+	move.b	-(A1),-(A0)
+	move.b	-(A1),-(A0)
+	move.b	-(A1),-(A0)
+	move.b	-(A1),-(A0)
+	move.b	-(A1),-(A0)
+	dbra	D1,acb_ubl
+	clr.w	D1
+	subq.l	#1,D1
+	bcc.s	acb_ubl
+	moveq	#15,D1
+	and.l	D1,D0
+	bra.w	acb_bytes
 
 *****************************************************************************
 * void *__ac_memset(void *dst, int c, size_t n)

@@ -62,6 +62,7 @@ extern int      total_errors;
 static void     peep_vt();
 extern int      func_final_flush;
 extern void     flow_opt();
+extern int      flow_same(), flow_keep();
 static void     peep_small_folds();
 static void     peep_leaf_rename();
 static void     peep_xjump();
@@ -3026,8 +3027,12 @@ opt3()
     peep_bra_next();
     peep_ext_narrow();
     peep_dup_and();
-    if (func_final_flush)
+    if (func_final_flush) {
+        if (flow_same())
+            flow_opt(0);
+        (void) flow_keep();
         flow_opt(1);
+    }
 }
 
 /*

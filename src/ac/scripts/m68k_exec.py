@@ -1538,6 +1538,21 @@ def _fl_fcallcmp(x, y):
             + 1024 * ((a if a & 1 else b) != 0))
 
 
+# they check themselves: 0 when right
+TESTS['exec_keep.c'] = {
+    't_k_insert': (['i', 'i'], 'i', lambda x, y: 0),
+    't_k_long': (['i', 'i'], 'i', lambda x, y: 0),
+    't_k_byte': (['i', 'i'], 'i', lambda x, y: 0),
+    't_k_struct': (['i', 'i'], 'i', lambda x, y: 0),
+    't_k_halves': (['i', 'i'], 'i', lambda x, y: 0),
+    't_k_steps': (['i', 'i'], 'i', lambda x, y: 0),
+    't_k_moves': (['i', 'i'], 'i', lambda x, y: 0),
+}
+
+TESTS['exec_keepu.c'] = {
+    't_k_union': (['i', 'i'], 'i', lambda x, y: 0),
+}
+
 TESTS['exec_flow.c'] = {
     't_fl_constshr': (['i', 'i'], 'i', lambda x, y: s32((x ^ y) + 16)),
     't_fl_fcallcmp': (['i', 'i'], 'i', _fl_fcallcmp),

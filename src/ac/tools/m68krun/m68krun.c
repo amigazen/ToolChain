@@ -1786,6 +1786,11 @@ int main(int argc, char **argv)
     fake_os_init();
     fake_process_init();
     m68k_write_memory_32(4, FAKE_LIB(LIB_EXEC));        /* SysBase */
+    m68k_write_memory_16(FAKE_LIB(LIB_EXEC) + 296,      /* AttnFlags */
+                         cpu == M68K_CPU_TYPE_68000 ? 0
+                         : cpu == M68K_CPU_TYPE_68010 ? 1
+                         : cpu == M68K_CPU_TYPE_68020 ? 3
+                         : cpu == M68K_CPU_TYPE_68030 ? 7 : 15);
 
     setvbuf(stdout, NULL, _IOLBF, 0);
     while (fgets(line, sizeof line, stdin) != NULL) {
