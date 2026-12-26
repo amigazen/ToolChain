@@ -176,4 +176,6 @@ struct ocode {
     enum e_op       opcode;
     short       length;
     struct amode   *oper1, *oper2;
+    unsigned long   live;   /* Flow.c: registers read later */
+    short           livef;  /* and condition codes */
 };

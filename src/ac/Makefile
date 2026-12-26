@@ -72,6 +72,7 @@ CSOURCES = \
 	DBX.c \
 	Decl.c \
 	Expr.c \
+	Flow.c \
 	Force.c \
 	FrontEnd.c \
 	Func.c \

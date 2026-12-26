@@ -469,8 +469,8 @@ dooper(node)
             long r;
 
             if (ep->signedflag == 0)
-                r = (long) ((unsigned long) ep->v.p[0]->v.i
-                    >> (int) ep->v.p[1]->v.i);
+                r = icon_wrap32((long) (((unsigned long) ep->v.p[0]->v.i
+                    & 0xFFFFFFFFUL) >> (int) ep->v.p[1]->v.i));
             else
                 r = ep->v.p[0]->v.i >> ep->v.p[1]->v.i;
             if (!icon_fold_data(r))

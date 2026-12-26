@@ -120,8 +120,10 @@ struct cse {
     struct enode   *exp;    /* optimizable expression */
     int             uses;   /* number of uses */
     int             duses;  /* number of dereferenced uses */
+    long            freq;   /* uses weighted by how often they likely run */
     int             voidf;  /* cannot optimize flag */
     int             reg;    /* allocated register */
+    long            needd;  /* freq of the uses that take no address register */
     int             dataop; /* target of &= |= ^= <<= >>= *= /= %=: no An */
     int             inl_expr; /* inliner temp: id of its only expression */
 };
@@ -140,6 +142,8 @@ struct cse {
  * callee copies the value there.  gen_fcall makes the space.
  */
 #define FC_SRET     4
+/* en_fcall signedflag: the callee returns float (real_size) */
+#define FC_FLT      5
 #define IS_SRET(t)  ((t) != NULL && ((t)->type == bt_struct \
                      || (t)->type == bt_union) && !(t)->cplx)
 #define FC_ADDR(n)  ((n)->signedflag == FC_CPLX || (n)->signedflag == FC_SRET)

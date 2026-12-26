@@ -22,12 +22,17 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TOOLS = os.path.join(ROOT, 'build', 'host-tools')
-OUT = os.path.join(ROOT, 'build', 'exec')
+# AC_EXEC_OUT: another directory, for runs side by side
+OUT = os.environ.get('AC_EXEC_OUT') or os.path.join(ROOT, 'build', 'exec')
 M64 = (1 << 64) - 1
 M32 = (1 << 32) - 1
 
 # ---------------------------------------------------------------- kinds
 # Each kind: (number of stacked longwords, to-longwords, Python domain)
+
+
+def u32(v):
+    return v & 0xFFFFFFFF
 
 
 def s32(v):
@@ -1408,6 +1413,145 @@ def _ret_narrow(x, y):
 def _ret_narrowx(x, y):
     """exec_scope.c t_ret_narrowx: the same through extern functions."""
     return _rn([_rn_swap(x), _rn_sx(y * 5, 16), ~x & 0xFF, _rn_sx(y - 7, 8)])
+
+
+def _fl_fill(x):
+    x = u32(x)
+    a = [(i * 7 + (x >> 8)) & 0xFF for i in range(80)]
+    lo = [s32(x + i * 40503) for i in range(16)]
+    sh = [((x ^ (i * 773)) & 0xFFFF ^ 0x8000) - 0x8000 for i in range(16)]
+    return a, list(a), lo, sh
+
+
+def _fl_match(x, y):
+    n, lim, i = x & 63, y & 63, 0
+    while True:
+        for _ in range(4):
+            i += 1
+            if i == n:
+                return i * 101
+        if i >= lim:
+            return i * 101
+
+
+def _fl_match1(x, y):
+    i = 1
+    while i != x & 63 and i < y & 63:
+        i += 1
+    return i
+
+
+def _fl_crc(x, y):
+    c, a = u32(x), _fl_fill(y)[0]
+    for i in range((y & 31) + 8):
+        k = (c ^ a[i]) & 0xFF
+        c = (k * 0x01010101 ^ (k << 13) ^ (k * k)) & 0xFFFFFFFF ^ (c >> 8)
+    return s32(c)
+
+
+def _fl_cmp(x, y):
+    def sx(v, b):
+        return ((v & ((1 << b) - 1)) ^ (1 << (b - 1))) - (1 << (b - 1))
+    r = 0
+    for a, b in ((sx(x, 32), sx(y, 32)), (sx(y, 32), sx(x, 32)),
+                 (u32(x), u32(y)), (u32(y), u32(x)),
+                 (sx(x, 16), sx(y, 16)), (y & 0xFFFF, x & 0xFFFF),
+                 (sx(x, 8), sx(y, 8)), (y & 0xFF, x & 0xFF)):
+        r = r * 3 + (a < b)
+        r ^= 2 * (a <= b)
+        r += 4 * (a > b)
+        r ^= 8 * (a >= b)
+        r += 16 * (a == b)
+        r ^= 32 * (a != b)
+    return s32(r)
+
+
+def _fl_bits(x, y):
+    v, n = u32(x), y & 31
+    r = (v >> n & 1) | (v >> 18 & 1) << 1 | (v >> 31) << 2
+    r |= (not v & 0x80) << 3 | (v >> 15 & 1) << 4 | (not v & 32) << 5
+    r |= 1 << (n & 7) << 8
+    v |= 1 << n
+    r ^= v & ((1 << n) - 1)
+    r = u32(r - v)
+    if s32(-v) < 0:
+        r ^= 0x1000
+    return s32(r)
+
+
+def _fl_index(x, y):
+    _, _, lo, sh = _fl_fill(x)
+    i = y & 7
+    r = lo[i] + lo[i + 3]
+    for v in (lo[i + 2], sh[i], sh[i + 1], sh[i + 5], sh[i + 4], lo[15], lo[14]):
+        r = r * 5 + v
+    return s32(r + 14 + i + 4)
+
+
+def _fl_overlap(x, y):
+    a = _fl_fill(x)[0]
+    n, dist, r = (y & 31) + 3, (x & 7) + 1, 0
+    for i in range(n):
+        a[dist + i] = a[i]
+    for i in range(48):
+        r = r * 3 + a[i]
+    return s32(r + dist + n)
+
+
+def _fl_leaf(x, y):
+    a, b, lo, sh = _fl_fill(x)
+    r = 0
+    for i in range((y & 15) + 1):
+        a[i] ^= b[9 + i]
+        r += u32(lo[i]) ^ u32(lo[15 - i])
+        r += sh[i] - sh[15 - i]
+        r = r * 3 + a[i]
+    return s32(r)
+
+
+def _fl_deadpop(x, y):
+    def quo(a, b):
+        return abs(a) // b * (1 if a >= 0 else -1)
+    a = s32((x + y) << int(x >= 1))
+    b = s32(a - x)
+    c = s32(b ^ quo(y, (x & 255) | 1))
+    for d in range(3):
+        m = (c & 7) | 1
+        n = d - 65536
+        b = s32(b + n - quo(n, m) * m)
+        c = s32(c - b)
+    return s32(a + b * 3 + c * 5)
+
+
+def _fl_testint(x, y):
+    u = 255 if y & 1 else x & 255
+    return 31 + 64 * (u != 0) + 128 * (u != 255)
+
+
+def _fl_fcallcmp(x, y):
+    a, b = x >> 12, y >> 12
+    p, q = (a if a & 1 else b), (b if b & 1 else a)
+    return ((a < b) + 2 * (a >= b) + 4 * (a > b) + 8 * (p <= q)
+            + 16 * (p > b * 0.5) + 32 * (p < q) + 64 * (a & 3 != 0)
+            + 128 * (a == b) + 256 * (a & 1)
+            + 512 * ((a if b & 1 else b) != 0)
+            + 1024 * ((a if a & 1 else b) != 0))
+
+
+TESTS['exec_flow.c'] = {
+    't_fl_constshr': (['i', 'i'], 'i', lambda x, y: s32((x ^ y) + 16)),
+    't_fl_fcallcmp': (['i', 'i'], 'i', _fl_fcallcmp),
+    't_fl_testint': (['i', 'i'], 'i', _fl_testint),
+    't_fl_deadpop': (['i', 'i'], 'i', _fl_deadpop),
+    't_fl_match': (['i', 'i'], 'i', _fl_match),
+    't_fl_match1': (['i', 'i'], 'i', _fl_match1),
+    't_fl_crc': (['i', 'i'], 'i', _fl_crc),
+    't_fl_cmp': (['i', 'i'], 'i', _fl_cmp),
+    't_fl_bits': (['i', 'i'], 'i', _fl_bits),
+    't_fl_index': (['i', 'i'], 'i', _fl_index),
+    't_fl_overlap': (['i', 'i'], 'i', _fl_overlap),
+    't_fl_leaf': (['i', 'i'], 'i', _fl_leaf),
+}
 
 
 def _ret_bool(x, y):

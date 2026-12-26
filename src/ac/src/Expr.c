@@ -1296,6 +1296,8 @@ postfix(node, pnode, tptr)
                 pnode->signedflag = FC_CPLX;    /* returned in registers */
             else if (IS_SRET(tptr))
                 pnode->signedflag = FC_SRET;    /* hidden result pointer */
+            else if (tptr != NULL && tptr->type == bt_float)
+                pnode->signedflag = FC_FLT;
             needpunc(closepa);
             break;
         default:

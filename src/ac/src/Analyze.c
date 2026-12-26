@@ -65,6 +65,8 @@ extern int      fn_saveds_near();
 extern int      fn_asm_direct();   /* GenStmt.c: -data=near __saveds */
 extern void     gen_load_a4();
 
+int             desire(struct cse *csp);
+
 static struct cse *olist;   /* list of optimizable expressions */
 
 /*
@@ -165,6 +167,92 @@ copynode(struct enode *node)
  */
 static int      scan_weight = 1;
 
+/*
+ * How often the code being scanned is likely to run, FREQ_ONE being once
+ * per call: times 32 per loop, and shared out between the
+ * arms of an if, ?:, && and ||.  It only decides which variables come
+ * first for the registers; whether one is worth a register at all is still
+ * counted in uses (size).  zlib's longest_match kept a limit it compares
+ * once per match in D7 and the chain it follows for every candidate on
+ * the stack.
+ */
+#define FREQ_ONE        512L
+#define FREQ_LOOP       32L
+#define FREQ_MAX        8388608L        /* 128 uses still fit 31 bits */
+#define PROB_ONE        256L
+static long     scan_freq = FREQ_ONE;
+static int      scan_call;      /* a call, or a goto-less asm, was seen */
+
+static long
+freq_share(f, prob)
+    long            f, prob;
+{
+    f = f * prob / PROB_ONE;
+    return f > 0 ? f : 1L;
+}
+
+static long
+freq_loop(f)
+    long            f;
+{
+    return f >= FREQ_MAX / FREQ_LOOP ? FREQ_MAX : f * FREQ_LOOP;
+}
+
+/* chance, of PROB_ONE, that a condition holds: a half for each test */
+static long
+cond_prob(ep)
+    struct enode   *ep;
+{
+    long            a, b;
+
+    if (ep == NULL)
+        return PROB_ONE / 2;
+    switch (ep->nodetype) {
+    case en_icon:
+        return ep->v.i != 0 ? PROB_ONE : 0L;
+    case en_not:
+        return PROB_ONE - cond_prob(ep->v.p[0]);
+    case en_land:
+        a = cond_prob(ep->v.p[0]);
+        b = cond_prob(ep->v.p[1]);
+        return a * b / PROB_ONE;
+    case en_lor:
+        a = PROB_ONE - cond_prob(ep->v.p[0]);
+        b = PROB_ONE - cond_prob(ep->v.p[1]);
+        return PROB_ONE - a * b / PROB_ONE;
+    default:
+        return PROB_ONE / 2;
+    }
+}
+
+/* does the block always leave (1: the loop or function, 2: by continue)? */
+static int
+block_leaves(block)
+    struct snode   *block;
+{
+    int             a, b;
+
+    for (; block != NULL; block = block->next) {
+        switch (block->stype) {
+        case st_return:
+        case st_break:
+        case st_goto:
+            return 1;
+        case st_continue:
+            return 2;
+        case st_if:
+            a = block_leaves(block->s1);
+            b = block_leaves(block->s2);
+            if (a && b)
+                return a > b ? a : b;
+            break;
+        default:
+            break;
+        }
+    }
+    return 0;
+}
+
 struct cse     *
 enternode(struct enode *node, int duse)
 
@@ -180,6 +268,8 @@ enternode(struct enode *node, int duse)
         csp = (struct cse *) xalloc(sizeof(struct cse));
         csp->next = olist;
         csp->uses = scan_weight;
+        csp->freq = scan_freq;
+        csp->needd = 0L;
         csp->duses = (duse != 0) ? scan_weight : 0;
         csp->exp = copynode(node);
         csp->voidf = FALSE;
@@ -188,6 +278,8 @@ enternode(struct enode *node, int duse)
         return csp;
     }
     csp->uses += scan_weight;
+    if (csp->freq < 0x3F000000L)
+        csp->freq += scan_freq;
     if (duse)
         csp->duses += scan_weight;
     return csp;
@@ -231,6 +323,46 @@ scaled_or_icon(struct enode *ep)
     return 0;
 }
 
+/* node, if a variable, is used where the 68000 wants a data register */
+static void
+need_data(node)
+    struct enode   *node;
+{
+    struct cse     *csp;
+
+    if (node != NULL && (csp = searchnode(node)) != NULL
+        && csp->needd < 0x3F000000L)
+        csp->needd += scan_freq;
+}
+
+/* a variable updated in place costs a read and a write in memory */
+static void
+use_again(node)
+    struct enode   *node;
+{
+    struct cse     *csp;
+
+    if (node != NULL && (csp = searchnode(node)) != NULL
+        && csp->freq < 0x3F000000L)
+        csp->freq += scan_freq;
+}
+
+/* x * 2, 4 or 8: what an index can scale (68020) */
+static int
+scaled_index(ep)
+    struct enode   *ep;
+{
+    long            k;
+
+    if (ep == NULL || ep->v.p[1] == NULL || ep->v.p[1]->nodetype != en_icon)
+        return 0;
+    k = ep->v.p[1]->v.i;
+    if (ep->nodetype == en_lsh)
+        return k >= 1 && k <= 3;
+    return (ep->nodetype == en_mul || ep->nodetype == en_umul)
+        && (k == 2 || k == 4 || k == 8);
+}
+
 void
 scanexpr(struct enode *node, int duse)
 
@@ -243,6 +375,7 @@ scanexpr(struct enode *node, int duse)
  */
 {
     struct cse     *csp, *csp1;
+    long            f, prob;
 
     if (node == NULL)
         return;
@@ -267,6 +400,7 @@ scanexpr(struct enode *node, int duse)
         if ((csp = voidauto(node)) != NULL) {
             csp1 = enternode(node, duse);
             csp1->uses = (csp1->duses += csp->uses);
+            csp1->freq += csp->freq;
         }
         else
             csp1 = enternode(node, duse);
@@ -319,11 +453,15 @@ scanexpr(struct enode *node, int duse)
     case en_llcl:
     case en_llcul:
 
+    case en_info:
+        scanexpr(node->v.p[0], duse);
+        break;
+
     case en_uminus:
     case en_compl:
     case en_not:
-    case en_info:
         scanexpr(node->v.p[0], duse);
+        need_data(node->v.p[0]);
         break;
 
     case en_ainc:
@@ -340,6 +478,7 @@ scanexpr(struct enode *node, int duse)
          */
         scanexpr(node->v.p[0], duse);
         scanexpr(node->v.p[1], 0);
+        use_again(node->v.p[0]);
         break;
 
     case en_add:
@@ -375,8 +514,17 @@ scanexpr(struct enode *node, int duse)
                 && node->v.p[1]->nodetype != en_lsh) {
                 scanexpr(node->v.p[0], 1);
                 scanexpr(node->v.p[1], 0);
+                need_data(node->v.p[1]);
                 break;
             }
+        }
+        else if (node->nodetype == en_add
+                 && scaled_index(node->v.p[1])
+                 && OPT_REF(OPT_OFF_Cpu020) >= 68020) {
+            /* &p[i]: lea 0(An,Dn.l*4) */
+            scanexpr(node->v.p[0], 1);
+            scanexpr(node->v.p[1], 0);
+            break;
         }
         scanexpr(node->v.p[0], 0);
         scanexpr(node->v.p[1], 0);
@@ -406,8 +554,6 @@ scanexpr(struct enode *node, int duse)
     case en_and:
     case en_or:
     case en_xor:
-    case en_lor:
-    case en_land:
     case en_eq:
     case en_ne:
     case en_gt:
@@ -429,7 +575,6 @@ scanexpr(struct enode *node, int duse)
     case en_asand:
     case en_asor:
     case en_aseor:
-    case en_cond:
     case en_void:
     case en_assign:
         /*
@@ -440,6 +585,24 @@ scanexpr(struct enode *node, int duse)
         scanexpr(node->v.p[0], 0);
         scanexpr(node->v.p[1], 0);
         switch (node->nodetype) {
+        case en_asadd:
+        case en_assub:
+            use_again(node->v.p[0]);
+            break;
+        case en_and:
+        case en_or:
+        case en_xor:
+        case en_mul:
+        case en_umul:
+        case en_div:
+        case en_udiv:
+        case en_mod:
+        case en_umod:
+        case en_lsh:
+        case en_rsh:
+            need_data(node->v.p[0]);
+            need_data(node->v.p[1]);
+            break;
         case en_asmul:
         case en_asdiv:
         case en_asmod:
@@ -451,6 +614,8 @@ scanexpr(struct enode *node, int duse)
         case en_asand:
         case en_asor:
         case en_aseor:
+            need_data(node->v.p[1]);
+            use_again(node->v.p[0]);
             /* the operation needs a data register as its destination */
             if ((csp = searchnode(node->v.p[0])) != NULL)
                 csp->dataop = TRUE;
@@ -459,7 +624,32 @@ scanexpr(struct enode *node, int duse)
             break;
         }
         break;
+    case en_land:
+    case en_lor:
+        scanexpr(node->v.p[0], 0);
+        f = scan_freq;
+        prob = cond_prob(node->v.p[0]);
+        scan_freq = freq_share(f, node->nodetype == en_land
+                               ? prob : PROB_ONE - prob);
+        scanexpr(node->v.p[1], 0);
+        scan_freq = f;
+        break;
+    case en_cond:
+        scanexpr(node->v.p[0], 0);
+        f = scan_freq;
+        prob = cond_prob(node->v.p[0]);
+        if (node->v.p[1] != NULL && node->v.p[1]->nodetype == en_void) {
+            scan_freq = freq_share(f, prob);
+            scanexpr(node->v.p[1]->v.p[0], 0);
+            scan_freq = freq_share(f, PROB_ONE - prob);
+            scanexpr(node->v.p[1]->v.p[1], 0);
+        }
+        else
+            scanexpr(node->v.p[1], 0);
+        scan_freq = f;
+        break;
     case en_fcall:
+        scan_call = 1;
         /* a #pragma library call loads A6: allocate saves it once */
         if (node->v.p[0]->nodetype == en_nacon
             && pragma_base_of(node->v.p[0]->v.sp) != NULL)
@@ -506,10 +696,15 @@ scan(struct snode *block)
  * a block of statements.
  */
 {
-    int             w;
+    int             w, away;
+    long            f, fin, prob;
 
+    fin = scan_freq;
     while (block != NULL) {
         switch (block->stype) {
+        case st_asm:
+            scan_call = 1;
+            break;
         case st_return:
         case st_expr:
             opt4(&block->exp);
@@ -518,42 +713,66 @@ scan(struct snode *block)
         case st_while:
         case st_do:
             w = scan_weight;
+            f = scan_freq;
             if (scan_weight < 512)
                 scan_weight *= 8;
+            scan_freq = freq_loop(f);
             opt4(&block->exp);
             scanexpr(block->exp, 0);
             scan(block->s1);
             scan_weight = w;
+            scan_freq = f;
             break;
         case st_for:
             opt4(&block->label);
             scanexpr((struct enode *)block->label, 0);
             w = scan_weight;
+            f = scan_freq;
             if (scan_weight < 512)
                 scan_weight *= 8;
+            scan_freq = freq_loop(f);
             opt4(&block->exp);
             scanexpr(block->exp, 0);
             scan(block->s1);
             opt4(&block->s2);
             scanexpr((struct enode *)block->s2, 0);
             scan_weight = w;
+            scan_freq = f;
             break;
         case st_if:
             opt4(&block->exp);
             scanexpr(block->exp, 0);
+            f = scan_freq;
+            prob = cond_prob(block->exp);
+            /* leaving the loop or the function is the unlikely way */
+            away = block_leaves(block->s1);
+            if (away == 1 && prob > PROB_ONE / 8)
+                prob = PROB_ONE / 8;
+            scan_freq = freq_share(f, prob);
             scan(block->s1);
+            scan_freq = freq_share(f, PROB_ONE - prob);
             scan(block->s2);
+            /* what follows runs only when the if did not leave */
+            scan_freq = away ? freq_share(f, PROB_ONE - prob) : f;
             break;
         case st_switch:
             opt4(&block->exp);
             scanexpr(block->exp, 0);
+            f = scan_freq;
+            scan_freq = freq_share(f, PROB_ONE / 4);
             scan(block->s1);
+            scan_freq = f;
             break;
         case st_case:
+            f = scan_freq;
             scan(block->s1);
+            scan_freq = f;
+            break;
+        case st_label:
+            /* reached by goto too: as often as the block is entered */
+            scan_freq = fin;
             break;
         case st_goto:
-        case st_label:
         case st_break:
         case st_continue:
         case st_comment:
@@ -561,6 +780,7 @@ scan(struct snode *block)
         }
         block = block->next;
     }
+    scan_freq = fin;
 }
 
 void
@@ -578,6 +798,16 @@ exchange(struct cse **c1)
     csp1->next = csp2->next;
     csp2->next = csp1;
     *c1 = csp2;
+}
+
+/* what a register for csp saves, by how often it is used */
+static long
+hotness(csp)
+    struct cse     *csp;
+{
+    if (desire(csp) == 0)
+        return 0L;
+    return lvalue(csp->exp) ? 2 * csp->freq : csp->freq;
 }
 
 int
@@ -671,7 +901,7 @@ bsort(struct cse **list)
         return 0;
     rc = bsort(&(csp1->next));
     csp2 = csp1->next;
-    if (desire(csp1) < desire(csp2)) {
+    if (hotness(csp1) < hotness(csp2)) {
         exchange(list);
         return 1;
     }
@@ -801,11 +1031,50 @@ ra_pick(csp, lo, hi, a6)
     for (r = lo; r <= hi; r++)
         if (ra_reg_ok(csp, r))
             return r;
+    /*
+     * A4 where it is no data base and no callee could want it: -data=far
+     * functions that call nothing.
+     */
+    if (hi == 11 && !scan_call && !OPT_REF(OPT_OFF_DataNear)
+        && ra_reg_ok(csp, 12))
+        return 12;
     /* A5 when the frame is addressed from A7 (GenStmt frame_pseudo) */
     if (hi == 11 && frame_pseudo && ra_reg_ok(csp, 13))
         return 13;
     if (a6 && ra_reg_ok(csp, 14))
         return 14;
+    return -1;
+}
+
+/*
+ * csp needs a data register and they are taken: free one by moving a
+ * variable that is only copied, added or compared to an address register.
+ */
+static int
+ra_make_room(csp, a6)
+    struct cse     *csp;
+    int             a6;
+{
+    struct cse     *o, *best;
+    int             r, d;
+
+    best = NULL;
+    for (o = olist; o != NULL; o = o->next)
+        if (o != csp && o->reg >= 2 && o->reg <= 7 && o->needd == 0L
+            && !o->dataop && o->inl_expr == 0
+            && (o->exp->nodetype == en_l_ref || o->exp->nodetype == en_ul_ref)
+            && ra_param_slot(ra_fn_cur, o->exp) != o->reg)
+            best = o;       /* the last is the least used */
+    if (best == NULL)
+        return -1;
+    r = ra_pick(best, 10, 11, a6);
+    if (r < 0)
+        return -1;
+    d = best->reg;
+    best->reg = r;
+    if (ra_reg_ok(csp, d))
+        return d;
+    best->reg = d;          /* shared with inliner temporaries */
     return -1;
 }
 
@@ -933,6 +1202,10 @@ allocate(void)
                 csp->reg = ra_pick(csp, 10, 11, a6_ok);
             if (csp->reg == -1 && lvalue(csp->exp))
                 csp->reg = ra_pick(csp, 2, 7, 0);
+            if (csp->reg == -1 && lvalue(csp->exp)
+                && (csp->needd > 0L || csp->dataop
+                    || ra_narrow(csp->exp)))
+                csp->reg = ra_make_room(csp, a6_ok);
             if (csp->reg == -1 && csp->duses == 0 && lvalue(csp->exp)
                 && !csp->dataop
                 && (csp->exp->nodetype == en_l_ref
@@ -1291,6 +1564,8 @@ opt1(struct snode *block)
 {
     lvo_a6_saved = 0;
     scan_libcall = 0;
+    scan_call = 0;
+    scan_freq = FREQ_ONE;
     if (Options.Optimize) {
         olist = NULL;
         scan(block);    /* collect expressions */

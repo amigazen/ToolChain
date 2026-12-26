@@ -60,6 +60,8 @@ extern struct amode *make_immed();
 extern struct amode *make_indx();
 extern int      total_errors;
 static void     peep_vt();
+extern int      func_final_flush;
+extern void     flow_opt();
 static void     peep_small_folds();
 static void     peep_leaf_rename();
 static void     peep_xjump();
@@ -2994,6 +2996,8 @@ opt3()
             }
         }
     }
+    if (func_final_flush)
+        flow_opt(0);
     peep_fpu_slots();
     peep_fpu_fp1();
     peep_bcc_over();
@@ -3008,6 +3012,8 @@ opt3()
     peep_mask();
     peep_dead_clear();
     peep_dead_slots();
+    if (func_final_flush)
+        flow_opt(0);
     peep_leaf_rename();
     peep_imm_moveq();
     /*
@@ -3020,6 +3026,8 @@ opt3()
     peep_bra_next();
     peep_ext_narrow();
     peep_dup_and();
+    if (func_final_flush)
+        flow_opt(1);
 }
 
 /*
@@ -3471,7 +3479,7 @@ peep_is_bcc(op)
  */
 extern int      func_ret_value;
 
-static int
+int
 peep_void_func()
 {
     return !func_ret_value && lastfunc != NULL && lastfunc->name != NULL
@@ -3536,7 +3544,7 @@ peep_call_reads(p, r)
 extern int      type_size();
 
 /* does the function return its value (if any) in D0 alone? */
-static int
+int
 peep_ret_d0_only()
 {
     TYP            *tp;
@@ -4369,8 +4377,10 @@ peep_leaf_rename()
         return;
     mask = save_mask;
     for (from = 0; from < 15; from++) {
-        /* not A4 (near data), nor A5 unless frame_pseudo freed it */
-        if (!((mask >> from) & 1) || from == 12 || (from == 13 && !frame_pseudo))
+        /* not A4 as the data base, nor A5 unless frame_pseudo freed it */
+        if (!((mask >> from) & 1)
+            || (from == 12 && OPT_REF(OPT_OFF_DataNear))
+            || (from == 13 && !frame_pseudo))
             continue;
         to = -1;
         /* the scratch register its parameter arrived in */
@@ -5284,7 +5294,17 @@ peep_dead_slots()
                     live = 1;
             }
         }
-        if (!live && peep_flags_dead(ip))
+        if (live || !peep_flags_dead(ip))
+            continue;
+        if (ip->oper1->mode == am_ainc && (int) ip->oper1->preg == 7
+            && len == 4) {
+            /* a pop: the stack must still move */
+            ip->opcode = op_addq;
+            ip->length = 2;
+            ip->oper1 = make_immed(4L);
+            ip->oper2 = makeareg((enum e_am) 7);
+        }
+        else if (ip->oper1->mode != am_ainc && ip->oper1->mode != am_adec)
             peep_delete(ip);
     }
 }

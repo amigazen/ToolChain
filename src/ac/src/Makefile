@@ -138,6 +138,7 @@ CSOURCES = \
 	ErrRexx.c \
 	Link.c \
 	Expr.c \
+	Flow.c \
 	Force.c \
 	FrontEnd.c \
 	Func.c \
@@ -171,6 +172,7 @@ LINKMODULES = \
 	Init \
 	Optimize \
 	Register \
+	Flow \
 	Force \
 	Func \
 	IntExpr \

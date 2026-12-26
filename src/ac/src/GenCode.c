@@ -7362,14 +7362,14 @@ natural_size(node)
 }
 
 /*
- * 8 for a double-valued node, 4 for a float-valued one, else 0.  A call
- * returning float is not recognised (the node has no type), so its truth
- * test stays an integer test: only -0.0f is then wrong.
+ * 8 for a double-valued node, 4 for a float-valued one, else 0.
  */
 int
 real_size(node)
     struct enode   *node;
 {
+    int             siz;
+
     if (node == NULL)
         return 0;
     switch (node->nodetype) {
@@ -7399,7 +7399,14 @@ real_size(node)
     case en_fadecs:
         return 4;
     case en_fcall:
+        if (node->signedflag == FC_FLT)
+            return 4;
         return (node->size >= 8 && !FC_ADDR(node)) ? 8 : 0;
+    case en_cond:               /* its arms, in an en_void or en_else */
+        if (node->v.p[1] == NULL || is_ll_expr(node))
+            return 0;
+        siz = real_size(node->v.p[1]->v.p[0]);
+        return siz != 0 ? siz : real_size(node->v.p[1]->v.p[1]);
     case en_assign:
         return real_size(node->v.p[0]);
     case en_void:
@@ -8130,7 +8137,7 @@ falsejp(node, label)
             gen_code(op_beq, 0, make_label(label), NULL);
             break;
         }
-        siz1 = natural_size(node);
+        siz1 = test_size(node);
         ap = gen_expr(node, F_DREG, siz1);
         make_legal(ap, F_DREG, siz1);
         gen_code(op_tst, siz1, ap, NULL);

@@ -43,7 +43,7 @@ CFLAGS	= $(DEBUG)
 LIBS	= sc:lib/sc.lib sc:lib/scm.lib lib:amiga.lib 
 
 
-OBJS=	Analyze.o Expr.o Init.o Optimize.o Register.o Func.o Force.o \
+OBJS=	Analyze.o Expr.o Init.o Optimize.o Register.o Func.o Force.o Flow.o \
 		Intexpr.o Outcode.o Searchkw.o GenCode.o GenFloat.o List.o \
 		Peepgen.o Stmt.o Cmain.o FrontEnd.o ParseCc.o GenStmt.o Memmgt.o \
 		Precomp.o Preproc.o Pptoken.o Decl.o Getsym.o Symbol.o Builtins.o \
