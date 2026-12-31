@@ -2296,8 +2296,17 @@ do_static_assert()
                    && !fatal)
                 getsym();
         } else {
-            msg = litlate(laststr);
-            getsym();
+            msg = NULL;
+            while (lastst == sconst) {      /* "a" "b" */
+                char           *old;
+
+                old = msg;
+                msg = (char *) xalloc((int) ((old ? strlen(old) : 0)
+                                             + strlen(laststr) + 1));
+                strcpy(msg, old ? old : "");
+                strcat(msg, laststr);
+                getsym();
+            }
         }
     }
     needpunc(closepa);

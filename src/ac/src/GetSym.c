@@ -1269,6 +1269,9 @@ bn_bit(i)
 
 extern void     words_dbl();    /* OutCode.c */
 
+/* hexadecimal: rd_hi:rd_lo is the mantissa, and the value * 2^e10 */
+static int      rd_hex;
+
 static double
 rd_value(e10)
     long            e10;
@@ -1283,7 +1286,9 @@ rd_value(e10)
     w[0] = 0;
     w[1] = 0;
     e = rd_exp + e10;
-    if (rd_ndig == 0 || e < -400)
+    if (rd_hex)
+        e = 0;
+    if ((rd_hex ? (rd_hi | rd_lo) == 0 : rd_ndig == 0) || e < -400)
         goto done;                      /* zero */
     if (e > 400) {
         w[0] = 0x7ff00000UL;            /* infinity */
@@ -1295,7 +1300,7 @@ rd_value(e10)
     rd_bn[1] = (rd_lo >> 16) & 0xffffUL;
     rd_bn[2] = rd_hi & 0xffffUL;
     rd_bn[3] = (rd_hi >> 16) & 0xffffUL;
-    rd_bexp = 0;
+    rd_bexp = rd_hex ? rd_exp + e10 : 0;
     rd_sticky = rd_dropnz;
     if (e >= 0) {
         for (i = 0; i < e; i++)
@@ -1391,6 +1396,47 @@ getexp()
 }
 
 /*
+ * C99 0x1.8p-3: the digits before the '.' are in ival_hi:ival, lastch is
+ * the '.' or the p.  The exponent is required.
+ */
+static void
+gethexfloat()
+{
+    int             d;
+
+    rd_on = 0;
+    rd_exp = 0;
+    rd_dropnz = 0;
+    rd_hi = (unsigned long) ival_hi & 0xffffffffUL;
+    rd_lo = (unsigned long) ival & 0xffffffffUL;
+    if (lastch == '.') {
+        getch();
+        while (isidch(lastch) && (d = radix36(lastch)) >= 0 && d < 16) {
+            if (rd_hi & 0xf0000000UL) {
+                if (d != 0)
+                    rd_dropnz = 1;
+            }
+            else {
+                rd_hi = ((rd_hi << 4) | (rd_lo >> 28)) & 0xffffffffUL;
+                rd_lo = ((rd_lo << 4) | (unsigned long) d) & 0xffffffffUL;
+                rd_exp -= 4;
+            }
+            getch();
+        }
+    }
+    if (lastch != 'p' && lastch != 'P') {
+        error(ERR_FPCON, NULL);
+        rval = rd_value(0L);
+        lastst = rconst;
+        return;
+    }
+    getch();
+    rd_hex = 1;
+    getexp();
+    rd_hex = 0;
+}
+
+/*
  * Floating-constant suffixes (C99/C23): f/F -> float, l/L -> long double.
  * Amiga maps long double to double; value stays in rval as double.
  */
@@ -1419,6 +1465,9 @@ getfloatsuffix()
 void
 getnumber()
 {
+    int             hexf;
+
+    hexf = 0;
     ival_hi = 0;
     rval_float_suffix = 0;
     rd_reset();
@@ -1429,6 +1478,10 @@ getnumber()
         if (lastch == 'x' || lastch == 'X') {
             getch();
             getbase(16);
+            if (lastch == '.' || lastch == 'p' || lastch == 'P') {
+                gethexfloat();
+                hexf = 1;
+            }
         }
         else if (lastch == 'b' || lastch == 'B') {
             getch();
@@ -1441,13 +1494,13 @@ getnumber()
     }
 
     rd_on = 0;
-    if (lastch == '.') {
+    if (!hexf && lastch == '.') {
         getch();
         getfrac();  /* add the fractional part */
         rval = rd_value(0L);
         lastst = rconst;
     }
-    if (lastch == 'e' || lastch == 'E') {
+    if (!hexf && (lastch == 'e' || lastch == 'E')) {
         getch();
         getexp();   /* get the exponent */
     }

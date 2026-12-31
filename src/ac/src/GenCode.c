@@ -1993,7 +1993,8 @@ ll_unindex(ap)
 {
     struct amode   *an;
 
-    if (ap == NULL || ap->mode != am_indx2 || (int) ap->sreg > 1)
+    if (ap == NULL || (ap->mode != am_indx2 && ap->mode != am_indx3)
+        || (int) ap->sreg > 1)
         return;
     validate(ap);
     an = temp_addr();
@@ -2728,8 +2729,7 @@ gen_ll_to_l(node, flags, size)
         k = ep->v.p[1]->v.i - 32;
         ap = ll_src(ep->v.p[0]);
         validate(ap);
-        lo = copy_addr(ap);     /* high word: offset 0 */
-        freeop(ap);
+        lo = copy_addr(ap);     /* high word: offset 0; has ap's register */
         if (k != 0) {
             make_legal(lo, F_DREG | F_VOL, 4);
             ll_shift_k(ep->signedflag ? op_asr : op_lsr, k, lo);
@@ -2760,8 +2760,11 @@ gen_ll_to_l(node, flags, size)
 
     ap = gen_expr(node->v.p[0], F_ALL | F_MEM | F_IMMED, 8);
     ap = ll_to_mem(ap);
+    /*
+     * lo has ap's register now, and may be returned as memory: freed here,
+     * the register was used again for p in p->i = q->ll.
+     */
     lo = make_delta(copy_addr(ap), 4);
-    freeop(ap);
     make_legal(lo, flags, 4);
     return lo;
 }
@@ -3554,6 +3557,25 @@ data_temps(ap)
     if (ap->mode == am_indx2 && (int) ap->sreg <= 1)     /* (An,Dn) */
         n++;
     return n;
+}
+
+/* How many address temporaries (A0/A1) does AP hold? */
+static int
+addr_temps(ap)
+    struct amode   *ap;
+{
+    switch (ap->mode) {
+    case am_areg:
+    case am_ind:
+    case am_ainc:
+    case am_adec:
+    case am_indx:
+    case am_indx2:
+    case am_indx3:
+        return (int) ap->preg <= 1;
+    default:
+        return 0;
+    }
 }
 
 /* Does AP read data register R (as the operand or an index)? */
@@ -5361,6 +5383,23 @@ gen_massign(node, flags, size)
         freeop(ap1);
     }
     else {
+        /*
+         * An outer temporary (s->x in s->x.sar = p->sar = c) that the copy
+         * registers will displace goes on the stack now: pushed after these
+         * two addresses, it was popped in place of one of them.
+         */
+        if (!am_uses_dreg(ap1, 0) && !am_uses_dreg(ap1, 1)
+            && !am_uses_dreg(ap2, 0) && !am_uses_dreg(ap2, 1))
+            freeop(temp_data());
+        ssize = addr_temps(ap1) + addr_temps(ap2);
+        if (ssize < 2) {
+            ap3 = temp_addr();
+            ap4 = ssize == 0 ? temp_addr() : NULL;
+            freeop(ap4);
+            freeop(ap3);
+        }
+        ssize = total;
+
         if (ap2->mode == am_areg || ap2->mode == am_dreg)
             gen_code(op_move, 4, ap2, push);
         else
@@ -5589,6 +5628,10 @@ gen_assign(node, flags, size)
         mul64_dest = NULL;
         ap2 = gen_expr(node->v.p[0], F_ALL | F_MEM, size);
 
+        /* fd->t[2] = f(): the value goes back to D0:D1, or its index to D0 */
+        if (ap1->mode == am_freg || am_uses_dreg(ap1, 0)
+            || am_uses_dreg(ap1, 1))
+            ll_unindex(ap2);
         validate(ap2);
         validate(ap1);
 

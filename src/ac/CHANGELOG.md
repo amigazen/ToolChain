@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **`scripts/fuzz_assign.py`** - Random stores through nested pointers, of all types and in chains, compared with the host compiler
+- **Hexadecimal floating constants** - C99's `0x1.8p3`, `0x.8p-1f`, also in initialisers. Test: probe `c11_bits`
 - **Fields kept in registers (`Flow.c`)** - A `long` read again and again through a pointer (`s->strstart`) stays in a spare register along straight-line code, and an address worked out twice is reused. zlib's deflate is 20% faster than before on repetitive data and 3-6% on text and code. Not done in a file that uses `volatile`
 - **`-alias`** (also `-fno-strict-aliasing`) - As SAS/C's ALIAS. AC now takes a `short` stored through one pointer not to change a `long` read through another; this option turns that off, and so does using a union of 4 bytes or more in the file
 - **Faster `memcpy`/`memmove` when one address is odd** - Longs on a 68020 or later (from `AttnFlags`, so one library serves every CPU), an unrolled byte loop on the 68000
@@ -57,6 +59,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The PDC, Manx and UNIX makefiles in `src` (`Make.CHK`, `Make.DBG`, `Make.Manx`, `Make.PDC`, `Make.UNIX`, `MakeWith.CHK`, `MakeWith.PDC`, `PDC/Make.UNIX`)
 
 ### Fixed
+- **64-bit store through an index that is in D0** - `fd->t[2] = f();` with a `long long` element stored the result at the wrong address, without a message, when the index was a shared value kept on the stack: the index was loaded into D0, and then the result came back into D0:D1 over it. The address is now worked out first. Found with FFmpeg 7.1, where it damaged memory at random; code built before this fix may be affected, and wants compiling again. Test: probe `store64_index`
+- **A 64-bit field assigned to a narrower one** - `p->i = q->ll;`, also with a cast or a shift, read `q->ll` through the wrong pointer when both pointers had to be loaded first: the register with `q` was freed too early. Test: probe `ll_to_int`
+- **Structures assigned in a chain through pointers** - `o->st->sar = o->par->sar = s;` could write the inner copy over the start of `*o->st`: saving that address to free a register came between the copy's own two pushes and pops. Test: probe `struct_chain_ptr`
+- **Declarations after `case N:;`** - Were a syntax error, though C99 allows them; a `switch` now has a scope of its own. Test: probe `c11_bits`
+- **`long long` initialisers from 32-bit constant expressions** - `static const long long n = 7680 * 4320 * 120u;` was refused. Test: probe `c11_bits`
+- **`static_assert` with a message of several strings** - `static_assert(x, "a" "b")` was a syntax error. Test: probe `c11_bits`
 - **Compiler crash clearing a local array** - `int h[4] = { 0 };` crashed the host AC when the array's size was a constant used often enough to be kept in a register: the clearing is then a call, and `gen_parms` walked an argument type list that call does not have. The Amiga AC read low memory instead. Found in FFmpeg's `mjpegdec.c`; test `t_init_clear`
 - **`~u` and `u + 1` tested as a byte or word** - `if (~u)` with `unsigned char u = 255` was false: only the low byte was tested, though C makes `~u` an `int`. The same for `u + 1` and for `unsigned short`, when the test jumps on false. Test: `t_fl_testint`
 - **Two `float` function results compared as integers** - `if (f(a) < f(b))` compared the bits, wrong when both are negative; the same for `?:` with `float` or `double` arms on both sides. A `float` result of -0.0 also tested as true. Test: `t_fl_fcallcmp`

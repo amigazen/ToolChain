@@ -577,6 +577,47 @@ nestedcase()
     return snp;
 }
 
+/*
+ * A statement of a switch, or a declaration among them ("case 1:; int n
+ * = f();"): its initializers, NULL if there are none.
+ */
+static struct snode *
+switch_item()
+{
+    struct snode   *s;
+
+    if (!blockdeclbegin()) {
+        sw_direct = 1;
+        return statement();
+    }
+    autohead = autotail = NULL;
+    dodecl(sc_auto);
+    if (lc_auto > lc2_auto)
+        lc2_auto = lc_auto;
+    s = autohead;
+    autohead = autotail = NULL;
+    return s;
+}
+
+/* forget the symbols a block added to lsyms after last; labels stay */
+static void
+end_scope(last)
+    SYM            *last;
+{
+    SYM            *curr;
+
+    if (last == NULL)
+        last = (SYM *) & lsyms.head;
+    for (curr = last->next; curr != NULL; curr = curr->next) {
+        if (curr->storage_class == sc_label
+            || curr->storage_class == sc_ulabel)
+            last = curr;
+        else
+            last->next = curr->next;
+    }
+    lsyms.tail = last;
+}
+
 struct snode   *
 casestmt()
 
@@ -620,8 +661,7 @@ casestmt()
     while (lastst != end && lastst != kw_case && lastst != kw_default) {
         struct snode   *s;
 
-        sw_direct = 1;
-        s = statement();        /* NULL for an empty statement: case 1: ; */
+        s = switch_item();      /* NULL for an empty statement: case 1: ; */
         if (s == NULL)
             continue;
         if (head == NULL)
@@ -719,6 +759,7 @@ switchstmt()
     int             o_ll, o_ps, o_ns, o_in, o_far;
     long            o_hp, o_hn;
     struct snode   *o_extra;
+    SYM            *o_syms;
 
     snp = makesnode(st_switch);
     getsym();
@@ -754,6 +795,7 @@ switchstmt()
         goto done;
     }
     getsym();
+    o_syms = lsyms.head != NULL ? lsyms.tail : NULL;
     /*
      * C89 compound-statement: declarations may appear before the first
      * case/default (BearSSL ec_prime_i15 run_code, x509 T0 engines).
@@ -773,8 +815,7 @@ switchstmt()
            && lastst != kw_case && lastst != kw_default) {
         struct snode   *s;
 
-        sw_direct = 1;
-        if ((s = statement()) == NULL)
+        if ((s = switch_item()) == NULL)
             continue;
         if (pre == NULL)
             pre = pretail = s;
@@ -798,6 +839,7 @@ switchstmt()
         while (tail->next != NULL)
             tail = tail->next;
     }
+    end_scope(o_syms);
     getsym();
     if (pre != NULL) {
         struct snode   *go, *lb;
@@ -1014,7 +1056,6 @@ compound(look_ahead)
     struct snode   *head, *tail;
     struct snode   *ahead, *atail;
     TABLE           nsyms;
-    SYM            *curr, *last;
     int             local_base, local_auto, local_agg;
     int             otag_block;
     SYM            *otag_mark;
@@ -1093,21 +1134,7 @@ compound(look_ahead)
     autotail = atail;
 
     /* Remove all of the local symbols from the nested block */
-    /* Check to see that any local labels are kept.          */
-
-    if (nsyms.head != NULL)
-        last = nsyms.tail;
-    else
-        last = (SYM *) & lsyms.head;
-
-    for (curr = last->next; curr != NULL; curr = curr->next) {
-        if (curr->storage_class == sc_label
-            || curr->storage_class == sc_ulabel)
-            last = curr;
-        else
-            last->next = curr->next;
-    }
-    lsyms.tail = last;
+    end_scope(nsyms.head != NULL ? nsyms.tail : NULL);
 
     /*
      * The block's structs, unions and arrays end with it: the next

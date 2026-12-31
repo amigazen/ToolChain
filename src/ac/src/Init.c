@@ -1124,6 +1124,18 @@ initlonglong()
             s_long(lo);
             return 8;
         }
+        /* 3 * 100u: a 32-bit tree */
+        if (tp->type != bt_longlong && tp->type != bt_ulonglong
+            && icon_const_value(node, &lo)) {
+            if (tp->type == bt_unsigned || tp->type == bt_ulong
+                || tp->type == bt_pointer)
+                hi = 0L;
+            else
+                hi = (lo & 0x80000000L) ? -1L : 0L;
+            s_long(hi);
+            s_long(lo);
+            return 8;
+        }
         if (ll_const_value(node, &hi, &lo)
             || fold_real_const(node, &hi, &lo)) {
             s_long(hi);
